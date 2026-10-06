@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableLambda
+from pydantic import BaseModel, Field
+
+from faberflow.agents import ToolCallingAgent
+from faberflow.agents.runner import _drop_dangling_tool_calls
+from faberflow.agents.suite import task_brief
+from faberflow.paths import ProjectPaths
+from faberflow.prompts import PROMPT_NAMES, PromptLibrary
+from faberflow.sanitize import RECEIPT_KEY
+from faberflow.state import AgentReport
+from faberflow.tools import Role, tools_for
+from tests.conftest import add_task, contract
+
+
+class ScriptedChatModel(BaseChatModel):
+    responses: list[AIMessage]
+    structured: Any = None
+    seen: list[list[BaseMessage]] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def _generate(
+        self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any
+    ) -> ChatResult:
+        self.seen.append(list(messages))
+        return ChatResult(generations=[ChatGeneration(message=self.responses.pop(0))])
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> ScriptedChatModel:
+        return self
+
+    def with_structured_output(self, schema: Any, **kwargs: Any) -> RunnableLambda:  # type: ignore[override]
+        def produce(messages: Any) -> Any:
+            self.seen.append(list(messages))
+            if isinstance(self.structured, dict) and schema in self.structured:
+                return self.structured[schema]
+            return self.structured
+
+        return RunnableLambda(produce)
+
+
+def _call(name: str, call_id: str, **args: Any) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+def test_agent_loop_executes_tools_with_receipts(tmp_path: Path, tool_config_for) -> None:
+    (tmp_path / "main.py").write_text("x = 1\n" * 142)
+    model = ScriptedChatModel(
+        responses=[
+            _call("read_file", "c1", filepath="main.py"),
+            _call("read_file", "c2", filepath="../escape.py"),
+            _call("delete_everything", "c3"),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="all good"),
+    )
+    events: list[tuple[str, dict]] = []
+    agent = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="sys",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=10,
+        window=12,
+        audit=lambda e, f: events.append((e, f)),
+    )
+    run = agent.run("implement", tool_config_for(tmp_path), AgentReport)
+
+    assert run.output == AgentReport(summary="all good")
+    assert len(run.tool_errors) == 2
+    assert any("escapes the active worktree" in e for e in run.tool_errors)
+    assert any("not available" in e for e in run.tool_errors)
+    tool_messages = [m for m in run.messages if isinstance(m, ToolMessage)]
+    assert tool_messages[0].content == "[Tool Output: read_file successfully read main.py (142 lines)]"
+    assert tool_messages[0].additional_kwargs[RECEIPT_KEY] == tool_messages[0].content
+    # second LLM call saw the full payload of the current turn
+    assert "x = 1" in model.seen[1][-1].content
+    assert [e for e, _ in events].count("tool_call") == 3
+
+
+def test_agent_stops_at_max_iterations_and_cleans_dangling_calls(tmp_path: Path, tool_config_for) -> None:
+    (tmp_path / "a.py").write_text("a = 1\n")
+    model = ScriptedChatModel(
+        responses=[_call("read_file", f"c{i}", filepath="a.py") for i in range(3)],
+        structured={"summary": "partial"},
+    )
+    agent = ToolCallingAgent(
+        model, name="x", system_prompt="s", tools=tools_for(Role.PHASE_RED), max_iterations=2, window=4
+    )
+    run = agent.run("go", tool_config_for(tmp_path), AgentReport)
+    assert run.output == AgentReport(summary="partial")
+
+
+def test_drop_dangling_tool_calls() -> None:
+    messages = [
+        _call("read_file", "answered"),
+        ToolMessage(content="ok", tool_call_id="answered"),
+        _call("read_file", "dangling"),
+    ]
+    cleaned = _drop_dangling_tool_calls(messages)
+    assert isinstance(cleaned[-1], AIMessage) and not cleaned[-1].tool_calls
+    assert len(cleaned) == 3
+
+
+def test_agent_without_tools_goes_straight_to_structured_output() -> None:
+    class Out(BaseModel):
+        value: int
+
+    model = ScriptedChatModel(responses=[], structured=Out(value=3))
+    run = ToolCallingAgent(model, name="ba", system_prompt="s", tools=[], max_iterations=3, window=4).run("q", {}, Out)
+    assert run.output == Out(value=3)
+
+
+def test_prompt_library_injects_style_and_prefers_overrides(project: ProjectPaths) -> None:
+    library = PromptLibrary(project)
+    project.style_file.write_text("Use tabs never.")
+    for name in PROMPT_NAMES:
+        assert "## Project Style Guidelines (mandatory)\n\nUse tabs never." in library.system_prompt(name)
+    (project.prompts_dir / "phase_red.md").write_text("CUSTOM RED")
+    assert library.system_prompt("phase_red").startswith("CUSTOM RED")
+
+
+def test_task_brief_contains_contract_and_locks() -> None:
+    brief = task_brief(add_task("t-add", "add"), [contract("add"), contract("mul")])
+    assert "calc/add.py" in brief and "tests/test_add.py" in brief
+    assert "`add`" in brief and "`mul`" not in brief
+
+
+def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
+    from faberflow.agents import LLMAgentSuite
+    from faberflow.config import LimitsConfig, LLMConfig
+    from faberflow.state import ArchitecturePlan, ProjectContext, Requirements, SyntaxIssue
+
+    task = add_task("t-add", "add")
+    plan = ArchitecturePlan(overview="o", contracts=[contract("add")], tasks=[task])
+    requirements = Requirements(summary="s")
+    model = ScriptedChatModel(
+        responses=[AIMessage(content="done") for _ in range(10)],
+        structured={Requirements: requirements, ArchitecturePlan: plan, AgentReport: AgentReport(summary="r")},
+    )
+    suite = LLMAgentSuite(model, PromptLibrary(project), LLMConfig(), LimitsConfig())
+    cfg = tool_config_for(project.root)
+    context = ProjectContext(language="python", readme="README", file_tree=["a.py"])
+    assert suite.business_analyst("obj", context) == requirements
+    assert suite.software_architect("obj", context, requirements, "smaller", cfg) == plan
+    assert "Reviewer feedback" in model.seen[-2][1].content
+    assert suite.phase_red(task, [contract("add")], "rejected: passes", cfg).output.summary == "r"
+    assert "REJECTED" in model.seen[-2][1].content
+    suite.phase_green(task, [], {"tests/test_add.py": "def test(): ..."}, "assert 0 == 5", cfg)
+    assert "assert 0 == 5" in model.seen[-2][1].content and "tests/test_add.py" in model.seen[-2][1].content
+    suite.syntax_recovery(task, SyntaxIssue(filepath="calc/add.py", message="invalid syntax (line 2)"), 2, 3, cfg)
+    assert "attempt 2/3" in model.seen[-2][1].content and "invalid syntax (line 2)" in model.seen[-2][1].content
+    suite.phase_refactor(task, cfg)
+    suite.reconciliation([task], "FAILED x", cfg)
+    assert "FAILED x" in model.seen[-2][1].content
+    suite.technical_writer(plan, requirements, cfg)
+    assert "## Project Style Guidelines" in model.seen[-2][0].content
+
+
+def test_build_llm_requires_api_key(monkeypatch) -> None:
+    import pytest
+
+    from faberflow.config import ConfigError, LLMConfig
+    from faberflow.llm import build_llm
+
+    monkeypatch.delenv("FABERFLOW_TEST_KEY", raising=False)
+    with pytest.raises(ConfigError):
+        build_llm(LLMConfig(api_key_env="FABERFLOW_TEST_KEY"))
+    monkeypatch.setenv("FABERFLOW_TEST_KEY", "sk-test")
+    llm = build_llm(LLMConfig(api_key_env="FABERFLOW_TEST_KEY", base_url="http://localhost:9/v1", model="m"))
+    assert llm.model_name == "m"
