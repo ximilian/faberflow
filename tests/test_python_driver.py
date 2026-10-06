@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import pytest
+
+from faberflow.drivers import ASTParseError, DuplicateSymbolError, PythonDriver, SymbolNotFoundError, get_driver
+
+SOURCE = '''"""Module doc."""
+
+import os
+
+LIMIT = 3
+
+
+class Box:
+    """A box."""
+
+    size: int = 1
+
+    def grow(self, n: int) -> int:
+        """Grow."""
+        return self.size + n
+
+
+# helper comment
+def helper(a):
+    return a
+'''
+
+
+@pytest.fixture
+def py() -> PythonDriver:
+    return PythonDriver()
+
+
+def test_get_driver() -> None:
+    assert get_driver("python").name == "python"
+    assert get_driver("go").name == "go"
+    with pytest.raises(ValueError):
+        get_driver("rust")
+
+
+def test_inspect_exports_strips_bodies_but_keeps_docs(py: PythonDriver) -> None:
+    out = py.inspect_exports(SOURCE, "m.py")
+    assert '"""Module doc."""' in out
+    assert "import os" in out
+    assert "LIMIT = 3" in out
+    assert 'def grow(self, n: int) -> int:\n        """Grow."""\n        ...' in out
+    assert "size: int = 1" in out
+    assert "# helper comment" in out
+    assert "return self.size" not in out
+
+
+def test_replace_method_and_function(py: PythonDriver) -> None:
+    out = py.replace_node(SOURCE, "grow", "def grow(self, n: int) -> int:\n    return n * 2\n", "Box")
+    assert "return n * 2" in out
+    out = py.replace_node(out, "Box.grow", "def grow(self, n):\n    return 0\n", None)
+    assert "return 0" in out
+    out = py.replace_node(out, "helper", "def helper(a):\n    return -a\n", None)
+    assert "# helper comment\ndef helper(a):\n    return -a" in out
+    with pytest.raises(SymbolNotFoundError):
+        py.replace_node(SOURCE, "missing", "def missing(): ...", None)
+    with pytest.raises(ValueError):
+        py.replace_node(SOURCE, "helper", "x = 1", None)
+    with pytest.raises(ASTParseError):
+        py.replace_node(SOURCE, "helper", "def helper(:", None)
+
+
+def test_insert_positions(py: PythonDriver) -> None:
+    out = py.insert_node(SOURCE, "Box", "def shrink(self):\n    return 0", "append")
+    assert out.index("def grow") < out.index("def shrink")
+    out = py.insert_node(SOURCE, None, "def first():\n    return 1", "before:helper")
+    assert out.index("def first") < out.index("def helper")
+    out = py.insert_node(SOURCE, None, "def last():\n    return 1", "append")
+    assert out.rstrip().endswith("return 1")
+    out = py.insert_node(SOURCE, None, "def top():\n    return 1", "prepend")
+    assert out.index("LIMIT = 3") < out.index("def top") < out.index("class Box")
+    with pytest.raises(DuplicateSymbolError):
+        py.insert_node(SOURCE, None, "def helper(): ...", "append")
+    with pytest.raises(ValueError):
+        py.insert_node(SOURCE, None, "def z(): ...", "middle")
+
+
+def test_insert_replaces_placeholder_body(py: PythonDriver) -> None:
+    out = py.insert_node("class A:\n    pass\n", "A", "def m(self):\n    return 1", "append")
+    assert "pass" not in out
+    py.check_syntax(out, "a.py")
+
+
+def test_upsert_module_statement(py: PythonDriver) -> None:
+    out = py.upsert_module_statement(SOURCE, "constant", "LIMIT", "LIMIT: int = 5")
+    assert "LIMIT: int = 5" in out and "LIMIT = 3" not in out
+    out = py.upsert_module_statement(SOURCE, "export", "__all__", '__all__ = ["Box"]')
+    assert out.index("import os") < out.index("__all__") < out.index("class Box")
+    out = py.upsert_module_statement(SOURCE, "type_alias", "Size", "type Size = int")
+    assert "type Size = int" in out
+    with pytest.raises(ValueError):
+        py.upsert_module_statement(SOURCE, "constant", "OTHER", "LIMIT = 1")
+    with pytest.raises(ValueError):
+        py.upsert_module_statement(SOURCE, "bogus", "LIMIT", "LIMIT = 1")
+
+
+def test_add_import_merges_and_dedupes(py: PythonDriver) -> None:
+    src = "from typing import Any\n\nx = 1\n"
+    out = py.add_import(src, "from typing import cast")
+    assert "from typing import Any, cast" in out
+    assert py.add_import(out, "from typing import Any") == out
+    out = py.add_import(out, "import os")
+    assert out.index("import os") < out.index("x = 1")
+    assert py.add_import(out, "import os") == out
+    doc_only = '"""Doc."""\n'
+    assert py.add_import(doc_only, "import os").startswith('"""Doc."""\nimport os')
+    with pytest.raises(ValueError):
+        py.add_import(src, "x = 1")
+
+
+def test_has_symbol_and_ensure_stub(py: PythonDriver) -> None:
+    assert py.has_symbol(SOURCE, "Box.grow")
+    assert py.has_symbol(SOURCE, "LIMIT")
+    assert not py.has_symbol(SOURCE, "Box.nope")
+    assert py.ensure_stub(SOURCE, "helper", "def helper(): raise NotImplementedError") == SOURCE
+    out = py.ensure_stub(SOURCE, "Box.open", "def open(self):\n    raise NotImplementedError")
+    assert "def open(self)" in out
+
+
+def test_check_syntax_reports_location(py: PythonDriver) -> None:
+    with pytest.raises(ASTParseError, match="line 2"):
+        py.check_syntax("x = 1\ndef f(:\n", "bad.py")
+
+
+def test_units_keys(py: PythonDriver) -> None:
+    keys = [u.key for u in py.units(SOURCE, "m.py")]
+    assert keys == ["docstring", "import:import os", "assign:LIMIT", "def:Box", "def:helper"]
+    assert py.render_units(py.units(SOURCE, "m.py")) == SOURCE
+
+
+def test_test_file_detection_and_targets(py: PythonDriver) -> None:
+    assert py.is_test_file("tests/test_x.py")
+    assert py.is_test_file("pkg/x_test.py")
+    assert py.is_test_file("tests/__init__.py")
+    assert not py.is_test_file("pkg/x.py")
+    assert py.test_targets(["b.py", "a.py", "README.md"]) == ["a.py", "b.py"]
