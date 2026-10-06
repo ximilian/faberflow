@@ -1,0 +1,47 @@
+"""Prompt templates with global project style injection."""
+
+from __future__ import annotations
+
+from importlib import resources
+
+from faberflow.paths import ProjectPaths
+
+PROMPT_NAMES = (
+    "business_analyst",
+    "software_architect",
+    "phase_red",
+    "phase_green",
+    "syntax_recovery",
+    "phase_refactor",
+    "reconciliation",
+    "technical_writer",
+)
+
+
+def packaged_template(relative: str) -> str:
+    return (resources.files("faberflow") / "templates" / relative).read_text(encoding="utf-8")
+
+
+class PromptLibrary:
+    def __init__(self, paths: ProjectPaths) -> None:
+        self.paths = paths
+
+    def template(self, name: str) -> str:
+        if name not in PROMPT_NAMES:
+            raise KeyError(f"unknown prompt {name!r}")
+        override = self.paths.prompts_dir / f"{name}.md"
+        if override.is_file():
+            return override.read_text(encoding="utf-8")
+        return packaged_template(f"prompts/{name}.md")
+
+    def style_guide(self) -> str:
+        if self.paths.style_file.is_file():
+            return self.paths.style_file.read_text(encoding="utf-8").strip()
+        return ""
+
+    def system_prompt(self, name: str) -> str:
+        prompt = self.template(name).strip()
+        style = self.style_guide()
+        if style:
+            prompt += "\n\n## Project Style Guidelines (mandatory)\n\n" + style
+        return prompt
