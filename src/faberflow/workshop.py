@@ -1,0 +1,183 @@
+"""Host-side Canonical Workshop bootstrap."""
+
+from __future__ import annotations
+
+import shlex
+import shutil
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from faberflow.config import FaberflowConfig
+from faberflow.paths import ProjectPaths
+
+Reporter = Callable[[str], None]
+SANDBOX_STATE_ROOT = ".local/state/faberflow"
+
+
+class WorkshopError(RuntimeError):
+    pass
+
+
+@dataclass
+class WorkshopClient:
+    project: Path
+    binary: str = "workshop"
+
+    def available(self) -> bool:
+        return shutil.which(self.binary) is not None
+
+    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            [self.binary, "--project", str(self.project), *args], capture_output=True, text=True, check=False
+        )
+        if check and proc.returncode != 0:
+            raise WorkshopError(f"workshop {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}")
+        return proc
+
+    def status(self, name: str) -> str | None:
+        proc = self.run("info", name, check=False)
+        if proc.returncode != 0:
+            return None
+        try:
+            info = yaml.safe_load(proc.stdout) or {}
+        except yaml.YAMLError:
+            return "unknown"
+        if isinstance(info, dict):
+            for key, value in info.items():
+                if str(key).lower() == "status":
+                    return str(value)
+        return "unknown"
+
+    def exec(self, name: str, command: str, *, root: bool = False) -> str:
+        args = ["exec", "-I"]
+        if root:
+            args += ["--uid", "0", "--gid", "0"]
+        return self.run(*args, name, "--", "sh", "-c", command).stdout
+
+
+@dataclass
+class OrphanReport:
+    stray_directories: list[Path] = field(default_factory=list)
+    dangling_metadata: list[str] = field(default_factory=list)
+
+    @property
+    def clean(self) -> bool:
+        return not self.stray_directories and not self.dangling_metadata
+
+
+def preflight_orphan_check(paths: ProjectPaths) -> OrphanReport:
+    """Read-only host check. Worktrees are registered with sandbox paths, so never prune from the host."""
+    report = OrphanReport()
+    if paths.worktrees_dir.is_dir():
+        for session_dir in paths.worktrees_dir.iterdir():
+            if not session_dir.is_dir():
+                continue
+            for wt in session_dir.iterdir():
+                link = wt / ".git"
+                if not link.is_file():
+                    report.stray_directories.append(wt)
+                    continue
+                gitdir = link.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+                if not (paths.root / ".git" / "worktrees" / Path(gitdir).name).is_dir():
+                    report.stray_directories.append(wt)
+    meta_root = paths.root / ".git" / "worktrees"
+    marker = "/.faberflow/worktrees/"
+    if meta_root.is_dir():
+        for meta in meta_root.iterdir():
+            gitdir_file = meta / "gitdir"
+            if not gitdir_file.is_file():
+                continue
+            target = gitdir_file.read_text(encoding="utf-8").strip()
+            if marker not in target:
+                continue
+            host_path = paths.root / ".faberflow" / "worktrees" / target.split(marker, 1)[1]
+            if not host_path.exists():
+                report.dangling_metadata.append(meta.name)
+    return report
+
+
+def _definition_path(paths: ProjectPaths, name: str) -> Path:
+    return paths.root / ".workshop" / f"{name}.yaml"
+
+
+def link_sandbox_state(paths: ProjectPaths, client: WorkshopClient, name: str, report: Reporter) -> None:
+    """Point `.faberflow/state.db` at sandbox-local storage so the DB never crosses the host mount."""
+    slug = paths.root.name or "project"
+    sandbox_dir = client.exec(
+        name,
+        f'dir="$HOME/{SANDBOX_STATE_ROOT}/"{shlex.quote(slug)}; mkdir -p "$dir" && printf %s "$dir"',
+    ).strip()
+    if not sandbox_dir.startswith("/"):
+        raise WorkshopError(f"unexpected sandbox state directory: {sandbox_dir!r}")
+    target = Path(sandbox_dir) / "state.db"
+    link = paths.state_db
+    paths.dir.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        if Path(link.readlink()) == target:
+            report(f"state.db already linked to sandbox storage {target}")
+            return
+        link.unlink()
+    elif link.exists():
+        report(f"[yellow]warning[/]: {link} is a regular file on the host; leaving it untouched")
+        return
+    link.symlink_to(target)
+    report(f"linked {link} -> {target} (sandbox-local)")
+
+
+def bootstrap(
+    paths: ProjectPaths, config: FaberflowConfig, report: Reporter, client: WorkshopClient | None = None
+) -> None:
+    client = client or WorkshopClient(paths.root)
+    sandbox = config.sandbox
+    if not client.available():
+        raise WorkshopError("the `workshop` CLI is not installed (snap install workshop)")
+    if not (paths.root / ".git").exists():
+        raise WorkshopError(f"{paths.root} is not a git repository")
+
+    if _definition_path(paths, sandbox.name).is_file():
+        report(f"workshop definition .workshop/{sandbox.name}.yaml exists")
+    else:
+        args = ["init", sandbox.name, "--base", sandbox.base]
+        if sandbox.sdks:
+            args += ["--sdks", ",".join(sandbox.sdks)]
+        client.run(*args)
+        report(f"created workshop definition .workshop/{sandbox.name}.yaml")
+
+    status = client.status(sandbox.name)
+    if status is None:
+        report(f"launching workshop {sandbox.name!r} (this may take a while)...")
+        client.run("launch", sandbox.name)
+    elif status.lower() not in ("ready", "waiting"):
+        report(f"starting workshop {sandbox.name!r} (status: {status})")
+        client.run("start", sandbox.name)
+    else:
+        report(f"workshop {sandbox.name!r} is {status}")
+
+    for mount in sandbox.mounts:
+        client.run("remount", f"{sandbox.name}/{mount.plug}", str(Path(mount.source).expanduser().resolve()))
+        report(f"mounted {mount.source} -> {mount.plug}")
+
+    if sandbox.apt_packages:
+        packages = " ".join(shlex.quote(p) for p in sandbox.apt_packages)
+        client.exec(
+            sandbox.name,
+            f"apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {packages}",
+            root=True,
+        )
+        report(f"installed sandbox packages: {', '.join(sandbox.apt_packages)}")
+
+    link_sandbox_state(paths, client, sandbox.name, report)
+
+    orphans = preflight_orphan_check(paths)
+    if orphans.clean:
+        report("pre-flight: no orphaned worktrees")
+    else:
+        for path in orphans.stray_directories:
+            report(f"[yellow]pre-flight[/]: stray worktree directory {path}")
+        for meta in orphans.dangling_metadata:
+            report(f"[yellow]pre-flight[/]: dangling worktree metadata .git/worktrees/{meta}")
+        report("run `faberflow gc` inside the sandbox to clean up")
