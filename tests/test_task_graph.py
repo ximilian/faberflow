@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import contextvars
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+from faberflow.config import load_config
+from faberflow.graph import HUMAN_BLOCKER_GATE, Runtime, build_graphs, thread_config
+from faberflow.paths import ProjectPaths, task_branch, task_thread_id
+from faberflow.persistence import open_checkpointer
+from faberflow.state import HumanDecision, TaskStatus, TDDPhase, TDDTaskState
+from tests.conftest import FakeSuite, add_task, contract, git
+
+SESSION = "s1"
+
+
+@pytest.fixture
+def saver(project: ProjectPaths) -> Iterator[SqliteSaver]:
+    with open_checkpointer(project.state_db) as s:
+        yield s
+
+
+@pytest.fixture
+def runtime(project: ProjectPaths, fake_suite: FakeSuite) -> Runtime:
+    config = load_config(project)
+    config.limits.max_red_retries = 2
+    config.limits.max_green_retries = 2
+    return Runtime(project, config, fake_suite)  # type: ignore[arg-type]
+
+
+def _prepare(rt: Runtime, op: str) -> tuple[TDDTaskState, dict]:
+    root = rt.paths.root
+    (root / "calc" / f"{op}.py").write_text(contract(op).stub_code)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", f"stub {op}")
+    task = add_task(f"t-{op}", op)
+    worktree = rt.worktrees.ensure(
+        rt.paths.task_worktree(SESSION, task.task_id), task_branch(SESSION, task.task_id), "HEAD"
+    )
+    state = TDDTaskState(
+        session_id=SESSION,
+        task=task,
+        contracts=[contract(op)],
+        worktree_path=str(worktree),
+        branch=task_branch(SESSION, task.task_id),
+    )
+    return state, thread_config(task_thread_id(SESSION, task.task_id))
+
+
+def _run(graph, payload, config) -> None:
+    contextvars.Context().run(graph.invoke, payload, config)
+
+
+def test_happy_path_red_green_refactor(runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    _run(graphs.task, state, config)
+    snapshot = graphs.task.get_state(config)
+    assert snapshot.next == ()
+    final = TDDTaskState.model_validate(snapshot.values)
+    assert final.status is TaskStatus.COMPLETED and final.phase is TDDPhase.DONE
+    assert final.latest_test_result is not None and final.latest_test_result.passed
+    assert "tests/test_add.py" in final.file_cache
+    worktree = Path(state.worktree_path)
+    log = git(worktree, "log", "--format=%s")
+    assert "test(t-add): red phase" in log and "feat(t-add): green phase" in log
+    assert "return a + b" in (worktree / "calc/add.py").read_text()
+    assert [c[0] for c in fake_suite.calls] == ["phase_red", "phase_green", "phase_refactor"]
+    logs = runtime.paths.session_logs(SESSION)
+    assert (logs / "phase_red_t-add.jsonl").is_file() and (logs / "verify_green_t-add.jsonl").is_file()
+
+
+def test_red_rejects_tests_that_pass_and_blocks(runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    fake_suite.red_mode["t-add"] = "passing"
+    _run(graphs.task, state, config)
+    snapshot = graphs.task.get_state(config)
+    assert snapshot.next == (HUMAN_BLOCKER_GATE,)
+    blocked = TDDTaskState.model_validate(snapshot.values)
+    assert blocked.status is TaskStatus.BLOCKED and blocked.red_retries == 2
+    assert "must fail first" in blocked.feedback
+
+    fake_suite.red_mode["t-add"] = "valid"
+    graphs.task.update_state(config, {"human_decision": HumanDecision(action="retry", feedback="assert real values")})
+    assert graphs.task.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    _run(graphs.task, None, config)
+    done = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert done.status is TaskStatus.COMPLETED
+
+
+def test_syntax_error_recovery_injects_error(runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    fake_suite.break_syntax["t-add"] = 1
+    _run(graphs.task, state, config)
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
+    recoveries = [c for c in fake_suite.calls if c[0] == "syntax_recovery"]
+    assert recoveries == [("syntax_recovery", "t-add:1:calc/add.py")]
+
+
+def test_syntax_ceiling_routes_to_blocker(runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    fake_suite.break_syntax["t-add"] = 1
+    fake_suite.fix_syntax = False
+    _run(graphs.task, state, config)
+    snapshot = graphs.task.get_state(config)
+    assert snapshot.next == (HUMAN_BLOCKER_GATE,)
+    blocked = TDDTaskState.model_validate(snapshot.values)
+    assert blocked.syntax_retries == 3
+    assert "Syntax failures >= 3" in blocked.blocker_reason
+    assert len([c for c in fake_suite.calls if c[0] == "syntax_recovery"]) == 3
+
+    # Human fixes the file by hand and resumes: verification runs, then refactor.
+    worktree = Path(state.worktree_path)
+    (worktree / "calc/add.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n")
+    graphs.task.update_state(config, {"human_decision": HumanDecision(action="resume")})
+    _run(graphs.task, None, config)
+    assert TDDTaskState.model_validate(graphs.task.get_state(config).values).status is TaskStatus.COMPLETED
+
+
+def test_green_retry_ceiling_and_abort(runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    fake_suite.green_failures["t-add"] = 10
+    _run(graphs.task, state, config)
+    blocked = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert blocked.green_retries == 2 and blocked.status is TaskStatus.BLOCKED
+    assert "assert 0 == 5" in blocked.feedback
+    graphs.task.update_state(config, {"human_decision": HumanDecision(action="abort")})
+    _run(graphs.task, None, config)
+    snapshot = graphs.task.get_state(config)
+    assert snapshot.next == ()
+    assert TDDTaskState.model_validate(snapshot.values).status is TaskStatus.FAILED
+
+
+def test_red_phase_cannot_modify_production_code(runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    original_red = fake_suite.phase_red
+
+    def sneaky_red(task, contracts, feedback, cfg, audit=None):
+        (Path(cfg["configurable"]["worktree_path"]) / "calc/add.py").write_text("def add(a, b):\n    return 0\n")
+        return original_red(task, contracts, feedback, cfg, audit)
+
+    fake_suite.phase_red = sneaky_red  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
+    red_commit_files = git(Path(state.worktree_path), "show", "--name-only", "--format=", "HEAD~1")
+    assert "calc/add.py" not in red_commit_files
