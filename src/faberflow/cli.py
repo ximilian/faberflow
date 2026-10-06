@@ -1,0 +1,424 @@
+"""Faberflow command-line interface."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Annotated, Any
+
+import questionary
+import typer
+from langgraph.checkpoint.sqlite import SqliteSaver
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from faberflow import __version__
+from faberflow.agents import LLMAgentSuite
+from faberflow.config import ConfigError, load_config
+from faberflow.docs import render_document
+from faberflow.drivers.go_driver import GoToolchainError
+from faberflow.git import GitError
+from faberflow.graph import (
+    GATE_BLOCKED_TASKS,
+    GATE_DECISION_FIELD,
+    GATE_INTEGRATION,
+    GATE_MERGE_CONFLICT,
+    GATE_TASK_APPROVAL,
+    Graphs,
+    Runtime,
+    build_graphs,
+    thread_config,
+)
+from faberflow.llm import build_llm
+from faberflow.paths import InvalidIdentifierError, ProjectPaths, task_thread_id, validate_identifier
+from faberflow.persistence import SharedStateError, open_checkpointer
+from faberflow.prompts import PromptLibrary
+from faberflow.scaffold import scaffold
+from faberflow.session import (
+    BlockedTask,
+    SessionError,
+    apply_gate_decision,
+    continue_master,
+    find_orphans,
+    list_blocked_tasks,
+    master_snapshot,
+    purge_orphans,
+    reset_task_worktree,
+    resume_task,
+    start_master,
+)
+from faberflow.state import HumanDecision, MasterState, TaskStatus, TDDTaskState
+from faberflow.workshop import WorkshopError
+from faberflow.workshop import bootstrap as run_bootstrap
+
+app = typer.Typer(
+    no_args_is_help=True, add_completion=False, help="Faberflow: local-first, config-driven TDD agent pipeline."
+)
+console = Console()
+
+_EXPECTED_ERRORS = (
+    ConfigError,
+    SessionError,
+    WorkshopError,
+    SharedStateError,
+    GitError,
+    InvalidIdentifierError,
+    GoToolchainError,
+)
+_STATUS_STYLE = {
+    TaskStatus.PENDING: "dim",
+    TaskStatus.RUNNING: "cyan",
+    TaskStatus.BLOCKED: "yellow",
+    TaskStatus.COMPLETED: "green",
+    TaskStatus.FAILED: "red",
+}
+
+SessionOpt = Annotated[str | None, typer.Option("--session", "-s", help="Session id (defaults to the last used).")]
+
+
+class _OfflineSuite:
+    """Agent suite for commands that inspect state but must never call an LLM."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError(f"agent {name!r} is not available in this command")
+
+
+@contextmanager
+def _cli_errors() -> Iterator[None]:
+    try:
+        yield
+    except _EXPECTED_ERRORS as exc:
+        console.print(f"[bold red]error:[/] {exc}")
+        raise typer.Exit(1) from None
+
+
+@contextmanager
+def _open(paths: ProjectPaths, *, with_llm: bool) -> Iterator[tuple[Runtime, Graphs, SqliteSaver]]:
+    config = load_config(paths)
+    suite = (
+        LLMAgentSuite(build_llm(config.llm), PromptLibrary(paths), config.llm, config.limits)
+        if with_llm
+        else _OfflineSuite()
+    )
+    with open_checkpointer(paths.state_db) as saver:
+        rt = Runtime(paths, config, suite)  # type: ignore[arg-type]
+        yield rt, build_graphs(rt, saver), saver
+
+
+def _resolve_session(paths: ProjectPaths, session: str | None) -> str:
+    value = session or paths.read_current_session()
+    if not value:
+        raise SessionError("no session given; pass --session/-s")
+    return validate_identifier(value, "session id")
+
+
+def _master_state(graphs: Graphs, session_id: str) -> tuple[MasterState | None, tuple[str, ...]]:
+    snapshot = master_snapshot(graphs, session_id)
+    if not snapshot.values:
+        return None, ()
+    return MasterState.model_validate(snapshot.values), tuple(snapshot.next)
+
+
+# --------------------------------------------------------------------------- host commands
+
+
+@app.command()
+def init(
+    language: Annotated[str | None, typer.Option("--language", "-l", help="python or go (auto-detected).")] = None,
+    name: Annotated[str | None, typer.Option("--name", help="Project name.")] = None,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing files.")] = False,
+) -> None:
+    """(host) Scaffold .faberflow/ config, style guide, docs, README and prompt templates."""
+    paths = ProjectPaths(Path.cwd().resolve())
+    detected = language or ("go" if (paths.root / "go.mod").is_file() else "python")
+    if detected not in ("python", "go"):
+        console.print("[red]--language must be 'python' or 'go'[/]")
+        raise typer.Exit(2)
+    report = scaffold(paths, detected, project_name=name, force=force)  # type: ignore[arg-type]
+    for path in report.created:
+        console.print(f"[green]created[/] {path.relative_to(paths.root)}")
+    for path in report.skipped:
+        console.print(f"[dim]exists[/]  {path.relative_to(paths.root)}")
+    console.print(f"\nLanguage: [bold]{detected}[/]. Next: [bold]faberflow bootstrap[/]")
+
+
+@app.command()
+def bootstrap() -> None:
+    """(host) Create/launch the Canonical Workshop sandbox, link sandbox-local state and run pre-flight checks."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        config = load_config(paths)
+        run_bootstrap(paths, config, lambda msg: console.print(f"• {msg}"))
+        console.print(
+            f"\nEnter the sandbox with [bold]workshop shell {config.sandbox.name}[/], then run "
+            '[bold]faberflow run -s <session> -o "<objective>"[/].'
+        )
+
+
+# --------------------------------------------------------------------------- sandbox commands
+
+
+def _render_plan(state: MasterState) -> None:
+    assert state.plan is not None
+    console.print(Panel(state.plan.overview, title="Architecture plan", border_style="cyan"))
+    table = Table(title="Technical tasks")
+    for column in ("Task", "Title", "Mutates (lock)", "Tests"):
+        table.add_column(column)
+    for task in state.plan.tasks:
+        table.add_row(task.task_id, task.title, "\n".join(task.mutates_modules), "\n".join(task.test_files))
+    console.print(table)
+    if state.plan.contracts:
+        contracts = Table(title="Pre-stubbed interface contracts")
+        contracts.add_column("Module")
+        contracts.add_column("Symbol")
+        for c in state.plan.contracts:
+            contracts.add_row(c.module_path, c.symbol)
+        console.print(contracts)
+
+
+def _ask_feedback(prompt: str) -> str:
+    return questionary.text(prompt).ask() or ""
+
+
+def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
+    if node == GATE_TASK_APPROVAL:
+        _render_plan(state)
+        action = questionary.select("Approve the task plan?", choices=["approve", "reject", "abort"]).ask()
+        if action is None:
+            return None
+        feedback = _ask_feedback("Feedback for the architect:") if action == "reject" else ""
+        return HumanDecision(action=action, feedback=feedback)
+    if node == GATE_MERGE_CONFLICT:
+        conflict = state.merge_conflict
+        body = (
+            f"Task: {conflict.task_id if conflict else state.current_merge}\n"
+            f"Files: {', '.join(conflict.files) if conflict and conflict.files else '-'}\n"
+            f"{conflict.details if conflict else ''}\n\n"
+            f"Resolve manually in {state.integration_path} (merge the task branch and commit), then resume."
+        )
+        console.print(Panel(body, title="Merge / integration conflict", border_style="red"))
+        if state.latest_test_result and not state.latest_test_result.passed:
+            console.print(Panel(state.latest_test_result.output or "(no output)", title="Latest unit test output"))
+        action = questionary.select("Action:", choices=["resume", "abort"]).ask()
+        return HumanDecision(action=action) if action else None
+    if node == GATE_INTEGRATION:
+        console.print(
+            Panel(
+                f"Integration branch: [bold]{state.integration_branch}[/]\nWorktree: {state.integration_path}\n"
+                f"Merged tasks: {', '.join(state.merged) or '-'}\n\n"
+                "Run your manual end-to-end checks in the integration worktree before approving.",
+                title="Human integration gate",
+                border_style="green",
+            )
+        )
+        action = questionary.select("Approve integration?", choices=["approve", "abort"]).ask()
+        return HumanDecision(action=action) if action else None
+    return None
+
+
+def _drive(graphs: Graphs, session_id: str) -> None:
+    synced = False
+    while True:
+        state, pending = _master_state(graphs, session_id)
+        if state is None:
+            return
+        if not pending:
+            console.print(f"[bold green]Session {session_id} finished[/] — phase: {state.phase}")
+            if state.integration_branch:
+                console.print(f"Integration branch: [bold]{state.integration_branch}[/]")
+            return
+        node = pending[0]
+        if node in GATE_DECISION_FIELD:
+            decision = _ask_gate(node, state)
+            if decision is None:
+                console.print("Paused. Re-run [bold]faberflow run[/] to continue.")
+                return
+            apply_gate_decision(graphs, session_id, GATE_DECISION_FIELD[node], decision)
+            with console.status(f"Running after {node}..."):
+                continue_master(graphs, session_id)
+        elif node == GATE_BLOCKED_TASKS:
+            if synced:
+                _print_tasks(graphs, state)
+                console.print("Some tasks are blocked. Use [bold]faberflow run --resume[/] to unblock them.")
+                return
+            synced = True
+            with console.status("Synchronising task threads..."):
+                continue_master(graphs, session_id)
+        else:
+            with console.status(f"Resuming at {node}..."):
+                continue_master(graphs, session_id)
+
+
+def _resume_blocked(graphs: Graphs, saver: SqliteSaver, session_id: str) -> None:
+    blocked = list_blocked_tasks(graphs, saver, session_id)
+    if not blocked:
+        console.print("No blocked tasks.")
+        return
+    choice: BlockedTask | None = questionary.select(
+        "Select a blocked task:",
+        choices=[questionary.Choice(title=f"{b.task_id} · {b.node} · {b.reason[:90]}", value=b) for b in blocked],
+    ).ask()
+    if choice is None:
+        return
+    actions = ["resume", "retry", "abort"] if choice.is_interrupt else ["retry", "abort"]
+    action = questionary.select(f"Action for {choice.task_id} ({choice.retries}):", choices=actions).ask()
+    if action is None:
+        return
+    feedback = _ask_feedback("Guidance for the agent (optional):") if action == "retry" else ""
+    try:
+        with console.status(f"Running task {choice.task_id}..."):
+            snapshot = resume_task(graphs, choice, HumanDecision(action=action, feedback=feedback))
+    except Exception as exc:  # the child thread keeps its checkpoint; report and let the user retry
+        console.print(f"[red]task {choice.task_id} failed again:[/] {type(exc).__name__}: {exc}")
+        return
+    status = (snapshot.values or {}).get("status", "")
+    console.print(f"Task {choice.task_id}: {status} {'(paused at ' + snapshot.next[0] + ')' if snapshot.next else ''}")
+
+
+@app.command()
+def run(
+    session: SessionOpt = None,
+    objective: Annotated[
+        str | None, typer.Option("--objective", "-o", help="Feature objective for a new session.")
+    ] = None,
+    resume: Annotated[bool, typer.Option("--resume", help="Unblock a paused task thread interactively.")] = False,
+) -> None:
+    """(sandbox) Start or continue a session; --resume unblocks interrupted task threads."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        session_id = session or paths.read_current_session()
+        if not session_id:
+            session_id = questionary.text("Session id:").ask()
+        session_id = validate_identifier(session_id or "", "session id")
+        paths.write_current_session(session_id)
+        with _open(paths, with_llm=True) as (_rt, graphs, saver):
+            if resume:
+                _resume_blocked(graphs, saver, session_id)
+            state, _ = _master_state(graphs, session_id)
+            if state is None:
+                if resume:
+                    raise SessionError(f"session {session_id!r} does not exist")
+                objective = objective or questionary.text("Objective:").ask()
+                if not objective:
+                    raise SessionError("an objective is required to start a session")
+                with console.status("Planning (context → analyst → architect → setup)..."):
+                    start_master(graphs, session_id, objective)
+            _drive(graphs, session_id)
+
+
+def _print_tasks(graphs: Graphs, state: MasterState) -> None:
+    table = Table(title=f"Tasks · {state.session_id}")
+    for column in ("Task", "Status", "Node", "Phase", "Retries r/g/s", "Blocker / error"):
+        table.add_column(column)
+    for task_id, record in state.tasks.items():
+        snapshot = graphs.task.get_state(thread_config(task_thread_id(state.session_id, task_id)))
+        node, phase, retries = "-", "-", "-"
+        if snapshot.values:
+            child = TDDTaskState.model_validate(snapshot.values)
+            node = snapshot.next[0] if snapshot.next else "done"
+            phase = str(child.phase)
+            retries = f"{child.red_retries}/{child.green_retries}/{child.syntax_retries}"
+        style = _STATUS_STYLE.get(record.status, "")
+        table.add_row(task_id, f"[{style}]{record.status}[/]", node, phase, retries, (record.error or "")[:120])
+    console.print(table)
+
+
+@app.command()
+def status(session: SessionOpt = None) -> None:
+    """(sandbox) Show active nodes, pending human approvals and blocked tasks."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        session_id = _resolve_session(paths, session)
+        with _open(paths, with_llm=False) as (_rt, graphs, _saver):
+            state, pending = _master_state(graphs, session_id)
+            if state is None:
+                raise SessionError(f"session {session_id!r} not found")
+            summary = Table.grid(padding=(0, 2))
+            summary.add_row("Session", session_id)
+            summary.add_row("Objective", state.objective)
+            summary.add_row("Phase", str(state.phase))
+            summary.add_row("Active node", pending[0] if pending else "(finished)")
+            if pending and pending[0] in GATE_DECISION_FIELD:
+                summary.add_row("Pending approval", f"[bold yellow]{pending[0]}[/]")
+            if state.integration_branch:
+                summary.add_row("Integration", f"{state.integration_branch} (merged: {', '.join(state.merged) or '-'})")
+            console.print(Panel(summary, title="Faberflow status"))
+            if state.tasks:
+                _print_tasks(graphs, state)
+
+
+@app.command()
+def docs(
+    session: SessionOpt = None,
+    diagrams_only: Annotated[bool, typer.Option("--diagrams-only", help="Only render Mermaid diagrams.")] = False,
+) -> None:
+    """(sandbox) Render the current architecture document and diagrams in the terminal."""
+    paths = ProjectPaths.discover()
+    target = paths.architecture_doc
+    session_id = session or paths.read_current_session()
+    if session_id:
+        candidate = paths.integration_worktree(session_id) / "docs" / "architecture.md"
+        target = candidate if candidate.is_file() else target
+    if not target.is_file():
+        console.print(f"[red]{target} not found[/]; run `faberflow init`.")
+        raise typer.Exit(1)
+    console.rule(str(target.relative_to(paths.root)))
+    count = render_document(console, target.read_text(encoding="utf-8"), diagrams_only=diagrams_only)
+    if count == 0:
+        console.print("[dim]No Mermaid diagrams found.[/]")
+
+
+@app.command()
+def gc(yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation.")] = False) -> None:
+    """(sandbox) Remove orphaned/stale worktrees and prune git worktree metadata."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        with _open(paths, with_llm=False) as (rt, graphs, _saver):
+            orphans = find_orphans(rt, graphs)
+            if not orphans:
+                rt.worktrees.prune()
+                console.print("No orphaned worktrees.")
+                return
+            table = Table(title="Orphaned worktrees")
+            table.add_column("Path")
+            table.add_column("Reason")
+            for orphan in orphans:
+                table.add_row(str(orphan.worktree.path.relative_to(paths.root)), orphan.reason)
+            console.print(table)
+            if not yes and not questionary.confirm(f"Remove {len(orphans)} worktree(s)?", default=False).ask():
+                console.print("Aborted.")
+                return
+            for path in purge_orphans(rt, orphans):
+                console.print(f"[green]removed[/] {path.relative_to(paths.root)}")
+
+
+@app.command("reset-worktree")
+def reset_worktree(
+    task_id: Annotated[str, typer.Argument(help="Task id to wipe and restart.")],
+    session: SessionOpt = None,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation.")] = False,
+) -> None:
+    """(sandbox) Wipe a task's dirty worktree, branch and thread so it restarts fresh."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        session_id = _resolve_session(paths, session)
+        validate_identifier(task_id, "task id")
+        if (
+            not yes
+            and not questionary.confirm(
+                f"Discard all work of task {task_id!r} in session {session_id!r}?", default=False
+            ).ask()
+        ):
+            console.print("Aborted.")
+            return
+        with _open(paths, with_llm=False) as (rt, graphs, saver):
+            reset_task_worktree(rt, graphs, saver, session_id, task_id)
+        console.print(f"Task {task_id} reset. Run [bold]faberflow run[/] to re-dispatch it.")
+
+
+@app.command()
+def version() -> None:
+    """Print the Faberflow version."""
+    console.print(__version__)
