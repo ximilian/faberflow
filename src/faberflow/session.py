@@ -1,0 +1,183 @@
+"""Session-level operations shared by CLI commands: resume, status, gc and worktree reset."""
+
+from __future__ import annotations
+
+import contextvars
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import StateSnapshot
+
+from faberflow.graph import GATE_BLOCKED_TASKS, HUMAN_BLOCKER_GATE, Graphs, Runtime, master_config, thread_config
+from faberflow.paths import INTEGRATION_WORKTREE, parse_task_thread_id, task_branch, task_thread_id
+from faberflow.persistence import list_thread_ids
+from faberflow.state import HumanDecision, MasterState, TaskStatus
+from faberflow.worktree import WorktreeDir
+
+
+class SessionError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class BlockedTask:
+    task_id: str
+    thread_id: str
+    node: str
+    is_interrupt: bool
+    reason: str
+    phase: str
+    retries: str
+
+
+def _error_of(snapshot: StateSnapshot) -> str:
+    return next((str(t.error) for t in snapshot.tasks if getattr(t, "error", None)), "")
+
+
+def master_snapshot(graphs: Graphs, session_id: str) -> StateSnapshot:
+    return graphs.master.get_state(master_config(session_id))
+
+
+def list_blocked_tasks(graphs: Graphs, saver: SqliteSaver, session_id: str) -> list[BlockedTask]:
+    """Child threads `session:task:*` that are paused on an interrupt or a failed node."""
+    blocked: list[BlockedTask] = []
+    for thread_id in list_thread_ids(saver, f"{session_id}:task:"):
+        parsed = parse_task_thread_id(thread_id)
+        if parsed is None or parsed[0] != session_id:
+            continue
+        snapshot = graphs.task.get_state(thread_config(thread_id))
+        if not snapshot.next:
+            continue
+        values: dict[str, Any] = snapshot.values
+        node = snapshot.next[0]
+        is_interrupt = node == HUMAN_BLOCKER_GATE and not _error_of(snapshot)
+        blocked.append(
+            BlockedTask(
+                task_id=parsed[1],
+                thread_id=thread_id,
+                node=node,
+                is_interrupt=is_interrupt,
+                reason=values.get("blocker_reason") or _error_of(snapshot) or "paused",
+                phase=str(values.get("phase", "")),
+                retries=f"red={values.get('red_retries', 0)} green={values.get('green_retries', 0)} "
+                f"syntax={values.get('syntax_retries', 0)}",
+            )
+        )
+    return blocked
+
+
+def resume_task(graphs: Graphs, blocked: BlockedTask, decision: HumanDecision) -> StateSnapshot:
+    """Apply the human decision to the child thread and continue it in isolation."""
+    config = thread_config(blocked.thread_id)
+    if blocked.is_interrupt:
+        graphs.task.update_state(config, {"human_decision": decision})
+    elif decision.action == "abort":
+        graphs.task.update_state(
+            config, {"status": TaskStatus.FAILED, "summary": "Aborted by human"}, as_node="finalize"
+        )
+        return graphs.task.get_state(config)
+    contextvars.Context().run(graphs.task.invoke, None, config)
+    return graphs.task.get_state(config)
+
+
+def apply_gate_decision(graphs: Graphs, session_id: str, field: str, decision: HumanDecision) -> None:
+    graphs.master.update_state(master_config(session_id), {field: decision})
+
+
+def continue_master(graphs: Graphs, session_id: str) -> StateSnapshot:
+    graphs.master.invoke(None, master_config(session_id))
+    return master_snapshot(graphs, session_id)
+
+
+def start_master(graphs: Graphs, session_id: str, objective: str) -> StateSnapshot:
+    graphs.master.invoke(MasterState(session_id=session_id, objective=objective), master_config(session_id))
+    return master_snapshot(graphs, session_id)
+
+
+# --------------------------------------------------------------------------- gc
+
+
+@dataclass(frozen=True)
+class Orphan:
+    worktree: WorktreeDir
+    reason: str
+
+
+def _thread_for(wt: WorktreeDir) -> tuple[str, bool]:
+    if wt.name == INTEGRATION_WORKTREE:
+        return wt.session_id, True
+    return task_thread_id(wt.session_id, wt.name), False
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def find_orphans(rt: Runtime, graphs: Graphs, now: datetime | None = None) -> list[Orphan]:
+    """Worktrees whose thread is missing, finished, or idle for longer than the stale threshold."""
+    now = now or datetime.now(UTC)
+    stale_after = timedelta(hours=rt.limits.stale_worktree_hours)
+    orphans: list[Orphan] = []
+    registered = rt.worktrees.registered()
+    for wt in rt.worktrees.list_dirs():
+        thread_id, is_master = _thread_for(wt)
+        graph = graphs.master if is_master else graphs.task
+        snapshot = graph.get_state(thread_config(thread_id))
+        if not snapshot.values:
+            orphans.append(Orphan(wt, "no thread in state.db"))
+            continue
+        if not snapshot.next:
+            orphans.append(Orphan(wt, "thread finished"))
+            continue
+        ts = _parse_ts(snapshot.created_at)
+        if ts is not None and now - ts > stale_after:
+            orphans.append(Orphan(wt, f"stale: last checkpoint {ts.isoformat(timespec='seconds')}"))
+            continue
+        if wt.path.resolve() not in registered:
+            orphans.append(Orphan(wt, "directory not registered as a git worktree"))
+    return orphans
+
+
+def purge_orphans(rt: Runtime, orphans: list[Orphan]) -> list[Path]:
+    removed: list[Path] = []
+    for orphan in orphans:
+        rt.worktrees.remove(orphan.worktree.path)
+        removed.append(orphan.worktree.path)
+    rt.worktrees.prune()
+    for session_dir in {o.worktree.path.parent for o in orphans}:
+        if session_dir.is_dir() and not any(session_dir.iterdir()):
+            session_dir.rmdir()
+    return removed
+
+
+# --------------------------------------------------------------------------- reset
+
+
+def reset_task_worktree(rt: Runtime, graphs: Graphs, saver: SqliteSaver, session_id: str, task_id: str) -> None:
+    """Wipe a task's worktree, branch and child thread so the orchestrator re-dispatches it fresh."""
+    snapshot = master_snapshot(graphs, session_id)
+    if not snapshot.values:
+        raise SessionError(f"session {session_id!r} not found")
+    state = MasterState.model_validate(snapshot.values)
+    if tuple(snapshot.next) != (GATE_BLOCKED_TASKS,):
+        where = snapshot.next[0] if snapshot.next else "finished"
+        raise SessionError(
+            f"session {session_id!r} is at {where!r}; tasks can only be reset while TDD execution is blocked"
+        )
+    record = state.tasks.get(task_id)
+    if record is None:
+        raise SessionError(f"task {task_id!r} is not part of session {session_id!r}")
+    if record.status is TaskStatus.COMPLETED:
+        raise SessionError(f"task {task_id!r} already completed")
+    branch = task_branch(session_id, task_id, rt.config.git.branch_prefix)
+    rt.worktrees.remove(rt.paths.task_worktree(session_id, task_id), delete_branch=branch)
+    saver.delete_thread(task_thread_id(session_id, task_id))
