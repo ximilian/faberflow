@@ -1,0 +1,113 @@
+"""Language strategy abstraction for AST inspection and structural mutation."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class ASTParseError(Exception):
+    def __init__(self, filepath: str, message: str) -> None:
+        super().__init__(f"{filepath}: {message}")
+        self.filepath = filepath
+        self.message = message
+
+
+class SymbolNotFoundError(LookupError):
+    pass
+
+
+class DuplicateSymbolError(ValueError):
+    pass
+
+
+class FormatterError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Unit:
+    """A top-level structural unit used for three-way structural merges."""
+
+    key: str
+    code: str
+
+
+def run_formatter(argv: list[str], source: str, cwd: Path | None) -> str:
+    if shutil.which(argv[0]) is None:
+        return source
+    proc = subprocess.run(argv, input=source, cwd=cwd, capture_output=True, text=True, check=False, timeout=60)
+    if proc.returncode != 0:
+        raise FormatterError(f"{' '.join(argv)} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+class LanguageDriver(ABC):
+    name: str
+    extensions: tuple[str, ...]
+    default_test_target: tuple[str, ...]
+
+    def __init__(self, formatter: list[str] | None = None) -> None:
+        self.formatter_override = formatter
+
+    def handles(self, filepath: str) -> bool:
+        return filepath.endswith(self.extensions)
+
+    @abstractmethod
+    def is_test_file(self, filepath: str) -> bool: ...
+
+    @abstractmethod
+    def check_syntax(self, source: str, filepath: str) -> None:
+        """Raise ASTParseError if `source` does not parse."""
+
+    @abstractmethod
+    def inspect_exports(self, source: str, filepath: str) -> str: ...
+
+    @abstractmethod
+    def replace_node(self, source: str, target: str, new_code: str, parent_class: str | None) -> str: ...
+
+    @abstractmethod
+    def insert_node(self, source: str, target_class: str | None, new_code: str, position: str) -> str: ...
+
+    @abstractmethod
+    def upsert_module_statement(
+        self, source: str, statement_type: str, variable_name: str, statement_code: str
+    ) -> str: ...
+
+    @abstractmethod
+    def add_import(self, source: str, import_statement: str) -> str: ...
+
+    @abstractmethod
+    def has_symbol(self, source: str, symbol: str) -> bool:
+        """`symbol` is `name` or `Parent.name` for methods."""
+
+    @abstractmethod
+    def units(self, source: str, filepath: str) -> list[Unit]: ...
+
+    @abstractmethod
+    def render_units(self, units: list[Unit]) -> str: ...
+
+    @abstractmethod
+    def format(self, source: str, filepath: str, cwd: Path | None = None) -> str: ...
+
+    @abstractmethod
+    def test_targets(self, files: list[str]) -> list[str]: ...
+
+    def ensure_stub(self, source: str, symbol: str, stub_code: str) -> str:
+        """Insert `stub_code` unless `symbol` already exists (existing implementations are never overwritten)."""
+        if self.has_symbol(source, symbol):
+            return source
+        parent, _, _ = symbol.rpartition(".")
+        return self.insert_node(source, parent or None, stub_code, "append")
+
+
+def parse_position(position: str) -> tuple[str, str | None]:
+    if position in ("append", "prepend"):
+        return position, None
+    kind, sep, anchor = position.partition(":")
+    if sep and kind in ("before", "after") and anchor:
+        return kind, anchor
+    raise ValueError("position must be 'append', 'prepend', 'before:<name>' or 'after:<name>'")
