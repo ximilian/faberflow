@@ -1,0 +1,218 @@
+"""Per-task TDD subgraph: PhaseRed -> PhaseGreen (+ SyntaxErrorRecovery) -> PhaseRefactor."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from langchain_core.messages import AnyMessage, SystemMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from faberflow import git
+from faberflow.agents import AuditHook
+from faberflow.drivers import ASTParseError
+from faberflow.graph.runtime import Runtime, logged_task_node, task_audit_hook
+from faberflow.harness import evaluate_red
+from faberflow.state import SyntaxIssue, TaskStatus, TDDPhase, TDDTaskState, TestOutcome
+
+HUMAN_BLOCKER_GATE = "human_blocker_gate"
+MAX_CACHED_FILE_CHARS = 20_000
+
+
+def _persistable(messages: list[AnyMessage]) -> list[AnyMessage]:
+    # System prompts are reproducible from templates; storing them would bloat every checkpoint.
+    return [m for m in messages if not isinstance(m, SystemMessage)]
+
+
+def find_syntax_issue(rt: Runtime, worktree: Path) -> SyntaxIssue | None:
+    for rel in git.changed_files(worktree):
+        path = worktree / rel
+        if not rt.driver.handles(rel) or not path.is_file():
+            continue
+        try:
+            rt.driver.check_syntax(path.read_text(encoding="utf-8"), rel)
+        except ASTParseError as exc:
+            return SyntaxIssue(filepath=rel, message=exc.message)
+    return None
+
+
+def revert_production_changes(rt: Runtime, worktree: Path) -> list[str]:
+    """PhaseRed may only touch tests: restore any production source it modified."""
+    reverted: list[str] = []
+    tracked = set(git.run_git(worktree, "ls-files").splitlines())
+    for rel in git.changed_files(worktree):
+        if not rt.driver.handles(rel) or rt.driver.is_test_file(rel):
+            continue
+        if rel in tracked:
+            git.run_git(worktree, "checkout", "HEAD", "--", rel)
+        else:
+            (worktree / rel).unlink(missing_ok=True)
+        reverted.append(rel)
+    return reverted
+
+
+def _blocked(reason: str) -> dict[str, Any]:
+    return {"route": HUMAN_BLOCKER_GATE, "status": TaskStatus.BLOCKED, "blocker_reason": reason}
+
+
+def build_task_graph(rt: Runtime, checkpointer: BaseCheckpointSaver | None) -> CompiledStateGraph:
+    limits = rt.limits
+    runner = rt.test_runner()
+
+    def hook(state: TDDTaskState, agent: str) -> AuditHook:
+        return task_audit_hook(rt.audit(state.session_id), agent, state.task.task_id)
+
+    def phase_red(state: TDDTaskState) -> dict[str, Any]:
+        run = rt.suite.phase_red(
+            state.task, state.contracts, state.feedback, rt.tool_config(state.worktree_path), hook(state, "phase_red")
+        )
+        return {
+            "phase": TDDPhase.RED,
+            "messages": _persistable(run.messages),
+            "summary": run.output.summary if run.output else "",
+        }
+
+    def verify_red(state: TDDTaskState) -> dict[str, Any]:
+        worktree = Path(state.worktree_path)
+        reverted = revert_production_changes(rt, worktree)
+        result = runner.run(worktree, rt.driver.test_targets(state.task.test_files))
+        verdict = evaluate_red(result)
+        prefix = f"PhaseRed must not modify production code (reverted: {', '.join(reverted)}). " if reverted else ""
+        if verdict.accepted:
+            git.commit_all(worktree, f"test({state.task.task_id}): red phase")
+            cache = {
+                rel: (worktree / rel).read_text(encoding="utf-8")[:MAX_CACHED_FILE_CHARS]
+                for rel in state.task.test_files
+                if (worktree / rel).is_file()
+            }
+            return {
+                "route": "phase_green",
+                "phase": TDDPhase.GREEN,
+                "latest_test_result": result,
+                "file_cache": cache,
+                "feedback": result.output,
+            }
+        retries = state.red_retries + 1
+        feedback = f"{prefix}{verdict.reason}\n\n{result.output}"
+        update: dict[str, Any] = {"red_retries": retries, "latest_test_result": result, "feedback": feedback}
+        if retries >= limits.max_red_retries:
+            return {**update, **_blocked(f"PhaseRed rejected {retries} times: {verdict.reason}")}
+        return {**update, "route": "phase_red"}
+
+    def phase_green(state: TDDTaskState) -> dict[str, Any]:
+        run = rt.suite.phase_green(
+            state.task,
+            state.contracts,
+            state.file_cache,
+            state.feedback,
+            rt.tool_config(state.worktree_path),
+            hook(state, "phase_green"),
+        )
+        return {"messages": _persistable(run.messages), "summary": run.output.summary if run.output else ""}
+
+    def verify_green(state: TDDTaskState) -> dict[str, Any]:
+        worktree = Path(state.worktree_path)
+        issue = find_syntax_issue(rt, worktree)
+        if issue is not None:
+            if state.syntax_retries >= limits.max_syntax_retries:
+                return {
+                    "syntax_error": issue,
+                    **_blocked(f"Syntax failures >= {limits.max_syntax_retries}: {issue.filepath}: {issue.message}"),
+                }
+            return {"route": "syntax_recovery", "syntax_error": issue}
+
+        result = runner.run(worktree, rt.driver.test_targets(state.task.test_files))
+        update: dict[str, Any] = {"latest_test_result": result, "syntax_error": None, "syntax_retries": 0}
+        if result.outcome is TestOutcome.PASSED:
+            sha = git.commit_all(worktree, f"feat({state.task.task_id}): green phase") or git.head_commit(worktree)
+            return {**update, "route": "phase_refactor", "phase": TDDPhase.REFACTOR, "green_commit": sha}
+        retries = state.green_retries + 1
+        update |= {"green_retries": retries, "feedback": result.output}
+        if retries >= limits.max_green_retries:
+            return {
+                **update,
+                **_blocked(f"Tests still failing after {retries} PhaseGreen attempts ({result.outcome})."),
+            }
+        return {**update, "route": "phase_green"}
+
+    def syntax_recovery(state: TDDTaskState) -> dict[str, Any]:
+        attempt = state.syntax_retries + 1
+        assert state.syntax_error is not None
+        run = rt.suite.syntax_recovery(
+            state.task,
+            state.syntax_error,
+            attempt,
+            limits.max_syntax_retries,
+            rt.tool_config(state.worktree_path),
+            hook(state, "syntax_recovery"),
+        )
+        return {"syntax_retries": attempt, "messages": _persistable(run.messages), "route": "verify_green"}
+
+    def human_blocker_gate(state: TDDTaskState) -> dict[str, Any]:
+        decision = state.human_decision
+        cleared: dict[str, Any] = {"human_decision": None, "blocker_reason": "", "status": TaskStatus.RUNNING}
+        if decision is None:
+            return {"route": HUMAN_BLOCKER_GATE}
+        if decision.action == "abort":
+            return {**cleared, "status": TaskStatus.FAILED, "route": END, "summary": f"Aborted: {decision.feedback}"}
+        counters = {"red_retries": 0, "green_retries": 0, "syntax_retries": 0}
+        red = state.phase is TDDPhase.RED
+        if decision.action == "retry":
+            guidance = (
+                f"Human guidance: {decision.feedback}\n\n{state.feedback}" if decision.feedback else state.feedback
+            )
+            return {**cleared, **counters, "feedback": guidance, "route": "phase_red" if red else "phase_green"}
+        # "resume": the human fixed the worktree; re-verify before moving on.
+        return {**cleared, **counters, "route": "verify_red" if red else "verify_green"}
+
+    def phase_refactor(state: TDDTaskState) -> dict[str, Any]:
+        worktree = Path(state.worktree_path)
+        run = rt.suite.phase_refactor(state.task, rt.tool_config(worktree), hook(state, "phase_refactor"))
+        issue = find_syntax_issue(rt, worktree)
+        result = None if issue else runner.run(worktree, rt.driver.test_targets(state.task.test_files))
+        if issue or result is None or not result.passed:
+            git.hard_reset(worktree, state.green_commit)
+            note = "Refactor reverted (broke syntax or tests)."
+        else:
+            git.commit_all(worktree, f"refactor({state.task.task_id}): refactor phase")
+            note = run.output.summary if run.output else "Refactor applied."
+        return {"messages": _persistable(run.messages), "summary": note, "route": "finalize"}
+
+    def finalize(state: TDDTaskState) -> dict[str, Any]:
+        return {"status": TaskStatus.COMPLETED, "phase": TDDPhase.DONE, "route": END}
+
+    graph = StateGraph(TDDTaskState)
+    nodes = {
+        "phase_red": phase_red,
+        "verify_red": verify_red,
+        "phase_green": phase_green,
+        "verify_green": verify_green,
+        "syntax_recovery": syntax_recovery,
+        HUMAN_BLOCKER_GATE: human_blocker_gate,
+        "phase_refactor": phase_refactor,
+        "finalize": finalize,
+    }
+    for name, fn in nodes.items():
+        graph.add_node(name, logged_task_node(rt, name, fn))
+
+    def by_route(state: TDDTaskState) -> str:
+        return state.route
+
+    graph.add_edge(START, "phase_red")
+    graph.add_edge("phase_red", "verify_red")
+    graph.add_conditional_edges("verify_red", by_route, ["phase_green", "phase_red", HUMAN_BLOCKER_GATE])
+    graph.add_edge("phase_green", "verify_green")
+    graph.add_conditional_edges(
+        "verify_green", by_route, ["phase_refactor", "phase_green", "syntax_recovery", HUMAN_BLOCKER_GATE]
+    )
+    graph.add_edge("syntax_recovery", "verify_green")
+    graph.add_conditional_edges(
+        HUMAN_BLOCKER_GATE,
+        by_route,
+        ["phase_red", "phase_green", "verify_red", "verify_green", HUMAN_BLOCKER_GATE, END],
+    )
+    graph.add_edge("phase_refactor", "finalize")
+    graph.add_edge("finalize", END)
+    return graph.compile(checkpointer=checkpointer, interrupt_before=[HUMAN_BLOCKER_GATE])
