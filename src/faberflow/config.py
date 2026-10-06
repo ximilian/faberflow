@@ -1,0 +1,114 @@
+"""Pydantic models for `.faberflow/config.yaml`."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from faberflow.paths import ProjectPaths
+
+LanguageName = Literal["python", "go"]
+
+
+class ConfigError(RuntimeError):
+    pass
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LanguageConfig(_Strict):
+    name: LanguageName = "python"
+    # `{targets}` expands to the test files/packages under test; omit it to always run the full suite.
+    test_command: str = "python -m pytest -q -p no:cacheprovider {targets}"
+    formatter: list[str] | None = Field(
+        default=None, description="Override formatter argv (reads stdin, writes stdout)."
+    )
+    test_timeout_seconds: int = Field(default=600, ge=1)
+
+
+class LLMConfig(_Strict):
+    model: str = "gpt-4.1"
+    base_url: str | None = None
+    api_key_env: str = "OPENAI_API_KEY"
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    seed: int | None = 7
+    request_timeout_seconds: float = Field(default=120.0, gt=0)
+    max_tool_iterations: int = Field(default=25, ge=1, le=200)
+
+
+class LimitsConfig(_Strict):
+    max_fan_out: int = Field(default=3, ge=1, le=3)
+    max_red_retries: int = Field(default=3, ge=1)
+    max_green_retries: int = Field(default=5, ge=1)
+    max_syntax_retries: int = Field(default=3, ge=1)
+    max_reconcile_retries: int = Field(default=3, ge=1)
+    traceback_token_budget: int = Field(default=1500, ge=100)
+    message_window: int = Field(default=12, ge=2)
+    stale_worktree_hours: float = Field(default=24.0, gt=0)
+
+
+class GitConfig(_Strict):
+    base_branch: str = "main"
+    branch_prefix: str = "faberflow"
+
+
+class MountSpec(_Strict):
+    plug: str = Field(description="Mount plug as `<sdk>:<plug>`.")
+    source: str
+
+
+class SandboxConfig(_Strict):
+    name: str = Field(default="faberflow", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    base: str = "ubuntu@24.04"
+    sdks: list[str] = Field(default_factory=lambda: ["uv"])
+    apt_packages: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.+-]*$")]] = Field(
+        default_factory=lambda: ["git", "ripgrep"]
+    )
+    mounts: list[MountSpec] = Field(default_factory=list)
+
+
+class FaberflowConfig(_Strict):
+    version: Literal[1] = 1
+    project_name: str = "project"
+    language: LanguageConfig = Field(default_factory=LanguageConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    git: GitConfig = Field(default_factory=GitConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+
+
+def default_config(language: LanguageName, project_name: str) -> FaberflowConfig:
+    if language == "go":
+        return FaberflowConfig(
+            project_name=project_name,
+            language=LanguageConfig(name="go", test_command="go test {targets}"),
+            sandbox=SandboxConfig(sdks=["go", "uv"]),
+        )
+    return FaberflowConfig(project_name=project_name)
+
+
+def load_config(paths: ProjectPaths) -> FaberflowConfig:
+    path = paths.config_file
+    if not path.is_file():
+        raise ConfigError(f"{path} not found. Run `faberflow init` first.")
+    return parse_config(path)
+
+
+def parse_config(path: Path) -> FaberflowConfig:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Invalid YAML in {path}: {exc}") from exc
+    try:
+        return FaberflowConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid configuration in {path}:\n{exc}") from exc
+
+
+def dump_config(config: FaberflowConfig) -> str:
+    return yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
