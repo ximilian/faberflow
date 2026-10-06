@@ -1,0 +1,282 @@
+"""Pydantic v2 data contracts for graph state and agent outputs."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import PurePosixPath
+from typing import Annotated, Literal
+
+from langchain_core.messages import AnyMessage
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from faberflow.paths import validate_identifier
+from faberflow.sanitize import compact_messages
+
+
+def merge_dicts[K, V](left: dict[K, V] | None, right: dict[K, V] | None) -> dict[K, V]:
+    return {**(left or {}), **(right or {})}
+
+
+def utcnow() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def normalize_repo_path(value: str) -> str:
+    path = PurePosixPath(value.replace("\\", "/"))
+    if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] == ".git":
+        raise ValueError(f"path must be relative to the repository root: {value!r}")
+    return path.as_posix().removeprefix("./")
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# --------------------------------------------------------------------------- agent outputs
+
+
+class Requirements(_Model):
+    summary: str
+    user_stories: list[str] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+
+
+class InterfaceContract(_Model):
+    module_path: str = Field(description="Repository-relative source file owning the symbol.")
+    symbol: str = Field(description="Function/class/struct name; `Type.method` for methods.")
+    stub_code: str = Field(description="Compilable stub source; bodies raise NotImplementedError / panic.")
+    description: str = ""
+    mock_behavior: str = ""
+
+    @field_validator("module_path")
+    @classmethod
+    def _normalize(cls, value: str) -> str:
+        return normalize_repo_path(value)
+
+
+class TechnicalTask(_Model):
+    task_id: str
+    title: str
+    description: str
+    mutates_modules: list[str] = Field(min_length=1, description="Module ownership lock.")
+    test_files: list[str] = Field(min_length=1)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    signatures: list[str] = Field(default_factory=list)
+    mock_behaviors: list[str] = Field(default_factory=list)
+
+    @field_validator("task_id")
+    @classmethod
+    def _valid_id(cls, value: str) -> str:
+        return validate_identifier(value, "task id")
+
+    @field_validator("mutates_modules", "test_files")
+    @classmethod
+    def _normalize_paths(cls, values: list[str]) -> list[str]:
+        return sorted({normalize_repo_path(v) for v in values})
+
+    @property
+    def locked_paths(self) -> frozenset[str]:
+        return frozenset(self.mutates_modules) | frozenset(self.test_files)
+
+
+class ArchitecturePlan(_Model):
+    overview: str
+    contracts: list[InterfaceContract] = Field(default_factory=list)
+    tasks: list[TechnicalTask] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_task_ids(self) -> ArchitecturePlan:
+        ids = [t.task_id for t in self.tasks]
+        duplicates = sorted({i for i in ids if ids.count(i) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate task ids: {duplicates}")
+        return self
+
+    def task(self, task_id: str) -> TechnicalTask:
+        for task in self.tasks:
+            if task.task_id == task_id:
+                return task
+        raise KeyError(task_id)
+
+
+class AgentReport(_Model):
+    summary: str = Field(description="Concise description of what was done.")
+    files_touched: list[str] = Field(default_factory=list)
+
+
+class ProjectContext(_Model):
+    language: str
+    readme: str = ""
+    architecture_doc: str = ""
+    style_guide: str = ""
+    file_tree: list[str] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- execution artifacts
+
+
+class TestOutcome(StrEnum):
+    __test__ = False
+
+    PASSED = "passed"
+    ASSERTION_FAILURE = "assertion_failure"
+    NOT_IMPLEMENTED = "not_implemented"
+    COMPILATION_ERROR = "compilation_error"
+    RUNTIME_ERROR = "runtime_error"
+    NO_TESTS = "no_tests"
+    TIMEOUT = "timeout"
+
+
+class TestResult(_Model):
+    __test__ = False
+
+    command: list[str]
+    exit_code: int
+    outcome: TestOutcome
+    output: str = Field(description="Traceback-filtered output, capped to the token budget.")
+    duration_seconds: float = 0.0
+
+    @property
+    def passed(self) -> bool:
+        return self.outcome is TestOutcome.PASSED
+
+
+class SyntaxIssue(_Model):
+    filepath: str
+    message: str
+
+
+class HumanDecision(_Model):
+    action: Literal["approve", "reject", "resume", "retry", "abort"]
+    feedback: str = ""
+
+
+class TaskStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class TaskRecord(_Model):
+    task_id: str
+    status: TaskStatus = TaskStatus.PENDING
+    branch: str = ""
+    worktree_path: str = ""
+    summary: str = ""
+    error: str = ""
+    updated_at: str = Field(default_factory=utcnow)
+
+
+class MergeConflict(_Model):
+    task_id: str
+    files: list[str] = Field(default_factory=list)
+    details: str = ""
+
+
+# --------------------------------------------------------------------------- graph states
+
+
+class TDDPhase(StrEnum):
+    RED = "red"
+    GREEN = "green"
+    REFACTOR = "refactor"
+    DONE = "done"
+
+
+class TDDTaskState(_Model):
+    session_id: str
+    task: TechnicalTask
+    contracts: list[InterfaceContract] = Field(default_factory=list)
+    worktree_path: str
+    branch: str
+    phase: TDDPhase = TDDPhase.RED
+    status: TaskStatus = TaskStatus.RUNNING
+    route: str = ""
+
+    messages: Annotated[list[AnyMessage], compact_messages] = Field(default_factory=list)
+    file_cache: Annotated[dict[str, str], merge_dicts] = Field(default_factory=dict)
+    latest_test_result: TestResult | None = None
+    feedback: str = ""
+
+    red_retries: int = 0
+    green_retries: int = 0
+    # Consecutive parser failures; reset once the worktree parses cleanly again.
+    syntax_retries: int = 0
+    syntax_error: SyntaxIssue | None = None
+
+    blocker_reason: str = ""
+    human_decision: HumanDecision | None = None
+    green_commit: str = ""
+    summary: str = ""
+
+
+class TaskDispatch(_Model):
+    session_id: str
+    task: TechnicalTask
+    contracts: list[InterfaceContract] = Field(default_factory=list)
+    base_commit: str
+
+
+class MasterPhase(StrEnum):
+    PLANNING = "planning"
+    AWAITING_APPROVAL = "awaiting_approval"
+    EXECUTING = "executing"
+    RECONCILING = "reconciling"
+    AWAITING_INTEGRATION = "awaiting_integration"
+    DOCUMENTING = "documenting"
+    COMPLETED = "completed"
+    ABORTED = "aborted"
+
+
+class MasterState(_Model):
+    session_id: str
+    objective: str
+    phase: MasterPhase = MasterPhase.PLANNING
+    route: str = ""
+
+    context: ProjectContext | None = None
+    requirements: Requirements | None = None
+    plan: ArchitecturePlan | None = None
+    plan_feedback: str = ""
+    base_commit: str = ""
+    setup_commit: str = ""
+
+    task_approval: HumanDecision | None = None
+    tasks: Annotated[dict[str, TaskRecord], merge_dicts] = Field(default_factory=dict)
+
+    integration_branch: str = ""
+    integration_path: str = ""
+    merge_queue: list[str] = Field(default_factory=list)
+    merged: list[str] = Field(default_factory=list)
+    current_merge: str = ""
+    merge_conflict: MergeConflict | None = None
+    conflict_decision: HumanDecision | None = None
+    reconcile_retries: int = 0
+    latest_test_result: TestResult | None = None
+
+    integration_decision: HumanDecision | None = None
+    docs_summary: str = ""
+    error: str = ""
+
+
+STATE_TYPES: tuple[type[BaseModel], ...] = (
+    Requirements,
+    InterfaceContract,
+    TechnicalTask,
+    ArchitecturePlan,
+    AgentReport,
+    ProjectContext,
+    TestResult,
+    SyntaxIssue,
+    HumanDecision,
+    TaskRecord,
+    MergeConflict,
+    TDDTaskState,
+    TaskDispatch,
+    MasterState,
+)
+ENUM_TYPES: tuple[type[StrEnum], ...] = (TestOutcome, TaskStatus, TDDPhase, MasterPhase)
