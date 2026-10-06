@@ -1,0 +1,129 @@
+"""Tool-calling agent loop with ephemeral tool-output sanitization and message windowing."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
+from pydantic import BaseModel
+
+from faberflow.sanitize import RECEIPT_KEY, make_receipt, sanitize_tool_history, window_messages
+
+AuditHook = Callable[[str, dict[str, Any]], None]
+MAX_TOOL_OUTPUT_CHARS = 60_000
+
+
+@dataclass
+class AgentRun[T: BaseModel]:
+    output: T | None
+    messages: list[AnyMessage] = field(default_factory=list)
+    tool_errors: list[str] = field(default_factory=list)
+
+
+class ToolCallingAgent:
+    def __init__(
+        self,
+        llm: BaseChatModel,
+        *,
+        name: str,
+        system_prompt: str,
+        tools: Sequence[BaseTool],
+        max_iterations: int,
+        window: int,
+        audit: AuditHook | None = None,
+    ) -> None:
+        self.llm = llm
+        self.name = name
+        self.system_prompt = system_prompt
+        self.tools = {t.name: t for t in tools}
+        self.max_iterations = max_iterations
+        self.window = window
+        self.audit = audit or (lambda _event, _fields: None)
+
+    def _execute(self, call: dict[str, Any], config: RunnableConfig) -> ToolMessage:
+        name, args, call_id = call["name"], call.get("args", {}), call["id"]
+        tool = self.tools.get(name)
+        if tool is None:
+            content, is_error = f"ERROR: tool {name!r} is not available to {self.name}", True
+        else:
+            try:
+                content, is_error = str(tool.invoke(args, config=config)), False
+            except Exception as exc:  # tool failures are reported back to the model, never raised
+                content, is_error = f"ERROR: {type(exc).__name__}: {exc}", True
+        if len(content) > MAX_TOOL_OUTPUT_CHARS:
+            content = content[:MAX_TOOL_OUTPUT_CHARS] + "\n[truncated]"
+        receipt = make_receipt(name, args, content, is_error=is_error)
+        self.audit(
+            "tool_call",
+            {
+                "tool": name,
+                "args": {k: v for k, v in args.items() if k != "content"},
+                "error": is_error,
+                "receipt": receipt,
+            },
+        )
+        return ToolMessage(
+            content=content,
+            tool_call_id=call_id,
+            name=name,
+            status="error" if is_error else "success",
+            additional_kwargs={RECEIPT_KEY: receipt},
+        )
+
+    def run[T: BaseModel](
+        self, instruction: str, config: RunnableConfig, output_schema: type[T] | None = None
+    ) -> AgentRun[T]:
+        messages: list[AnyMessage] = [SystemMessage(self.system_prompt), HumanMessage(instruction)]
+        tool_errors: list[str] = []
+        self.audit("agent_start", {"agent": self.name})
+        bound = self.llm.bind_tools(list(self.tools.values())) if self.tools else self.llm
+        if self.tools:
+            for iteration in range(self.max_iterations):
+                reply = bound.invoke(window_messages(messages, self.window), config=_llm_config(config))
+                messages.append(reply)
+                calls = reply.tool_calls if isinstance(reply, AIMessage) else []
+                self.audit("llm_turn", {"iteration": iteration, "tool_calls": [c["name"] for c in calls]})
+                if not calls:
+                    break
+                for call in calls:
+                    result = self._execute(call, config)
+                    if result.status == "error":
+                        tool_errors.append(str(result.content))
+                    messages.append(result)
+                messages = sanitize_tool_history(messages)
+            else:
+                self.audit("max_iterations", {"limit": self.max_iterations})
+
+        output: T | None = None
+        if output_schema is not None:
+            structured = self.llm.with_structured_output(output_schema)
+            final_prompt = HumanMessage(
+                f"Produce the final `{output_schema.__name__}` result for this work as structured output."
+            )
+            context = window_messages(sanitize_tool_history([*messages, final_prompt]), self.window)
+            result = structured.invoke(_drop_dangling_tool_calls(context), config=_llm_config(config))
+            output = result if isinstance(result, output_schema) else output_schema.model_validate(result)
+        self.audit("agent_end", {"agent": self.name, "tool_errors": len(tool_errors)})
+        return AgentRun(output=output, messages=sanitize_tool_history(messages), tool_errors=tool_errors)
+
+
+def _llm_config(config: RunnableConfig) -> RunnableConfig:
+    # Only propagate callbacks/tags; tool configuration must not leak into provider calls.
+    return {k: v for k, v in config.items() if k in ("callbacks", "tags", "metadata")}  # type: ignore[return-value]
+
+
+def _drop_dangling_tool_calls(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """Strip unanswered tool calls (e.g. after hitting max_iterations) so the history stays valid."""
+    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+    cleaned: list[AnyMessage] = []
+    for message in messages:
+        if isinstance(message, AIMessage) and any(c["id"] not in answered for c in message.tool_calls):
+            message = AIMessage(content=message.content or "(tool calls omitted)")
+        cleaned.append(message)
+    keep_ids = {c["id"] for m in cleaned if isinstance(m, AIMessage) for c in m.tool_calls}
+    return [m for m in cleaned if not isinstance(m, ToolMessage) or m.tool_call_id in keep_ids]
