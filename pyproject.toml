@@ -1,0 +1,55 @@
+[project]
+name = "faberflow"
+version = "0.1.0"
+description = "Deterministic, local-first, config-driven SDLC AI pipeline (LangGraph TDD orchestration in Canonical Workshop sandboxes)."
+readme = "README.md"
+authors = [
+    { name = "ximilian", email = "github@sukoshimainichi.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "langchain-core>=1.6.6",
+    "langchain-openai>=1.6.7",
+    "langgraph>=1.2.13",
+    "langgraph-checkpoint-sqlite>=3.1.1",
+    "libcst>=1.9.0",
+    "pydantic>=2.7",
+    "pyyaml>=6.0.3",
+    "questionary>=2.1.1",
+    "rich>=15.0.0",
+    "typer>=0.27.2",
+]
+
+[project.scripts]
+faberflow = "faberflow.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.16.10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = ["go: requires the Go toolchain"]
+
+[tool.coverage.run]
+source = ["faberflow"]
+branch = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["E501"]
