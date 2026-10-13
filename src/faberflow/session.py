@@ -11,6 +11,7 @@ from typing import Any
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import StateSnapshot
 
+from faberflow import git
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
     HUMAN_BLOCKER_GATE,
@@ -25,6 +26,7 @@ from faberflow.paths import (
     task_thread_id,
 )
 from faberflow.persistence import list_thread_ids
+from faberflow.roadmap import FeatureProgress, Roadmap, feature_progress
 from faberflow.state import (
     HumanDecision,
     MasterState,
@@ -149,6 +151,24 @@ def start_master(
         master_config(session_id),
     )
     return master_snapshot(graphs, session_id)
+
+
+def roadmap_progress(
+    rt: Runtime, graphs: Graphs, roadmap: Roadmap
+) -> list[FeatureProgress]:
+    """Feature statuses; merged = approved commit is on the base branch."""
+
+    def state_of(session_id: str) -> MasterState | None:
+        values = master_snapshot(graphs, session_id).values
+        return MasterState.model_validate(values) if values else None
+
+    return feature_progress(
+        roadmap,
+        state_of,
+        lambda commit: git.is_ancestor(
+            rt.paths.root, commit, rt.config.git.base_branch
+        ),
+    )
 
 
 # ----------------------------------------------------------------- gc

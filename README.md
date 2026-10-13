@@ -21,6 +21,10 @@ uv tool install .            # or: uv run faberflow ...
 | sandbox | `faberflow docs [--diagrams-only]`   | Render `docs/architecture.md` + Mermaid diagrams (uses `mermaid-ascii` if installed) |
 | sandbox | `faberflow gc [-y] [--discard-dirty]` | Remove clean worktrees of finished/missing sessions; reports idle ones, never deletes dirty work without `--discard-dirty` |
 | sandbox | `faberflow reset-worktree <task>`    | Wipe a task's worktree, branch and thread; it is re-dispatched fresh    |
+| any     | `faberflow roadmap schema [-o f]`    | Print the roadmap JSON Schema (with an example) for an LLM to write against |
+| any     | `faberflow roadmap check [file]`     | Validate `.faberflow/roadmap.yaml` (or `file`); needs no state or LLM   |
+| sandbox | `faberflow roadmap status [file]`    | Per-feature status: not started, waiting, in progress, awaiting merge, merged, aborted |
+| sandbox | `faberflow roadmap run [file]`       | Continue the milestone: one feature (one session) per invocation        |
 
 ## Architecture
 
@@ -95,6 +99,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
 | `audit.py` | JSONL debug trail (see Logs): one master file and one file per task |
+| `roadmap.py` | Milestone roadmap schema (ordered features, explicit `depends_on`), validation and per-feature status |
 | `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt) |
 | `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol, guarded runs that detect repository changes |
 | `traceback_filter.py` | Language-aware traceback extraction capped at 1,500 tokens |

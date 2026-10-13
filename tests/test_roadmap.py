@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from langgraph.checkpoint.sqlite import SqliteSaver
+from typer.testing import CliRunner
+
+from faberflow.cli import app
+from faberflow.config import load_config
+from faberflow.graph import (
+    GATE_INTEGRATION,
+    GATE_TASK_APPROVAL,
+    Runtime,
+    build_graphs,
+)
+from faberflow.paths import ProjectPaths, validate_identifier
+from faberflow.persistence import open_checkpointer
+from faberflow.roadmap import (
+    _EXAMPLE,
+    FeatureStatus,
+    RoadmapError,
+    feature_objective,
+    feature_progress,
+    idle_reason,
+    load_roadmap,
+    next_feature,
+    parse_roadmap,
+    pending_actions,
+    roadmap_schema,
+)
+from faberflow.session import (
+    apply_gate_decision,
+    continue_master,
+    master_snapshot,
+    roadmap_progress,
+    start_master,
+)
+from faberflow.state import HumanDecision, MasterPhase, MasterState
+from tests.conftest import FakeSuite, git
+
+cli = CliRunner()
+
+
+def _example() -> dict[str, Any]:
+    return copy.deepcopy(_EXAMPLE)
+
+
+def _parse(data: dict[str, Any]):
+    return parse_roadmap(yaml.safe_dump(data))
+
+
+def _feature(feature_id: str, *deps: str) -> dict[str, Any]:
+    return {
+        "feature_id": feature_id,
+        "title": feature_id.title(),
+        "objective": f"Build {feature_id}",
+        "acceptance_criteria": [f"{feature_id} works"],
+        "depends_on": list(deps),
+    }
+
+
+def test_the_published_example_is_valid() -> None:
+    roadmap = _parse(_example())
+    assert [f.feature_id for f in roadmap.features] == [
+        "invoice-model",
+        "invoice-export",
+    ]
+    assert roadmap.features[1].depends_on == ["invoice-model"]
+    for feature in roadmap.features:
+        validate_identifier(roadmap.session_id(feature), "session id")
+
+
+def test_schema_is_strict_documented_and_carries_an_example() -> None:
+    schema = roadmap_schema()
+    assert schema["additionalProperties"] is False
+    assert schema["examples"] == [_EXAMPLE]
+    assert schema["properties"]["schema_version"]["const"] == 1
+    feature = schema["$defs"]["Feature"]
+    assert feature["additionalProperties"] is False
+    for definition in (schema, feature):
+        undocumented = [
+            name
+            for name, prop in definition["properties"].items()
+            if name != "schema_version" and "description" not in prop
+        ]
+        assert not undocumented
+    assert set(feature["required"]) == {
+        "feature_id",
+        "title",
+        "objective",
+        "acceptance_criteria",
+    }
+    json.dumps(schema)  # serialisable for the CLI
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda d: d["features"].append(_feature("invoice-model")),
+            "duplicate",
+        ),
+        (
+            lambda d: d["features"][0].update(depends_on=["invoice-export"]),
+            "not listed before it",
+        ),
+        (
+            lambda d: d["features"][0].update(depends_on=["invoice-model"]),
+            "depends on itself",
+        ),
+        (
+            lambda d: d["features"][0].update(depends_on=["ghost"]),
+            "'ghost'",
+        ),
+        (lambda d: d.update(features=[]), "features"),
+        (lambda d: d.update(schema_version=2), "schema_version"),
+        (lambda d: d.update(unexpected="x"), "unexpected"),
+        (lambda d: d["features"][0].update(acceptance_criteria=[]), "criteria"),
+        (lambda d: d["features"][0].update(feature_id="bad id"), "feature_id"),
+        (lambda d: d["features"][0].update(feature_id="x" * 33), "feature_id"),
+        (lambda d: d.update(milestone_id="m" * 32), "milestone_id"),
+    ],
+    ids=[
+        "duplicate",
+        "forward-dependency",
+        "self-dependency",
+        "unknown-dependency",
+        "no-features",
+        "future-version",
+        "unknown-field",
+        "no-criteria",
+        "bad-slug",
+        "long-feature-id",
+        "long-milestone-id",
+    ],
+)
+def test_invalid_roadmaps_are_rejected_with_the_offending_field(
+    mutate, message: str
+) -> None:
+    data = _example()
+    mutate(data)
+    with pytest.raises(RoadmapError, match=message):
+        _parse(data)
+
+
+def test_unreadable_roadmaps_are_roadmap_errors(tmp_path: Path) -> None:
+    with pytest.raises(RoadmapError, match="cannot read"):
+        load_roadmap(tmp_path / "missing.yaml")
+    with pytest.raises(RoadmapError, match="not valid YAML"):
+        parse_roadmap("features: [unclosed")
+    with pytest.raises(RoadmapError, match="<root>"):
+        parse_roadmap("- just\n- a list\n")
+
+
+def test_session_ids_of_the_longest_names_are_still_valid() -> None:
+    data = _example()
+    data["milestone_id"] = "m" * 31
+    data["features"][0]["feature_id"] = "f" * 32
+    data["features"][1]["depends_on"] = ["f" * 32]
+    roadmap = _parse(data)
+    validate_identifier(roadmap.session_id(roadmap.features[0]), "session id")
+
+
+def test_feature_objective_carries_the_context_a_planner_needs() -> None:
+    roadmap = _parse(_example())
+    text = feature_objective(roadmap, roadmap.features[1])
+    assert "Invoicing" in text and "Invoice export" in text
+    assert "- The CSV has one row per line item" in text
+    assert "Invoice data model" in text  # what it builds on
+    assert "Notes: Reuse the Invoice model" in text
+    first = feature_objective(roadmap, roadmap.features[0])
+    assert "Builds on" not in first and "Notes" not in first
+
+
+def _state(phase: MasterPhase, **fields: Any) -> MasterState:
+    return MasterState(session_id="s", objective="o", phase=phase, **fields)
+
+
+def _progress(states: dict[str, MasterState], merged: set[str]):
+    data = _example()
+    data["features"].append(_feature("invoice-list", "invoice-export"))
+    data["features"].append(_feature("invoice-audit"))
+    roadmap = _parse(data)
+    return feature_progress(
+        roadmap,
+        lambda sid: states.get(sid),
+        lambda commit: commit in merged,
+    )
+
+
+def _statuses(progress) -> list[FeatureStatus]:
+    return [p.status for p in progress]
+
+
+def test_progress_walks_from_not_started_to_merged() -> None:
+    nothing = _progress({}, set())
+    assert _statuses(nothing) == [
+        FeatureStatus.NOT_STARTED,
+        FeatureStatus.WAITING,
+        FeatureStatus.WAITING,
+        FeatureStatus.NOT_STARTED,
+    ]
+    assert nothing[1].detail == "needs invoice-model merged"
+    chosen = next_feature(nothing)
+    assert chosen is not None and chosen.feature.feature_id == "invoice-model"
+
+    running = _progress(
+        {"billing-v1-invoice-model": _state(MasterPhase.EXECUTING)}, set()
+    )
+    assert running[0].status is FeatureStatus.IN_PROGRESS
+    chosen = next_feature(running)  # finish what is running first
+    assert chosen is not None and chosen.session_id.endswith("invoice-model")
+
+    done = _state(
+        MasterPhase.COMPLETED,
+        approved_commit="abc",
+        integration_branch="faberflow/s/integration",
+    )
+    waiting = _progress({"billing-v1-invoice-model": done}, set())
+    assert waiting[0].status is FeatureStatus.AWAITING_MERGE
+    assert waiting[1].status is FeatureStatus.WAITING
+    chosen = next_feature(waiting)  # independent work may proceed
+    assert chosen is not None and chosen.feature.feature_id == "invoice-audit"
+    (action,) = pending_actions(waiting, "main")
+    assert "faberflow/s/integration" in action and "main" in action
+
+    merged = _progress({"billing-v1-invoice-model": done}, {"abc"})
+    assert merged[0].status is FeatureStatus.MERGED
+    assert merged[1].status is FeatureStatus.NOT_STARTED
+    assert pending_actions(merged, "main") == []
+
+
+def test_aborted_features_block_their_dependants_and_ask_for_a_rename() -> None:
+    aborted = _state(MasterPhase.ABORTED, error="plan rejected")
+    progress = _progress({"billing-v1-invoice-model": aborted}, set())
+    assert progress[0].status is FeatureStatus.ABORTED
+    assert progress[1].status is FeatureStatus.WAITING
+    assert "rename" in idle_reason(progress[:2], "main")
+
+
+def test_milestone_complete_message() -> None:
+    done = {
+        f"billing-v1-{f}": _state(MasterPhase.COMPLETED, approved_commit="abc")
+        for f in ("invoice-model", "invoice-export")
+    }
+    progress = _progress(done, {"abc"})[:2]
+    assert next_feature(progress) is None
+    assert "complete" in idle_reason(progress, "main")
+
+
+@pytest.fixture
+def saver(project: ProjectPaths) -> Iterator[SqliteSaver]:
+    with open_checkpointer(project.state_db) as s:
+        yield s
+
+
+@pytest.fixture
+def runtime(project: ProjectPaths, fake_suite: FakeSuite) -> Runtime:
+    return Runtime(
+        project,
+        load_config(project),
+        fake_suite,  # type: ignore[arg-type]
+    )
+
+
+def _run_to_completion(graphs, session: str) -> MasterState:
+    assert tuple(master_snapshot(graphs, session).next) == (GATE_TASK_APPROVAL,)
+    apply_gate_decision(
+        graphs, session, "task_approval", HumanDecision(action="approve")
+    )
+    continue_master(graphs, session)
+    assert tuple(master_snapshot(graphs, session).next) == (GATE_INTEGRATION,)
+    apply_gate_decision(
+        graphs, session, "integration_decision", HumanDecision(action="approve")
+    )
+    continue_master(graphs, session)
+    return MasterState.model_validate(master_snapshot(graphs, session).values)
+
+
+def test_features_advance_only_after_a_human_merges_into_the_base_branch(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    roadmap = _parse(
+        {
+            "milestone_id": "ms",
+            "title": "Calc",
+            "goal": "Operations",
+            "features": [
+                _feature("add-op"),
+                _feature("mul-op", "add-op"),
+            ],
+        }
+    )
+
+    def statuses() -> list[FeatureStatus]:
+        return _statuses(roadmap_progress(runtime, graphs, roadmap))
+
+    assert statuses() == [FeatureStatus.NOT_STARTED, FeatureStatus.WAITING]
+    first = next_feature(roadmap_progress(runtime, graphs, roadmap))
+    assert first is not None
+    fake_suite.ops = ("add",)
+    start_master(
+        graphs, first.session_id, feature_objective(roadmap, first.feature)
+    )
+    assert statuses()[0] is FeatureStatus.IN_PROGRESS
+    state = _run_to_completion(graphs, first.session_id)
+    assert state.phase is MasterPhase.COMPLETED
+    assert "Build add-op" in state.objective
+
+    # Completed but unmerged work is not visible to dependants.
+    progress = roadmap_progress(runtime, graphs, roadmap)
+    assert [p.status for p in progress] == [
+        FeatureStatus.AWAITING_MERGE,
+        FeatureStatus.WAITING,
+    ]
+    assert next_feature(progress) is None
+    assert state.integration_branch in pending_actions(progress, "main")[0]
+
+    root = runtime.paths.root
+    git(
+        root,
+        "merge",
+        "--no-ff",
+        "-q",
+        "-m",
+        "merge add-op",
+        state.integration_branch,
+    )
+    assert statuses() == [FeatureStatus.MERGED, FeatureStatus.NOT_STARTED]
+    second = next_feature(roadmap_progress(runtime, graphs, roadmap))
+    assert second is not None and second.feature.feature_id == "mul-op"
+
+    fake_suite.ops = ("mul",)
+    start_master(
+        graphs, second.session_id, feature_objective(roadmap, second.feature)
+    )
+    planned = MasterState.model_validate(
+        master_snapshot(graphs, second.session_id).values
+    )
+    assert planned.planning_base == git(root, "rev-parse", "main").strip()
+    assert "Builds on features already merged: Add-Op" in planned.objective
+
+
+def test_cli_schema_prints_the_json_schema(tmp_path: Path) -> None:
+    result = cli.invoke(app, ["roadmap", "schema"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == roadmap_schema()
+    target = tmp_path / "roadmap.schema.json"
+    assert (
+        cli.invoke(app, ["roadmap", "schema", "-o", str(target)]).exit_code == 0
+    )
+    assert json.loads(target.read_text()) == roadmap_schema()
+
+
+def test_cli_check_validates_the_default_file(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    missing = cli.invoke(app, ["roadmap", "check"])
+    assert missing.exit_code == 1 and "cannot read" in missing.output
+
+    project.roadmap_file.write_text(yaml.safe_dump(_example()))
+    ok = cli.invoke(app, ["roadmap", "check"])
+    assert ok.exit_code == 0, ok.output
+    assert "billing-v1: 2 features" in ok.output
+    assert "invoice-export  (after: invoice-model)" in ok.output
+
+    bad = _example()
+    bad["features"][0]["depends_on"] = ["ghost"]
+    other = project.root / "bad.yaml"
+    other.write_text(yaml.safe_dump(bad))
+    result = cli.invoke(app, ["roadmap", "check", str(other)])
+    assert result.exit_code == 1 and "'ghost'" in result.output

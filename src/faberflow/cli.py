@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -46,6 +47,18 @@ from faberflow.persistence import (
     project_lock,
 )
 from faberflow.prompts import PromptLibrary
+from faberflow.roadmap import (
+    FeatureProgress,
+    FeatureStatus,
+    Roadmap,
+    RoadmapError,
+    feature_objective,
+    idle_reason,
+    load_roadmap,
+    next_feature,
+    pending_actions,
+    roadmap_schema,
+)
 from faberflow.scaffold import scaffold
 from faberflow.session import (
     BlockedTask,
@@ -59,6 +72,7 @@ from faberflow.session import (
     purge_orphans,
     reset_task_worktree,
     resume_task,
+    roadmap_progress,
     start_master,
 )
 from faberflow.state import (
@@ -89,6 +103,7 @@ _EXPECTED_ERRORS = (
     GoToolchainError,
     ProjectBusyError,
     WorktreeSafetyError,
+    RoadmapError,
 )
 _STATUS_STYLE = {
     TaskStatus.PENDING: "dim",
@@ -694,3 +709,141 @@ def reset_worktree(
 def version() -> None:
     """Print the Faberflow version."""
     console.print(__version__)
+
+
+# ---------------------------------------------------------------- roadmap
+
+roadmap_app = typer.Typer(
+    no_args_is_help=True,
+    help="Run a milestone: an ordered list of features, one session each.",
+)
+app.add_typer(roadmap_app, name="roadmap")
+
+RoadmapFile = Annotated[
+    Path | None,
+    typer.Argument(help="Roadmap YAML (default: .faberflow/roadmap.yaml)."),
+]
+_FEATURE_STYLE = {
+    FeatureStatus.NOT_STARTED: "cyan",
+    FeatureStatus.WAITING: "dim",
+    FeatureStatus.IN_PROGRESS: "yellow",
+    FeatureStatus.AWAITING_MERGE: "magenta",
+    FeatureStatus.MERGED: "green",
+    FeatureStatus.ABORTED: "red",
+}
+
+
+def _load_roadmap(paths: ProjectPaths, file: Path | None) -> Roadmap:
+    return load_roadmap(file or paths.roadmap_file)
+
+
+def _print_progress(roadmap: Roadmap, progress: list[FeatureProgress]) -> None:
+    table = Table(title=f"Milestone {roadmap.milestone_id} · {roadmap.title}")
+    for column in ("Feature", "Session", "Status", "Depends on", "Detail"):
+        table.add_column(column)
+    for item in progress:
+        style = _FEATURE_STYLE[item.status]
+        table.add_row(
+            item.feature.feature_id,
+            item.session_id,
+            f"[{style}]{item.status}[/]",
+            ", ".join(item.feature.depends_on) or "-",
+            item.detail[:100],
+        )
+    console.print(table)
+
+
+def _print_next(progress: list[FeatureProgress], base_branch: str) -> None:
+    actions = pending_actions(progress, base_branch)
+    for action in actions:
+        console.print(action)
+    upcoming = next_feature(progress)
+    if upcoming is not None:
+        console.print(
+            "Next: [bold]faberflow roadmap run[/] "
+            f"({upcoming.feature.feature_id})"
+        )
+    elif not actions:
+        console.print(idle_reason(progress, base_branch))
+
+
+@roadmap_app.command("schema")
+def roadmap_schema_command(
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Write to a file, not stdout."),
+    ] = None,
+) -> None:
+    """Print the roadmap JSON Schema, for an LLM to write against."""
+    text = json.dumps(roadmap_schema(), indent=2)
+    if output is None:
+        typer.echo(text)
+        return
+    output.write_text(text + "\n", encoding="utf-8")
+    console.print(f"wrote {output}")
+
+
+@roadmap_app.command("check")
+def roadmap_check(file: RoadmapFile = None) -> None:
+    """[host/sandbox] Validate a roadmap file; no state or LLM needed."""
+    with _cli_errors():
+        roadmap = _load_roadmap(ProjectPaths.discover(), file)
+        console.print(
+            f"[green]ok[/] {roadmap.milestone_id}: "
+            f"{len(roadmap.features)} features"
+        )
+        for feature in roadmap.features:
+            deps = ", ".join(feature.depends_on) or "-"
+            console.print(f"  {feature.feature_id}  (after: {deps})")
+
+
+@roadmap_app.command("status")
+def roadmap_status(file: RoadmapFile = None) -> None:
+    """[sandbox] Show each feature's status and what to do next."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        roadmap = _load_roadmap(paths, file)
+        with _open(paths, with_llm=False) as (rt, graphs, _saver):
+            progress = roadmap_progress(rt, graphs, roadmap)
+            base = rt.config.git.base_branch
+        _print_progress(roadmap, progress)
+        _print_next(progress, base)
+
+
+@roadmap_app.command("run")
+def roadmap_run(file: RoadmapFile = None) -> None:
+    """[sandbox] Continue the milestone: one feature per invocation."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        roadmap = _load_roadmap(paths, file)
+        with _open(paths, with_llm=True, mutating=True) as (rt, graphs, _saver):
+            base = rt.config.git.base_branch
+            progress = roadmap_progress(rt, graphs, roadmap)
+            target = next_feature(progress)
+            if target is None:
+                _print_next(progress, base)
+                return
+            session_id = target.session_id
+            paths.write_current_session(session_id)
+            if target.status is FeatureStatus.NOT_STARTED:
+                feature = target.feature
+                rt.audit(session_id).master(
+                    "roadmap_feature_start",
+                    milestone=roadmap.milestone_id,
+                    feature=feature.feature_id,
+                    depends_on=feature.depends_on,
+                )
+                with console.status(
+                    f"Planning {feature.feature_id} "
+                    "(context → analyst → architect)..."
+                ):
+                    start_master(
+                        graphs,
+                        session_id,
+                        feature_objective(roadmap, feature),
+                    )
+            _drive(graphs, session_id)
+            progress = roadmap_progress(rt, graphs, roadmap)
+            current = next(p for p in progress if p.session_id == session_id)
+            if current.status is not FeatureStatus.IN_PROGRESS:
+                _print_next(progress, base)
