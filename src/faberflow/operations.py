@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import tempfile
+import traceback
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -19,6 +20,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from faberflow import git
+from faberflow.audit import AuditHook
 
 JOURNAL_NAME = "faberflow-ops.json"
 
@@ -129,6 +131,7 @@ def run_once[T](
     summarize: Callable[[T], dict[str, Any]],
     *,
     read_only: bool = False,
+    audit: AuditHook | None = None,
 ) -> tuple[T | None, dict[str, Any]]:
     """Run `invoke` unless `operation` already completed in this worktree.
 
@@ -136,11 +139,28 @@ def run_once[T](
     Raises UncertainOperation instead of re-running an unfinished attempt,
     unless the agent is `read_only` (nothing to inspect).
     """
+    emit = audit or (lambda _event, _fields: None)
     previous = _load(_journal(worktree)).get(operation)
     if previous is not None and previous.state == "completed":
         assert previous.result is not None
+        emit(
+            "operation_reused",
+            {
+                "operation": operation,
+                "attempt": previous.attempt,
+                "result": previous.result,
+            },
+        )
         return None, previous.result
     if previous is not None and previous.state == "started" and not read_only:
+        emit(
+            "operation_uncertain",
+            {
+                "operation": operation,
+                "attempt": previous.attempt,
+                "error": previous.error,
+            },
+        )
         raise UncertainOperation(operation, previous.attempt, previous.error)
     history = (
         [
@@ -156,11 +176,24 @@ def run_once[T](
         history=history,
     )
     _put(worktree, operation, started)
+    emit(
+        "operation_started",
+        {"operation": operation, "attempt": started.attempt},
+    )
     try:
         result = invoke()
         summary = summarize(result)
     except Exception as exc:
         cause = f"{type(exc).__name__}: {exc}"
+        emit(
+            "operation_failed",
+            {
+                "operation": operation,
+                "attempt": started.attempt,
+                "error": cause,
+                "traceback": traceback.format_exc(),
+            },
+        )
         with contextlib.suppress(OSError, JournalError):
             _put(
                 worktree, operation, started.model_copy(update={"error": cause})
@@ -172,5 +205,9 @@ def run_once[T](
         worktree,
         operation,
         started.model_copy(update={"state": "completed", "result": summary}),
+    )
+    emit(
+        "operation_completed",
+        {"operation": operation, "attempt": started.attempt, "result": summary},
     )
     return result, summary

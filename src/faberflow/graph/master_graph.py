@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +15,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 
-from faberflow import git, operations
-from faberflow.agents import AuditHook, StructuredOutputError
+from faberflow import __version__, git, operations
+from faberflow.agents import StructuredOutputError
+from faberflow.audit import AuditHook
 from faberflow.graph.runtime import (
     Runtime,
+    agent_audit_hook,
     logged_master_node,
-    task_audit_hook,
     thread_config,
 )
 from faberflow.graph.task_graph import HUMAN_BLOCKER_GATE
@@ -34,6 +37,7 @@ from faberflow.policy import AccessPolicy, plan_errors
 from faberflow.scheduler import select_wave
 from faberflow.state import (
     ArchitecturePlan,
+    HumanDecision,
     MasterAgentNode,
     MasterPhase,
     MasterRecovery,
@@ -203,33 +207,53 @@ def build_master_graph(
     prefix = rt.config.git.branch_prefix
     root = rt.paths.root
 
-    def hook(
-        state: MasterState, agent: str, task_id: str = "master"
-    ) -> AuditHook:
-        return task_audit_hook(rt.audit(state.session_id), agent, task_id)
+    def hook(state: MasterState, source: str) -> AuditHook:
+        return agent_audit_hook(
+            rt.audit(state.session_id),
+            source,
+            master_operation(state, source),
+        )
+
+    def log_decision(
+        state: MasterState, gate: str, decision: HumanDecision, **context: Any
+    ) -> None:
+        rt.audit(state.session_id).master(
+            "human_decision",
+            gate=gate,
+            action=decision.action,
+            feedback=decision.feedback,
+            **context,
+        )
 
     # ------------------------------------------------------------ planning
 
     def context_resolver(state: MasterState) -> dict[str, Any]:
+        planning_base = git.resolve_commit(root, rt.config.git.base_branch)
+        rt.audit(state.session_id).master(
+            "session_start",
+            faberflow=__version__,
+            python=sys.version.split()[0],
+            objective=state.objective,
+            planning_base=planning_base,
+            config=rt.config.model_dump(mode="json"),
+        )
         return {
             "context": resolve_context(rt),
-            "planning_base": git.resolve_commit(
-                root, rt.config.git.base_branch
-            ),
+            "planning_base": planning_base,
             "phase": MasterPhase.PLANNING,
         }
 
     def business_analyst(state: MasterState) -> dict[str, Any]:
         context = state.context
         assert context is not None
+        audit = hook(state, "business_analyst")
         _requirements, done = operations.run_once(
             root,
             master_operation(state, "business_analyst"),
-            lambda: rt.suite.business_analyst(
-                state.objective, context, hook(state, "business_analyst")
-            ),
+            lambda: rt.suite.business_analyst(state.objective, context, audit),
             lambda requirements: requirements.model_dump(mode="json"),
             read_only=True,
+            audit=audit,
         )
         return {
             "requirements": Requirements.model_validate(done),
@@ -240,6 +264,7 @@ def build_master_graph(
         """One bounded, journaled planning attempt per node run."""
         context, requirements = state.context, state.requirements
         assert context is not None and requirements is not None
+        audit = hook(state, "software_architect")
         feedback = state.plan_feedback
         if state.plan_diagnostics:
             feedback = (
@@ -255,7 +280,7 @@ def build_master_graph(
                     requirements,
                     feedback,
                     rt.tool_config(root, AccessPolicy.read_only("architect")),
-                    hook(state, "software_architect"),
+                    audit,
                 )
             except StructuredOutputError as exc:
                 return {"errors": exc.errors}
@@ -270,6 +295,7 @@ def build_master_graph(
             design,
             lambda attempt: attempt,
             read_only=True,
+            audit=audit,
         )
         progress: dict[str, Any] = {"agent_runs": state.agent_runs + 1}
         if "plan" in done:
@@ -346,6 +372,14 @@ def build_master_graph(
         decision = state.task_approval
         if decision is None:
             return {"route": GATE_TASK_APPROVAL}
+        log_decision(
+            state,
+            GATE_TASK_APPROVAL,
+            decision,
+            plan_tasks=[t.task_id for t in state.plan.tasks]
+            if state.plan
+            else None,
+        )
         if decision.action == "approve":
             if state.plan is None:
                 return {"task_approval": None, "route": GATE_TASK_APPROVAL}
@@ -441,6 +475,12 @@ def build_master_graph(
             contextvars.Context().run(task_graph.invoke, payload, config)
             final = child_record(task_graph, dispatch.session_id, record)
         except Exception as exc:  # isolate failures to this task's thread
+            log.master(
+                "task_error",
+                task_id=task_id,
+                error=f"{type(exc).__name__}: {exc}",
+                traceback=traceback.format_exc(),
+            )
             final = record.model_copy(
                 update={
                     "status": TaskStatus.BLOCKED,
@@ -561,7 +601,10 @@ def build_master_graph(
     def run_unit_tests(state: MasterState) -> dict[str, Any]:
         wt = Path(state.integration_path)
         guarded = run_guarded(
-            rt.test_runner(), wt, list(rt.driver.default_test_target)
+            rt.test_runner(),
+            wt,
+            list(rt.driver.default_test_target),
+            hook(state, "run_unit_tests"),
         )
         paused = integration_pause(
             guarded, "run_unit_tests", state.current_merge
@@ -603,6 +646,7 @@ def build_master_graph(
             {m for t in merged_tasks for m in t.mutates_modules},
         )
         operation = master_operation(state, "reconciliation")
+        audit = hook(state, "reconciliation")
         try:
             operations.run_once(
                 wt,
@@ -611,13 +655,10 @@ def build_master_graph(
                     merged_tasks,
                     test_output,
                     rt.tool_config(wt, policy),
-                    hook(
-                        state,
-                        "reconciliation",
-                        state.current_merge or "integration",
-                    ),
+                    audit,
                 ),
                 lambda _run: {},
+                audit=audit,
             )
         except operations.UncertainOperation as exc:
             return uncertain_pause(state, "reconciliation_agent", exc)
@@ -655,6 +696,13 @@ def build_master_graph(
         decision = state.conflict_decision
         if decision is None:
             return {"route": GATE_MERGE_CONFLICT}
+        log_decision(
+            state,
+            GATE_MERGE_CONFLICT,
+            decision,
+            recovery=state.recovery,
+            conflict=state.merge_conflict,
+        )
         if decision.action == "abort":
             return {
                 "conflict_decision": None,
@@ -743,6 +791,7 @@ def build_master_graph(
         wt = Path(state.integration_path)
         policy = AccessPolicy.for_docs("technical_writer")
         operation = master_operation(state, "technical_writer")
+        audit = hook(state, "technical_writer")
         try:
             _run, done = operations.run_once(
                 wt,
@@ -751,9 +800,10 @@ def build_master_graph(
                     plan,
                     state.requirements,
                     rt.tool_config(wt, policy),
-                    hook(state, "technical_writer"),
+                    audit,
                 ),
                 lambda r: {"summary": r.output.summary if r.output else ""},
+                audit=audit,
             )
         except operations.UncertainOperation as exc:
             return uncertain_pause(state, "technical_writer", exc)
@@ -800,7 +850,10 @@ def build_master_graph(
             return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
         head = git.head_commit(wt)
         guarded = run_guarded(
-            rt.test_runner(), wt, list(rt.driver.default_test_target)
+            rt.test_runner(),
+            wt,
+            list(rt.driver.default_test_target),
+            hook(state, "final_verification"),
         )
         paused = integration_pause(
             guarded, "final_verification", state.current_merge
@@ -830,6 +883,12 @@ def build_master_graph(
         decision = state.integration_decision
         if decision is None:
             return {"route": GATE_INTEGRATION}
+        log_decision(
+            state,
+            GATE_INTEGRATION,
+            decision,
+            verified_commit=state.verified_commit,
+        )
         if decision.action != "approve":
             return {"phase": MasterPhase.ABORTED, "route": END}
         wt = Path(state.integration_path)

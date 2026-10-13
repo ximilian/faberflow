@@ -238,6 +238,12 @@ def purge_orphans(
             continue
         rt.worktrees.remove(path)
         removed.append(path)
+        rt.audit(orphan.worktree.session_id).master(
+            "worktree_purged",
+            path=str(path),
+            reason=orphan.reason,
+            dirty=orphan.dirty,
+        )
     rt.worktrees.prune()
     for session_dir in {o.worktree.path.parent for o in orphans}:
         if session_dir.is_dir() and not any(session_dir.iterdir()):
@@ -274,7 +280,14 @@ def reset_task_worktree(
     if record.status is TaskStatus.COMPLETED:
         raise SessionError(f"task {task_id!r} already completed")
     branch = task_branch(session_id, task_id, rt.config.git.branch_prefix)
-    rt.worktrees.remove(
-        rt.paths.task_worktree(session_id, task_id), delete_branch=branch
+    worktree = rt.paths.task_worktree(session_id, task_id)
+    rt.audit(session_id).master(
+        "task_reset",
+        task_id=task_id,
+        branch=branch,
+        status=record.status,
+        error=record.error,
+        dirty=rt.worktrees.is_dirty(worktree) if worktree.exists() else False,
     )
+    rt.worktrees.remove(worktree, delete_branch=branch)
     saver.delete_thread(task_thread_id(session_id, task_id))

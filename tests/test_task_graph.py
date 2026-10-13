@@ -104,9 +104,7 @@ def test_happy_path_red_green_refactor(
         "phase_refactor",
     ]
     logs = runtime.paths.session_logs(SESSION)
-    assert (logs / "phase_red_t-add.jsonl").is_file() and (
-        logs / "verify_green_t-add.jsonl"
-    ).is_file()
+    assert (logs / "task_t-add.jsonl").is_file()
 
 
 def test_red_rejects_tests_that_pass_and_blocks(
@@ -236,10 +234,10 @@ def test_agent_node_replay_after_crash_does_not_repeat_work(
     state, config = _prepare(runtime, "add")
     original = AuditLog.task
 
-    def crash_after(self, agent_name, task_id, event, **fields):
+    def crash_after(self, task_id, event, **fields):
         if event == "node_end" and fields.get("node") == node:
             raise OSError("crash after the node's side effects")
-        return original(self, agent_name, task_id, event, **fields)
+        return original(self, task_id, event, **fields)
 
     monkeypatch.setattr(AuditLog, "task", crash_after)
     with pytest.raises(OSError):

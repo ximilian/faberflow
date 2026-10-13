@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from faberflow.audit import AuditLog
+from faberflow.audit import INVOCATION, AuditLog
 from faberflow.config import load_config
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
@@ -78,6 +78,15 @@ def _approve_plan(graphs) -> None:
     continue_master(graphs, SESSION)
 
 
+def _events(runtime: Runtime, name: str = "master.jsonl") -> list[dict]:
+    path = runtime.paths.session_logs(SESSION) / name
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _of(events: list[dict], kind: str) -> list[dict]:
+    return [e for e in events if e["event"] == kind]
+
+
 def test_full_pipeline_with_structural_merge(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
@@ -141,7 +150,7 @@ def test_full_pipeline_with_structural_merge(
     assert {"node_start", "node_end", "task_dispatch", "task_settled"} <= {
         e["event"] for e in events
     }
-    assert (logs / "phase_green_t-mul.jsonl").is_file()
+    assert (logs / "task_t-mul.jsonl").is_file()
 
     orphans = find_orphans(runtime, graphs)
     assert {o.worktree.name for o in orphans} == {
@@ -152,6 +161,13 @@ def test_full_pipeline_with_structural_merge(
     }
     purge_orphans(runtime, orphans)
     assert not (runtime.paths.worktrees_dir / SESSION).exists()
+    purged = _of(_events(runtime), "worktree_purged")
+    assert {Path(p["path"]).name for p in purged} == {
+        "t-add",
+        "t-mul",
+        "_integration",
+        "_setup",
+    }
     assert "faberflow/proj-alpha-001/integration" in git(
         root, "branch", "--list"
     )
@@ -354,6 +370,13 @@ def test_blocked_task_does_not_stop_siblings_and_resumes(
         HumanDecision(action="retry", feedback="use multiplication"),
     )
     assert child.next == ()
+    (decision,) = _of(_events(runtime, "task_t-mul.jsonl"), "human_decision")
+    assert (decision["gate"], decision["action"], decision["feedback"]) == (
+        "human_blocker_gate",
+        "retry",
+        "use multiplication",
+    )
+    assert "PhaseGreen attempts" in decision["reason"]
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_INTEGRATION,)
     assert _state(graphs).merged == ["t-add", "t-mul"]
@@ -429,6 +452,9 @@ def test_reset_worktree_redispatches_task(
         reset_task_worktree(runtime, graphs, saver, SESSION, "t-add")
     reset_task_worktree(runtime, graphs, saver, SESSION, "t-mul")
     assert not worktree.exists()
+    (reset,) = _of(_events(runtime), "task_reset")
+    assert reset["task_id"] == "t-mul" and reset["dirty"] is True
+    assert "PhaseGreen attempts" in reset["error"]
     assert (
         graphs.task.get_state(
             {"configurable": {"thread_id": f"{SESSION}:task:t-mul"}}
@@ -761,3 +787,119 @@ def test_rejected_plan_attempt_is_not_requested_again_on_replay(
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
     assert len(_architect_feedback(fake_suite)) == 2
+
+
+def test_trail_ties_events_to_checkpoints_commits_and_decisions(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    start_master(graphs, SESSION, "Add add")
+    _approve_plan(graphs)
+    apply_gate_decision(
+        graphs,
+        SESSION,
+        "integration_decision",
+        HumanDecision(action="approve", feedback="looks right"),
+    )
+    continue_master(graphs, SESSION)
+
+    master = _events(runtime)
+    (start,) = _of(master, "session_start")
+    assert start["objective"] == "Add add"
+    assert start["config"]["git"]["base_branch"] == "main"
+    assert {e["invocation"] for e in master} == {INVOCATION}
+    assert all(
+        e["thread_id"] == SESSION and isinstance(e["step"], int)
+        for e in _of(master, "node_end")
+    )
+    assert [
+        (e["gate"], e["action"], e["feedback"])
+        for e in _of(master, "human_decision")
+    ] == [
+        ("gate_human_task_approval", "approve", ""),
+        ("gate_human_integration", "approve", "looks right"),
+    ]
+    planning = {
+        e["source"]: e["operation"] for e in _of(master, "operation_completed")
+    }
+    assert planning["business_analyst"] == f"{SESSION}:business_analyst:0"
+    assert "software_architect" in planning and "technical_writer" in planning
+    assert {t["source"] for t in _of(master, "test_run")} == {
+        "run_unit_tests",
+        "final_verification",
+    }
+
+    task = _events(runtime, "task_t-add.jsonl")
+    assert {e["thread_id"] for e in _of(task, "node_end")} == {
+        f"{SESSION}:task:t-add"
+    }
+    red = next(e for e in _of(task, "node_start") if e["node"] == "verify_red")
+    red_end = next(
+        e for e in _of(task, "node_end") if e["node"] == "verify_red"
+    )
+    assert red["head"] and red["head"] != red_end["head"]  # red commit made
+    assert red_end["update"]["route"] == "phase_green"
+    run = next(e for e in _of(task, "test_run") if e["source"] == "verify_red")
+    assert "tests/test_add.py" in run["raw_output"]
+    assert run["outcome"] != "passed" and run["targets"] == [
+        "tests/test_add.py"
+    ]
+    worktree = runtime.paths.task_worktree(SESSION, "t-add")
+    assert run["operation"] in git(worktree, "log", "--format=%B")
+    (tool,) = [e for e in _of(task, "tool_call") if e["source"] == "phase_red"]
+    assert tool["operation"].startswith(f"{SESSION}:t-add:phase_red:")
+
+    values = master_snapshot(graphs, SESSION).values
+    assert values["latest_test_result"].raw_output == ""
+
+
+def test_failed_planning_call_leaves_a_traceback(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    original = fake_suite.business_analyst
+
+    def flaky_analyst(objective, context, audit=None):
+        requirements = original(objective, context, audit)
+        raise TimeoutError("provider timed out")
+        return requirements  # pragma: no cover
+
+    fake_suite.business_analyst = flaky_analyst  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError):
+        start_master(graphs, SESSION, "objective")
+
+    master = _events(runtime)
+    (failed,) = _of(master, "operation_failed")
+    assert failed["source"] == "business_analyst"
+    assert "TimeoutError: provider timed out" in failed["traceback"]
+    (error,) = _of(master, "node_error")
+    assert error["node"] == "business_analyst"
+    assert error["error"] == "TimeoutError: provider timed out"
+    assert "Traceback" in error["traceback"] and error["thread_id"] == SESSION
+
+
+def test_task_crash_is_traced_with_its_traceback(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    start_master(graphs, SESSION, "objective")
+    ensure = runtime.worktrees.ensure
+
+    def failing_ensure(path, *args, **kwargs):
+        if path.name == "t-add":
+            raise RuntimeError("disk full")
+        return ensure(path, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.worktrees, "ensure", failing_ensure)
+    _approve_plan(graphs)
+
+    (error,) = _of(_events(runtime), "task_error")
+    assert error["task_id"] == "t-add"
+    assert error["error"] == "RuntimeError: disk full"
+    assert "disk full" in error["traceback"]
+    assert _state(graphs).tasks["t-add"].status is TaskStatus.BLOCKED

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+from langgraph.config import get_config
 from pydantic import BaseModel
 
-from faberflow.agents import AgentSuite, AuditHook
-from faberflow.audit import AuditLog
+from faberflow import git
+from faberflow.agents import AgentSuite
+from faberflow.audit import AuditHook, AuditLog
 from faberflow.config import FaberflowConfig, LimitsConfig
 from faberflow.drivers import LanguageDriver, get_driver
 from faberflow.harness import TestRunner
@@ -91,70 +94,109 @@ def thread_config(thread_id: str) -> RunnableConfig:
     }
 
 
-def task_audit_hook(log: AuditLog, agent_name: str, task_id: str) -> AuditHook:
-    return lambda event, fields: log.task(agent_name, task_id, event, **fields)
+def agent_audit_hook(
+    log: AuditLog, source: str, operation: str, task_id: str | None = None
+) -> AuditHook:
+    """Tag a step's events with its source and replay-journal operation id."""
+    context = {"source": source, "operation": operation}
+
+    def emit(event: str, fields: dict[str, Any]) -> None:
+        record = {**context, **fields}
+        if task_id is None:
+            log.master(event, **record)
+        else:
+            log.task(task_id, event, **record)
+
+    return emit
 
 
-def _summarize(update: Any) -> dict[str, Any]:
+def _run_context() -> dict[str, Any]:
+    """Locate the running node in the checkpoint history."""
+    try:
+        config = get_config()
+    except RuntimeError:
+        return {}
+    return {
+        "thread_id": config.get("configurable", {}).get("thread_id"),
+        "step": config.get("metadata", {}).get("langgraph_step"),
+    }
+
+
+def _head(worktree: str | None) -> str:
+    if not worktree:
+        return ""
+    try:
+        return git.head_commit(Path(worktree))
+    except git.GitError, OSError:
+        return ""
+
+
+def _update_fields(update: Any) -> dict[str, Any]:
     if not isinstance(update, dict):
         return {"update": type(update).__name__}
-    return {"keys": sorted(update), "route": update.get("route", "")}
+    # Agent messages are already traced turn by turn.
+    return {
+        "route": update.get("route", ""),
+        "update": {k: v for k, v in update.items() if k != "messages"},
+    }
+
+
+def _logged[S: BaseModel](
+    rt: Runtime,
+    name: str,
+    fn: Callable[[S], dict[str, Any]],
+    emitter: Callable[[AuditLog, S], Callable[..., None]],
+    worktree: Callable[[S], str | None],
+) -> Callable[..., dict[str, Any]]:
+    @wraps(fn)
+    def wrapper(state: S) -> dict[str, Any]:
+        emit = emitter(rt.audit(state.session_id), state)  # type: ignore[attr-defined]
+        where = worktree(state)
+        context = {"node": name, **_run_context()}
+        started = time.monotonic()
+        emit("node_start", head=_head(where), **context)
+        try:
+            update = fn(state)
+        except Exception as exc:
+            emit(
+                "node_error",
+                error=f"{type(exc).__name__}: {exc}",
+                traceback=traceback.format_exc(),
+                head=_head(where),
+                **context,
+            )
+            raise
+        emit(
+            "node_end",
+            duration_s=round(time.monotonic() - started, 3),
+            head=_head(where),
+            **context,
+            **_update_fields(update),
+        )
+        return update
+
+    return wrapper
 
 
 def logged_master_node[S: BaseModel](
     rt: Runtime, name: str, fn: Callable[[S], dict[str, Any]]
 ) -> Callable[..., dict[str, Any]]:
-    @wraps(fn)
-    def wrapper(state: S) -> dict[str, Any]:
-        log = rt.audit(state.session_id)  # type: ignore[attr-defined]
-        started = time.monotonic()
-        log.master("node_start", node=name)
-        try:
-            update = fn(state)
-        except Exception as exc:
-            log.master(
-                "node_error", node=name, error=f"{type(exc).__name__}: {exc}"
-            )
-            raise
-        log.master(
-            "node_end",
-            node=name,
-            duration_s=round(time.monotonic() - started, 3),
-            **_summarize(update),
-        )
-        return update
-
-    return wrapper
+    return _logged(
+        rt,
+        name,
+        fn,
+        lambda log, _state: log.master,
+        lambda state: getattr(state, "integration_path", None),
+    )
 
 
 def logged_task_node[S: BaseModel](
     rt: Runtime, name: str, fn: Callable[[S], dict[str, Any]]
 ) -> Callable[..., dict[str, Any]]:
-    @wraps(fn)
-    def wrapper(state: S) -> dict[str, Any]:
-        log = rt.audit(state.session_id)  # type: ignore[attr-defined]
-        task_id = state.task.task_id  # type: ignore[attr-defined]
-        started = time.monotonic()
-        log.task(name, task_id, "node_start", node=name)
-        try:
-            update = fn(state)
-        except Exception as exc:
-            log.task(
-                name,
-                task_id,
-                "node_error",
-                node=name,
-                error=f"{type(exc).__name__}: {exc}",
-            )
-            raise
-        log.task(
-            name,
-            task_id,
-            "node_end",
-            node=name,
-            duration_s=round(time.monotonic() - started, 3),
-            **_summarize(update),
-        )
-        return update
-
-    return wrapper
+    return _logged(
+        rt,
+        name,
+        fn,
+        lambda log, state: partial(log.task, state.task.task_id),  # type: ignore[attr-defined]
+        lambda state: getattr(state, "worktree_path", None),
+    )

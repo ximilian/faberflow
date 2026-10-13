@@ -12,9 +12,10 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from faberflow import git, operations
-from faberflow.agents import AgentRun, AuditHook
+from faberflow.agents import AgentRun
+from faberflow.audit import AuditHook
 from faberflow.drivers import ASTParseError
-from faberflow.graph.runtime import Runtime, logged_task_node, task_audit_hook
+from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
 from faberflow.harness import GuardedResult, evaluate_red, run_guarded
 from faberflow.policy import AccessPolicy
 from faberflow.sanitize import compact_history
@@ -122,9 +123,12 @@ def build_task_graph(
     limits = rt.limits
     runner = rt.test_runner()
 
-    def hook(state: TDDTaskState, agent: str) -> AuditHook:
-        return task_audit_hook(
-            rt.audit(state.session_id), agent, state.task.task_id
+    def hook(state: TDDTaskState, source: str) -> AuditHook:
+        return agent_audit_hook(
+            rt.audit(state.session_id),
+            source,
+            operation_id(state, source),
+            state.task.task_id,
         )
 
     def run_agent(
@@ -140,6 +144,7 @@ def build_task_graph(
                 operation_id(state, node),
                 invoke,
                 lambda r: {"summary": r.output.summary if r.output else ""},
+                audit=hook(state, node),
             )
         except operations.UncertainOperation as exc:
             recovery = TaskRecovery(
@@ -179,7 +184,10 @@ def build_task_graph(
         reverted = revert_unexpected(worktree, red_policy(state.task))
         changed = git.changed_paths(worktree)
         guarded = run_guarded(
-            runner, worktree, rt.driver.test_targets(state.task.test_files)
+            runner,
+            worktree,
+            rt.driver.test_targets(state.task.test_files),
+            hook(state, "verify_red"),
         )
         paused = pause_update(guarded, "verify_red")
         if paused is not None:
@@ -273,7 +281,10 @@ def build_task_graph(
             return {"route": "syntax_recovery", "syntax_error": issue}
 
         guarded = run_guarded(
-            runner, worktree, rt.driver.test_targets(state.task.test_files)
+            runner,
+            worktree,
+            rt.driver.test_targets(state.task.test_files),
+            hook(state, "verify_green"),
         )
         result = guarded.result
         update: dict[str, Any] = {
@@ -347,6 +358,15 @@ def build_task_graph(
         stay = {"human_decision": None, "route": HUMAN_BLOCKER_GATE}
         if decision is None:
             return {"route": HUMAN_BLOCKER_GATE}
+        rt.audit(state.session_id).task(
+            state.task.task_id,
+            "human_decision",
+            gate=HUMAN_BLOCKER_GATE,
+            action=decision.action,
+            feedback=decision.feedback,
+            reason=state.blocker_reason,
+            recovery=state.recovery,
+        )
         if decision.action == "abort":
             return {
                 **cleared,
@@ -429,7 +449,10 @@ def build_task_graph(
             None
             if broken
             else run_guarded(
-                runner, worktree, rt.driver.test_targets(state.task.test_files)
+                runner,
+                worktree,
+                rt.driver.test_targets(state.task.test_files),
+                hook(state, "verify_refactor"),
             )
         )
         if guarded is not None:

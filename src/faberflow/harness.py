@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import errno
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
 from faberflow import git
+from faberflow.audit import AuditHook
 from faberflow.drivers.test_profiles import TestProfile
 from faberflow.execution import (
     DEFAULT_MAX_OUTPUT_BYTES,
@@ -138,6 +139,7 @@ class TestRunner:
                 raw, self.profile, cwd, self.token_budget
             ),
             duration_seconds=proc.duration_seconds,
+            raw_output=raw,
         )
 
 
@@ -176,13 +178,43 @@ def _uninspectable(
         exit_code=ran.exit_code if ran else -1,
         outcome=TestOutcome.INFRA_ERROR,
         output=f"{output}\n\n{ran.output}" if ran else output,
+        raw_output=ran.raw_output if ran else "",
     )
 
 
 def run_guarded(
-    executor: TestExecutor, cwd: Path, targets: list[str]
+    executor: TestExecutor,
+    cwd: Path,
+    targets: list[str],
+    audit: AuditHook | None = None,
 ) -> GuardedResult:
     """Run tests and report the persistent repository changes they made."""
+    guarded = _run_guarded(executor, cwd, targets)
+    result = guarded.result
+    if audit is not None:
+        audit(
+            "test_run",
+            {
+                "cwd": str(cwd),
+                "targets": targets,
+                "command": result.command,
+                "exit_code": result.exit_code,
+                "outcome": result.outcome,
+                "duration_seconds": result.duration_seconds,
+                "output": result.output,
+                "raw_output": result.raw_output,
+                "tree_changes": guarded.changes.describe(),
+            },
+        )
+    if result.raw_output:
+        result = result.model_copy(update={"raw_output": ""})
+        guarded = replace(guarded, result=result)
+    return guarded
+
+
+def _run_guarded(
+    executor: TestExecutor, cwd: Path, targets: list[str]
+) -> GuardedResult:
     try:
         before = git.snapshot_tree(cwd)
     except (git.GitError, OSError) as exc:

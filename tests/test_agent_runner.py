@@ -107,6 +107,49 @@ def test_agent_loop_executes_tools_with_receipts(
     # second LLM call saw the full payload of the current turn
     assert "x = 1" in model.seen[1][-1].content
     assert [e for e, _ in events].count("tool_call") == 3
+    start = events[0]
+    assert start[0] == "agent_start"
+    assert start[1]["system_prompt"] == "sys"
+    assert start[1]["instruction"] == "implement"
+    assert "read_file" in start[1]["tools"]
+    turns = [f for e, f in events if e == "llm_turn"]
+    assert turns[0]["tool_calls"][0]["args"] == {"filepath": "main.py"}
+    assert turns[-1]["content"] == "done"
+    calls = [f for e, f in events if e == "tool_call"]
+    assert "x = 1" in calls[0]["output"]  # full output, not the receipt
+    assert calls[0]["receipt"] == tool_messages[0].content
+    assert calls[1]["error"] and "escapes" in calls[1]["output"]
+    (produced,) = [f for e, f in events if e == "structured_output"]
+    assert produced["output"] == AgentReport(summary="all good")
+
+
+def test_written_file_content_reaches_the_trail(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(
+        responses=[
+            _call(
+                "write_whole_file",
+                "w1",
+                filepath="new.py",
+                content="VALUE = 1\n",
+            ),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    events: list[tuple[str, dict]] = []
+    ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+        window=12,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path, writable=("new.py",)), AgentReport)
+    (call,) = [f for e, f in events if e == "tool_call"]
+    assert call["args"]["content"] == "VALUE = 1\n"
 
 
 def test_agent_stops_at_max_iterations_and_cleans_dangling_calls(
@@ -189,6 +232,19 @@ def test_rejected_structured_output_is_a_typed_error(
     assert any(expected in e for e in error.errors)
     assert "x" * 100 not in str(error)  # model input is not echoed back
     assert error.__cause__ is not None
+
+
+def test_rejected_structured_output_is_traced_with_the_raw_input() -> None:
+    events: list[tuple[str, dict]] = []
+    agent = _structured_agent({"summary": 3, "extra": "x" * 5000})
+    agent.audit = lambda e, f: events.append((e, f))
+    with pytest.raises(StructuredOutputError):
+        agent.run("q", {}, AgentReport)
+    (rejected,) = [f for e, f in events if e == "structured_output"]
+    assert rejected["schema"] == "AgentReport"
+    assert any("summary" in e for e in rejected["errors"])
+    assert "x" * 100 in str(rejected["detail"])  # unlike the feedback errors
+    assert "output" not in rejected
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from faberflow import operations
-from faberflow.audit import AuditLog
+from faberflow.audit import INVOCATION, AuditLog
 from faberflow.persistence import (
     ProjectBusyError,
     SharedStateError,
@@ -20,6 +20,7 @@ from faberflow.persistence import (
     open_checkpointer,
     project_lock,
 )
+from faberflow.state import AgentReport
 
 MOUNTINFO = """\
 22 1 0:20 / / rw,relatime - ext4 /dev/sda1 rw
@@ -160,7 +161,7 @@ def test_audit_log_files_and_concurrency(tmp_path: Path) -> None:
 
     def worker(i: int) -> None:
         for j in range(50):
-            log.task("phase_green", f"t{i % 2}", "tool_call", n=j)
+            log.task(f"t{i % 2}", "tool_call", n=j)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
     for t in threads:
@@ -170,7 +171,7 @@ def test_audit_log_files_and_concurrency(tmp_path: Path) -> None:
     assert (tmp_path / "logs" / "s1" / "master.jsonl").is_file()
     for task in ("t0", "t1"):
         lines = (
-            (tmp_path / "logs" / "s1" / f"phase_green_{task}.jsonl")
+            (tmp_path / "logs" / "s1" / f"task_{task}.jsonl")
             .read_text()
             .splitlines()
         )
@@ -300,3 +301,48 @@ def test_read_only_attempts_rerun_after_failure(git_repo: Path) -> None:
     )
     assert summary == {"summary": "done"} and agent.calls == 2
     assert _entry(git_repo)["attempt"] == 2
+
+
+def test_operation_events_trace_every_outcome(git_repo: Path) -> None:
+    events: list[tuple[str, dict]] = []
+
+    def audit(event: str, fields: dict) -> None:
+        events.append((event, fields))
+
+    agent = EditingAgent(git_repo, failures=1)
+    with pytest.raises(operations.UncertainOperation):
+        operations.run_once(git_repo, OP, agent, _summary, audit=audit)
+    with pytest.raises(operations.UncertainOperation):
+        operations.run_once(git_repo, OP, agent, _summary, audit=audit)
+    operations.authorize_retry(git_repo, OP, 1)
+    operations.run_once(git_repo, OP, agent, _summary, audit=audit)
+    operations.run_once(git_repo, OP, agent, _summary, audit=audit)
+
+    assert [e for e, _ in events] == [
+        "operation_started",
+        "operation_failed",
+        "operation_uncertain",
+        "operation_started",
+        "operation_completed",
+        "operation_reused",
+    ]
+    failed = events[1][1]
+    assert failed["operation"] == OP and failed["attempt"] == 1
+    assert "TimeoutError: provider timed out" in failed["traceback"]
+    assert events[4][1]["result"] == {"summary": "done"}
+
+
+def test_records_are_models_aware_and_carry_the_invocation(
+    tmp_path: Path,
+) -> None:
+    log = AuditLog(tmp_path / "s1")
+    log.task("t-add", "node_end", update={"report": AgentReport(summary="ok")})
+    (record,) = [
+        json.loads(line)
+        for line in (tmp_path / "s1" / "task_t-add.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert record["invocation"] == INVOCATION
+    assert record["update"]["report"]["summary"] == "ok"
+    assert record["task_id"] == "t-add" and record["event"] == "node_end"

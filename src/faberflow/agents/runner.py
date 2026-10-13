@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,6 +11,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
+    BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolCall,
@@ -20,6 +21,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
+from faberflow.audit import AuditHook
 from faberflow.sanitize import (
     RECEIPT_KEY,
     make_receipt,
@@ -27,7 +29,6 @@ from faberflow.sanitize import (
     window_messages,
 )
 
-AuditHook = Callable[[str, dict[str, Any]], None]
 MAX_TOOL_OUTPUT_CHARS = 60_000
 MAX_ERROR_CHARS = 300
 
@@ -48,6 +49,22 @@ def _schema_errors(exc: Exception) -> list[str]:
             for e in exc.errors(include_input=False)
         ]
     return [str(exc)[:MAX_ERROR_CHARS]]
+
+
+def _rejection_detail(exc: Exception) -> Any:
+    """What the model actually sent: logged for debugging, never fed back."""
+    if isinstance(exc, ValidationError):
+        return exc.errors(include_url=False)
+    return {"error": str(exc), "llm_output": getattr(exc, "llm_output", None)}
+
+
+def _reply_metadata(reply: BaseMessage) -> dict[str, Any]:
+    meta = getattr(reply, "response_metadata", None) or {}
+    return {
+        "usage": getattr(reply, "usage_metadata", None),
+        "model": meta.get("model_name"),
+        "finish_reason": meta.get("finish_reason"),
+    }
 
 
 @dataclass
@@ -97,8 +114,10 @@ class ToolCallingAgent:
             "tool_call",
             {
                 "tool": name,
-                "args": {k: v for k, v in args.items() if k != "content"},
+                "call_id": call_id,
+                "args": args,
                 "error": is_error,
+                "output": content,
                 "receipt": receipt,
             },
         )
@@ -121,7 +140,15 @@ class ToolCallingAgent:
             HumanMessage(instruction),
         ]
         tool_errors: list[str] = []
-        self.audit("agent_start", {"agent": self.name})
+        self.audit(
+            "agent_start",
+            {
+                "agent": self.name,
+                "system_prompt": self.system_prompt,
+                "instruction": instruction,
+                "tools": sorted(self.tools),
+            },
+        )
         bound = (
             self.llm.bind_tools(list(self.tools.values()))
             if self.tools
@@ -129,17 +156,18 @@ class ToolCallingAgent:
         )
         if self.tools:
             for iteration in range(self.max_iterations):
-                reply = bound.invoke(
-                    window_messages(messages, self.window),
-                    config=_llm_config(config),
-                )
+                sent = window_messages(messages, self.window)
+                reply = bound.invoke(sent, config=_llm_config(config))
                 messages.append(reply)
                 calls = reply.tool_calls if isinstance(reply, AIMessage) else []
                 self.audit(
                     "llm_turn",
                     {
                         "iteration": iteration,
-                        "tool_calls": [c["name"] for c in calls],
+                        "messages_sent": len(sent),
+                        "content": reply.content,
+                        "tool_calls": calls,
+                        **_reply_metadata(reply),
                     },
                 )
                 if not calls:
@@ -174,9 +202,26 @@ class ToolCallingAgent:
                     else output_schema.model_validate(result)
                 )
             except (ValidationError, OutputParserException) as exc:
+                self.audit(
+                    "structured_output",
+                    {
+                        "schema": output_schema.__name__,
+                        "messages_sent": len(context),
+                        "errors": _schema_errors(exc),
+                        "detail": _rejection_detail(exc),
+                    },
+                )
                 raise StructuredOutputError(
                     output_schema.__name__, _schema_errors(exc)
                 ) from exc
+            self.audit(
+                "structured_output",
+                {
+                    "schema": output_schema.__name__,
+                    "messages_sent": len(context),
+                    "output": output,
+                },
+            )
         self.audit(
             "agent_end", {"agent": self.name, "tool_errors": len(tool_errors)}
         )
