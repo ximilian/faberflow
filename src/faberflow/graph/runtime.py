@@ -18,8 +18,14 @@ from faberflow.config import FaberflowConfig, LimitsConfig
 from faberflow.drivers import LanguageDriver, get_driver
 from faberflow.harness import TestRunner
 from faberflow.paths import ProjectPaths
+from faberflow.policy import AccessPolicy
 from faberflow.prompts import PromptLibrary
-from faberflow.tools import FORMATTER_KEY, LANGUAGE_KEY, WORKTREE_KEY
+from faberflow.tools import (
+    FORMATTER_KEY,
+    LANGUAGE_KEY,
+    POLICY_KEY,
+    WORKTREE_KEY,
+)
 from faberflow.worktree import WorktreeManager
 
 RECURSION_LIMIT = 1000
@@ -48,12 +54,15 @@ class Runtime:
     def audit(self, session_id: str) -> AuditLog:
         return AuditLog(self.paths.session_logs(session_id))
 
-    def tool_config(self, worktree: Path | str) -> RunnableConfig:
+    def tool_config(
+        self, worktree: Path | str, policy: AccessPolicy
+    ) -> RunnableConfig:
         return {
             "configurable": {
                 WORKTREE_KEY: str(worktree),
                 LANGUAGE_KEY: self.config.language.name,
                 FORMATTER_KEY: self.config.language.formatter,
+                POLICY_KEY: policy,
             }
         }
 

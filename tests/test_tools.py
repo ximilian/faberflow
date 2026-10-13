@@ -32,7 +32,11 @@ def worktree(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def cfg(worktree: Path, tool_config_for):
-    return tool_config_for(worktree)
+    return tool_config_for(
+        worktree,
+        writable=("pkg/mod.py", "pkg/new.py", "pkg/broken.py"),
+        docs=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -130,7 +134,9 @@ def test_ast_tools_reject_invalid_code(worktree: Path, cfg) -> None:
     assert (worktree / "pkg" / "mod.py").read_text() == before
 
 
-def test_write_whole_file_restrictions(worktree: Path, cfg) -> None:
+def test_write_whole_file_restrictions(
+    worktree: Path, cfg, tool_config_for
+) -> None:
     with pytest.raises(WriteRestrictedError):
         invoke_tool(
             "write_whole_file", cfg, filepath="pkg/mod.py", content="x = 1\n"
@@ -139,15 +145,16 @@ def test_write_whole_file_restrictions(worktree: Path, cfg) -> None:
         "write_whole_file", cfg, filepath="pkg/new.py", content="x=1\n"
     )
     assert (worktree / "pkg" / "new.py").read_text() == "x = 1\n"
+    test_cfg = tool_config_for(worktree, writable=("tests/test_mod.py",))
     invoke_tool(
         "write_whole_file",
-        cfg,
+        test_cfg,
         filepath="tests/test_mod.py",
         content="def test_x():\n    assert 1\n",
     )
     invoke_tool(
         "write_whole_file",
-        cfg,
+        test_cfg,
         filepath="tests/test_mod.py",
         content="def test_x():\n    assert 2\n",
     )
@@ -173,6 +180,86 @@ def test_write_whole_file_restrictions(worktree: Path, cfg) -> None:
         )
 
 
+_MUTATIONS = {
+    "replace_ast_node": {
+        "target_identifier": "foo",
+        "new_code": "def foo(x: int) -> int:\n    return 0\n",
+    },
+    "insert_ast_node": {"new_code": "def bar():\n    return 1\n"},
+    "upsert_module_statement": {
+        "statement_type": "constant",
+        "variable_name": "X",
+        "statement_code": "X = 1",
+    },
+    "add_import": {"import_statement": "import os"},
+    "write_whole_file": {"content": "x = 1\n"},
+}
+
+
+@pytest.mark.parametrize("tool_name", sorted(_MUTATIONS))
+def test_every_mutator_fails_closed(
+    worktree: Path, tool_config_for, tool_name: str
+) -> None:
+    before = (worktree / "pkg" / "mod.py").read_text()
+    for config in (
+        tool_config_for(worktree),  # no policy at all
+        tool_config_for(worktree, writable=("pkg/other.py",)),
+    ):
+        with pytest.raises(WriteRestrictedError):
+            invoke_tool(
+                tool_name,
+                config,
+                filepath="pkg/mod.py",
+                **_MUTATIONS[tool_name],
+            )
+    assert (worktree / "pkg" / "mod.py").read_text() == before
+
+
+def test_policy_cannot_be_spoofed(worktree: Path) -> None:
+    config = {
+        "configurable": {
+            "worktree_path": str(worktree),
+            "access_policy": {"writable": ["pkg/mod.py"]},
+        }
+    }
+    with pytest.raises(PathSecurityError, match="invalid access policy"):
+        invoke_tool("read_file", config, filepath="pkg/mod.py")
+
+
+def test_writes_reject_symlink_and_hardlink_aliases(
+    worktree: Path, tool_config_for
+) -> None:
+    (worktree / "alias.py").symlink_to(worktree / "pkg" / "mod.py")
+    os.link(worktree / "pkg" / "mod.py", worktree.parent / "outside.py")
+    config = tool_config_for(worktree, writable=("pkg/mod.py", "alias.py"))
+    with pytest.raises(PathSecurityError, match="symlink"):
+        invoke_tool("write_whole_file", config, filepath="alias.py", content="")
+    with pytest.raises(PathSecurityError, match="hard-linked"):
+        invoke_tool(
+            "add_import",
+            config,
+            filepath="pkg/mod.py",
+            import_statement="import os",
+        )
+
+
+def test_protected_and_runtime_paths(worktree: Path, tool_config_for) -> None:
+    config = tool_config_for(
+        worktree, writable=("pyproject.toml", ".github/ci.yml")
+    )
+    for rel in ("pyproject.toml", ".github/ci.yml"):
+        with pytest.raises(WriteRestrictedError):
+            invoke_tool("write_whole_file", config, filepath=rel, content="")
+    (worktree / ".faberflow").mkdir()
+    (worktree / ".faberflow" / "config.yaml").write_text("secret: 1\n")
+    (worktree / ".env").write_text("TOKEN=abc\n")
+    for rel in (".faberflow/config.yaml", ".env"):
+        with pytest.raises(PathSecurityError):
+            invoke_tool("read_file", config, filepath=rel)
+    out = invoke_tool("search_codebase", config, query="secret|TOKEN")
+    assert out == "[no matches]"
+
+
 EXPECTED_MATRIX = {
     "read_file": {
         Role.ARCHITECT,
@@ -195,31 +282,26 @@ EXPECTED_MATRIX = {
         Role.RECONCILIATION,
     },
     "replace_ast_node": {
-        Role.ARCHITECT,
         Role.PHASE_GREEN,
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
     },
     "insert_ast_node": {
-        Role.ARCHITECT,
         Role.PHASE_GREEN,
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
     },
     "upsert_module_statement": {
-        Role.ARCHITECT,
         Role.PHASE_GREEN,
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
     },
     "add_import": {
-        Role.ARCHITECT,
         Role.PHASE_GREEN,
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
     },
     "write_whole_file": {
-        Role.ARCHITECT,
         Role.PHASE_RED,
         Role.PHASE_GREEN,
         Role.TECH_WRITER,

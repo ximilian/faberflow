@@ -13,6 +13,7 @@ from langchain_core.runnables import RunnableConfig
 from faberflow.agents import AgentRun
 from faberflow.config import default_config, dump_config
 from faberflow.paths import ProjectPaths
+from faberflow.policy import AccessPolicy
 from faberflow.scaffold import scaffold
 from faberflow.state import (
     AgentReport,
@@ -80,11 +81,13 @@ def report(summary: str = "ok") -> AgentRun[AgentReport]:
 
 
 def add_task(task_id: str, op: str) -> TechnicalTask:
+    # Every op also registers itself, so tasks share (and serialise on) the
+    # registry and integration exercises the structural merge.
     return TechnicalTask(
         task_id=task_id,
         title=f"Implement {op}",
         description=f"Implement calc.{op}.{op}",
-        mutates_modules=[f"calc/{op}.py"],
+        mutates_modules=[f"calc/{op}.py", "calc/registry.py"],
         test_files=[f"tests/test_{op}.py"],
         acceptance_criteria=[f"{op} works"],
         signatures=[f"def {op}(a: int, b: int) -> int"],
@@ -236,11 +239,19 @@ def fake_suite() -> FakeSuite:
 
 
 @pytest.fixture
-def tool_config_for() -> Callable[[Path], RunnableConfig]:
-    def build(root: Path, language: str = "python") -> RunnableConfig:
-        return {
-            "configurable": {"worktree_path": str(root), "language": language}
-        }
+def tool_config_for() -> Callable[..., RunnableConfig]:
+    def build(
+        root: Path,
+        language: str = "python",
+        writable: tuple[str, ...] | None = None,
+        docs: bool = False,
+    ) -> RunnableConfig:
+        configurable: dict = {"worktree_path": str(root), "language": language}
+        if writable is not None or docs:
+            configurable["access_policy"] = AccessPolicy(
+                "test", frozenset(writable or ()), docs=docs
+            )
+        return {"configurable": configurable}
 
     return build
 

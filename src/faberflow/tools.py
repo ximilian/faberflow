@@ -2,33 +2,30 @@
 
 from __future__ import annotations
 
+import os
 import shutil
-import subprocess
+import tempfile
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from faberflow.drivers import LanguageDriver, get_driver
+from faberflow.execution import run_bounded
+from faberflow.policy import AccessPolicy
 
 WORKTREE_KEY = "worktree_path"
 LANGUAGE_KEY = "language"
 FORMATTER_KEY = "formatter"
+POLICY_KEY = "access_policy"
 
 MAX_READ_BYTES = 256_000
 MAX_SEARCH_LINES = 200
-_FREE_WRITE_SUFFIXES = {
-    ".md",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".json",
-    ".ini",
-    ".cfg",
-    ".txt",
-}
+MAX_SEARCH_BYTES = 1024 * 1024
+# Runtime state and local secrets are never exposed to agents.
+_UNREADABLE_DIRS = frozenset({".git", ".faberflow"})
 
 
 class PathSecurityError(PermissionError):
@@ -39,10 +36,18 @@ class WriteRestrictedError(PermissionError):
     pass
 
 
+def _unreadable(rel: str) -> bool:
+    parts = PurePosixPath(rel).parts
+    return bool(set(parts) & _UNREADABLE_DIRS) or any(
+        p == ".env" or p.startswith(".env.") for p in parts
+    )
+
+
 @dataclass(frozen=True)
 class ToolRuntime:
     root: Path
     driver: LanguageDriver
+    policy: AccessPolicy | None = None
 
     def resolve(self, filepath: str) -> Path:
         if not filepath or "\x00" in filepath:
@@ -52,9 +57,30 @@ class ToolRuntime:
             raise PathSecurityError(
                 f"path {filepath!r} escapes the active worktree boundary"
             )
-        if ".git" in candidate.relative_to(self.root).parts:
+        rel = candidate.relative_to(self.root).as_posix()
+        if ".git" in PurePosixPath(rel).parts:
             raise PathSecurityError("access to git metadata is not permitted")
+        if _unreadable(rel):
+            raise PathSecurityError(f"{rel} is not accessible to agents")
         return candidate
+
+    def writable(self, filepath: str) -> Path:
+        """Resolve a write target the trusted policy allows, without aliases."""
+        path = self.resolve(filepath)
+        rel = self.rel(path)
+        lexical = PurePosixPath(os.path.normpath(filepath)).as_posix()
+        if lexical != rel:
+            raise PathSecurityError(
+                f"{filepath!r} reaches {rel!r} through a symlink"
+            )
+        if self.policy is None or not self.policy.can_write(rel):
+            role = self.policy.role if self.policy else "this agent"
+            raise WriteRestrictedError(f"{role} may not modify {rel}")
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise PathSecurityError(f"{rel} is not a regular file")
+        if path.exists() and path.stat().st_nlink > 1:
+            raise PathSecurityError(f"{rel} is hard-linked elsewhere")
+        return path
 
     def rel(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
@@ -72,11 +98,18 @@ def runtime_from_config(config: RunnableConfig | None) -> ToolRuntime:
         configurable.get(LANGUAGE_KEY, "python"),
         configurable.get(FORMATTER_KEY),
     )
-    return ToolRuntime(root, driver)
+    policy = configurable.get(POLICY_KEY)
+    if policy is not None and not isinstance(policy, AccessPolicy):
+        raise PathSecurityError("invalid access policy")
+    return ToolRuntime(root, driver, policy)
 
 
 def _read(rt: ToolRuntime, filepath: str) -> tuple[Path, str]:
     path = rt.resolve(filepath)
+    return path, _read_path(path, filepath)
+
+
+def _read_path(path: Path, filepath: str) -> str:
     if not path.is_file():
         raise FileNotFoundError(f"{filepath} does not exist")
     if path.stat().st_size > MAX_READ_BYTES:
@@ -84,13 +117,34 @@ def _read(rt: ToolRuntime, filepath: str) -> tuple[Path, str]:
             f"{filepath} is larger than {MAX_READ_BYTES} bytes; "
             "use inspect_ast_exports"
         )
-    return path, path.read_text(encoding="utf-8")
+    return path.read_text(encoding="utf-8")
+
+
+def _read_writable(rt: ToolRuntime, filepath: str) -> tuple[Path, str]:
+    path = rt.writable(filepath)
+    return path, _read_path(path, filepath)
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _commit_source(rt: ToolRuntime, path: Path, source: str) -> None:
     rel = rt.rel(path)
     rt.driver.check_syntax(source, rel)
-    path.write_text(rt.driver.format(source, rel, rt.root), encoding="utf-8")
+    formatted = rt.driver.format(source, rel, rt.root)
+    rt.driver.check_syntax(formatted, rel)
+    _atomic_write(path, formatted)
 
 
 # ------------------------------------------------------------------- tools
@@ -116,7 +170,7 @@ def search_codebase(query: str, config: RunnableConfig) -> str:
     rg = shutil.which("rg")
     if rg is None:
         raise RuntimeError("ripgrep (`rg`) is not installed in the sandbox")
-    proc = subprocess.run(
+    proc = run_bounded(
         [
             rg,
             "--line-number",
@@ -125,21 +179,26 @@ def search_codebase(query: str, config: RunnableConfig) -> str:
             "--max-count=20",
             "--max-columns=240",
             "--glob=!.git",
+            "--glob=!.faberflow",
+            "--glob=!.env",
+            "--glob=!.env.*",
             "-e",
             query,
             ".",
         ],
-        cwd=rt.root,
-        capture_output=True,
-        text=True,
-        check=False,
+        rt.root,
         timeout=60,
+        max_output_bytes=MAX_SEARCH_BYTES,
     )
-    if proc.returncode == 1:
+    if proc.timed_out:
+        raise RuntimeError("search timed out; narrow the query")
+    if proc.returncode == 1 and not proc.stdout:
         return "[no matches]"
-    if proc.returncode != 0:
+    if proc.returncode not in (0, 1) and not proc.output_limited:
         raise RuntimeError(proc.stderr.strip() or "ripgrep failed")
     lines = [line.removeprefix("./") for line in proc.stdout.splitlines()]
+    if proc.output_limited and lines:
+        lines = [*lines[:-1], "[truncated: output limit reached]"]
     if len(lines) > MAX_SEARCH_LINES:
         lines = [
             *lines[:MAX_SEARCH_LINES],
@@ -172,7 +231,7 @@ def replace_ast_node(
     Use parent_class for methods (Go: receiver type).
     """
     rt = runtime_from_config(config)
-    path, source = _read(rt, filepath)
+    path, source = _read_writable(rt, filepath)
     _commit_source(
         rt,
         path,
@@ -197,7 +256,7 @@ def insert_ast_node(
     position: 'append', 'prepend', 'before:<name>' or 'after:<name>'.
     """
     rt = runtime_from_config(config)
-    path, source = _read(rt, filepath)
+    path, source = _read_writable(rt, filepath)
     _commit_source(
         rt,
         path,
@@ -220,7 +279,7 @@ def upsert_module_statement(
     Example export: __all__.
     """
     rt = runtime_from_config(config)
-    path, source = _read(rt, filepath)
+    path, source = _read_writable(rt, filepath)
     _commit_source(
         rt,
         path,
@@ -240,7 +299,7 @@ def add_import(
     No-op if already imported.
     """
     rt = runtime_from_config(config)
-    path, source = _read(rt, filepath)
+    path, source = _read_writable(rt, filepath)
     updated = rt.driver.add_import(source, import_statement)
     if updated == source:
         return f"Import already present in {rt.rel(path)}"
@@ -254,16 +313,14 @@ def write_whole_file(
 ) -> str:
     """Write a whole file.
 
-    Allowed only for new files, tests, configs and Markdown (incl. Mermaid
-    docs).
+    Allowed for new files and for files your role owns outright (tests,
+    documentation). Edit existing source files with the AST tools.
     """
     rt = runtime_from_config(config)
-    path = rt.resolve(filepath)
+    path = rt.writable(filepath)
     rel = rt.rel(path)
-    if path.is_dir():
-        raise IsADirectoryError(f"{rel} is a directory")
-    free = path.suffix in _FREE_WRITE_SUFFIXES or rt.driver.is_test_file(rel)
-    if path.exists() and not free:
+    whole_file_ok = not rt.driver.handles(rel) or rt.driver.is_test_file(rel)
+    if path.exists() and not whole_file_ok:
         raise WriteRestrictedError(
             f"{rel} is an existing source file; use "
             "replace_ast_node/insert_ast_node/upsert_module_statement"
@@ -271,8 +328,8 @@ def write_whole_file(
     if rt.driver.handles(rel):
         rt.driver.check_syntax(content, rel)
         content = rt.driver.format(content, rel, rt.root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+        rt.driver.check_syntax(content, rel)
+    _atomic_write(path, content)
     return f"Wrote {rel} ({len(content.splitlines())} lines)"
 
 
@@ -307,21 +364,14 @@ _MUTATORS = (
     "add_import",
 )
 
+_READERS = ("read_file", "search_codebase", "inspect_ast_exports")
+
 TOOL_ACCESS: dict[Role, frozenset[str]] = {
-    Role.ARCHITECT: frozenset(ALL_TOOLS),
-    Role.PHASE_RED: frozenset(
-        {
-            "read_file",
-            "search_codebase",
-            "inspect_ast_exports",
-            "write_whole_file",
-        }
-    ),
+    Role.ARCHITECT: frozenset(_READERS),
+    Role.PHASE_RED: frozenset({*_READERS, "write_whole_file"}),
     Role.PHASE_GREEN: frozenset(ALL_TOOLS),
     Role.SYNTAX_RECOVERY: frozenset({"read_file", *_MUTATORS}),
-    Role.RECONCILIATION: frozenset(
-        {"read_file", "search_codebase", "inspect_ast_exports", *_MUTATORS}
-    ),
+    Role.RECONCILIATION: frozenset({*_READERS, *_MUTATORS}),
     Role.TECH_WRITER: frozenset({"read_file", "write_whole_file"}),
 }
 
