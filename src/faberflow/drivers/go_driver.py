@@ -21,6 +21,7 @@ from faberflow.drivers.base import (
     LanguageDriver,
     SymbolNotFoundError,
     Unit,
+    mark_repeated,
     parse_position,
     run_formatter,
 )
@@ -430,6 +431,17 @@ class GoDriver(LanguageDriver):
 
     # ----------------------------------------------------- structural merge
 
+    @staticmethod
+    def _spans(gf: GoFile) -> list[tuple[int, int]]:
+        spans: set[tuple[int, int]] = set()
+        for decl in gf.decls:
+            spans.add(
+                (decl.group_start, decl.group_end)
+                if decl.grouped
+                else (decl.start, decl.end)
+            )
+        return sorted(spans)
+
     def units(self, source: str, filepath: str) -> list[Unit]:
         gf = self._parse(source, filepath)
         units = [Unit("package", gf.text(0, gf.package_end))]
@@ -440,23 +452,40 @@ class GoDriver(LanguageDriver):
                     gf.text(imp["start"], imp["end"]),
                 )
             )
-        seen: set[tuple[int, int]] = set()
-        for decl in gf.decls:
-            start, end = (
-                (decl.group_start, decl.group_end)
-                if decl.grouped
-                else (decl.start, decl.end)
+        decls: list[Unit] = []
+        for start, end in self._spans(gf):
+            decl = next(
+                d
+                for d in gf.decls
+                if (d.group_start if d.grouped else d.start) == start
             )
-            if (start, end) in seen:
-                continue
-            seen.add((start, end))
             key = (
                 f"group:{decl.kind}:{decl.name}"
                 if decl.grouped
                 else f"{decl.kind}:{decl.qualified}"
             )
-            units.append(Unit(key, gf.text(start, end)))
-        return units
+            decls.append(Unit(key, gf.text(start, end)))
+        return mark_repeated(units) + mark_repeated(decls)
+
+    def merge_blockers(self, source: str, filepath: str) -> list[str]:
+        """Text outside package/import specs/declarations would be dropped."""
+        gf = self._parse(source, filepath)
+        covered = [(0, gf.package_end)]
+        covered += [(i["start"], i["end"]) for i in gf.imports]
+        covered += self._spans(gf)
+        covered.sort()
+        leftover, cursor = bytearray(), 0
+        for start, end in covered:
+            if start > cursor:
+                leftover += gf.data[cursor:start]
+            cursor = max(cursor, end)
+        leftover += gf.data[cursor:]
+        residue = leftover.decode("utf-8")
+        for token in ("import", "(", ")"):
+            residue = residue.replace(token, "")
+        if residue.strip():
+            return [f"<{filepath} has comments or directives outside units>"]
+        return []
 
     def render_units(self, units: list[Unit]) -> str:
         package = next(

@@ -62,10 +62,68 @@ def test_python_structural_merge_detects_semantic_conflict() -> None:
     assert not result.clean and result.conflicts == ["def:f"]
     assert structural_merge(py, "f.py", base, None, base).conflicts
     assert (
-        structural_merge(py, "f.py", base, "def f(:\n", base)
-        .conflicts[0]
-        .startswith("<parse error")
+        "parse"
+        in (structural_merge(py, "f.py", base, "def f(:\n", base).conflicts[0])
     )
+
+
+def test_python_merge_one_sided_change_is_preserved_exactly() -> None:
+    py = PythonDriver()
+    base = 'X = """a\nb"""\n'
+    ours = 'X = """a  \nb"""\n'
+    assert structural_merge(py, "x.py", base, ours, base).source == ours
+    assert structural_merge(py, "x.py", base, base, ours).source == ours
+    assert structural_merge(py, "x.py", base, ours, ours).source == ours
+
+
+def test_python_merge_keeps_literal_whitespace_conflicts() -> None:
+    py = PythonDriver()
+    base = 'X = """a\nb"""\n\n\ndef f():\n    pass\n'
+    ours = base.replace("a\n", "a \n") + "\n\ndef g():\n    pass\n"
+    theirs = base.replace("a\n", "a  \n") + "\n\ndef h():\n    pass\n"
+    result = structural_merge(py, "x.py", base, ours, theirs)
+    assert result.conflicts == ["assign:X"]
+
+
+def test_python_merge_conflicts_on_two_sided_statement_edits() -> None:
+    py = PythonDriver()
+    base = 'events = []\nif True:\n    events.append("base")\n'
+    ours = base.replace('"base"', '"ours"')
+    theirs = base.replace('"base"', '"theirs"')
+    result = structural_merge(py, "x.py", base, ours, theirs)
+    assert not result.clean
+    assert "stable identity" in result.conflicts[0]
+
+
+def test_python_merge_one_sided_statement_edit_with_other_additions() -> None:
+    py = PythonDriver()
+    base = 'if True:\n    x = "base"\n'
+    ours = base.replace('"base"', '"ours"')
+    theirs = base + "\n\ndef g():\n    pass\n"
+    result = structural_merge(py, "x.py", base, ours, theirs)
+    assert result.clean
+    source = result.source or ""
+    assert source.count("if True") == 1 and '"ours"' in source
+    assert "def g" in source
+
+
+def test_merge_units_conflicts_on_two_sided_reorder() -> None:
+    base = [u("a"), u("b"), u("c")]
+    _, conflicts = merge_units(
+        base, [u("b"), u("a"), u("c")], [u("a"), u("c"), u("b")]
+    )
+    assert conflicts == ["<declarations reordered on both sides>"]
+    merged, conflicts = merge_units(
+        base, [u("a"), u("b"), u("c"), u("d")], [u("c"), u("a"), u("b")]
+    )
+    assert not conflicts
+    # `d` follows its own-side predecessor `c`.
+    assert [m.key for m in merged] == ["c", "d", "a", "b"]
+
+
+def test_merge_units_rejects_duplicate_keys() -> None:
+    _, conflicts = merge_units([], [u("a"), u("a")], [u("b")])
+    assert conflicts == ["<duplicate unit a>"]
 
 
 def _task(

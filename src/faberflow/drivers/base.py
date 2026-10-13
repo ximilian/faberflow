@@ -35,10 +35,31 @@ class FormatterError(RuntimeError):
 
 @dataclass(frozen=True)
 class Unit:
-    """A top-level structural unit used for three-way structural merges."""
+    """A top-level structural unit used for three-way structural merges.
+
+    `stable` is False when `key` does not identify the unit across versions
+    (anonymous statements, repeated declarations).
+    """
 
     key: str
     code: str
+    stable: bool = True
+
+
+def mark_repeated(units: list[Unit]) -> list[Unit]:
+    """Suffix repeated keys with `#n` and mark every occurrence unstable."""
+    counts: dict[str, int] = {}
+    for unit in units:
+        counts[unit.key] = counts.get(unit.key, 0) + 1
+    seen: dict[str, int] = {}
+    result: list[Unit] = []
+    for unit in units:
+        if counts[unit.key] == 1:
+            result.append(unit)
+            continue
+        seen[unit.key] = seen.get(unit.key, 0) + 1
+        result.append(Unit(f"{unit.key}#{seen[unit.key]}", unit.code, False))
+    return result
 
 
 def run_formatter(argv: list[str], source: str, cwd: Path | None) -> str:
@@ -118,6 +139,10 @@ class LanguageDriver(ABC):
 
     @abstractmethod
     def render_units(self, units: list[Unit]) -> str: ...
+
+    def merge_blockers(self, source: str, filepath: str) -> list[str]:
+        """Reasons `units(source)` cannot be merged without losing text."""
+        return []
 
     @abstractmethod
     def format(

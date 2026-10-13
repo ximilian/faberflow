@@ -185,3 +185,35 @@ def test_go_structural_merge_combines_imports_and_funcs(go: GoDriver) -> None:
     formatted = go.format(result.source or "", "p.go")
     for needle in ('"os"', '"strings"', "func B()", "func C()", "func A()"):
         assert needle in formatted
+
+
+INITS = (
+    'package p\n\nfunc init() { println("first") }\n\n'
+    'func init() { println("second") }\n'
+)
+
+
+def test_go_merge_keeps_repeated_init_functions(go: GoDriver) -> None:
+    ours = INITS + "\nfunc A() {}\n"
+    theirs = INITS + "\nfunc B() {}\n"
+    result = structural_merge(go, "p.go", INITS, ours, theirs)
+    assert result.clean
+    source = result.source or ""
+    assert source.count('"first"') == 1 and source.count('"second"') == 1
+    assert source.index('"first"') < source.index('"second"')
+
+
+def test_go_merge_conflicts_on_two_sided_init_edits(go: GoDriver) -> None:
+    ours = INITS.replace('"first"', '"ours"')
+    theirs = INITS.replace('"second"', '"theirs"')
+    result = structural_merge(go, "p.go", INITS, ours, theirs)
+    assert not result.clean
+
+
+def test_go_merge_refuses_to_drop_free_comments(go: GoDriver) -> None:
+    base = "package p\n\nfunc A() {}\n\n// keep me\n\nfunc B() {}\n"
+    ours = base + "\nfunc C() {}\n"
+    theirs = base + "\nfunc D() {}\n"
+    result = structural_merge(go, "p.go", base, ours, theirs)
+    assert not result.clean
+    assert "outside units" in result.conflicts[0]

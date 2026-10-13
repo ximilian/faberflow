@@ -15,6 +15,7 @@ from faberflow.drivers.base import (
     LanguageDriver,
     SymbolNotFoundError,
     Unit,
+    mark_repeated,
     parse_position,
     run_formatter,
 )
@@ -488,9 +489,10 @@ class PythonDriver(LanguageDriver):
                     ),
                 )
             )
-        seen: dict[str, int] = {}
+        seen: list[Unit] = []
         for index, stmt in enumerate(module.body):
             code = module.code_for_node(stmt)
+            stable = True
             if index == 0 and _is_docstring(stmt):
                 key = "docstring"
             elif (name := _def_name(stmt)) is not None:
@@ -504,10 +506,9 @@ class PythonDriver(LanguageDriver):
                     "stmt:"
                     + hashlib.sha1(code.strip().encode()).hexdigest()[:12]
                 )
-            seen[key] = seen.get(key, 0) + 1
-            units.append(
-                Unit(key if seen[key] == 1 else f"{key}#{seen[key]}", code)
-            )
+                stable = False
+            seen.append(Unit(key, code, stable))
+        units.extend(mark_repeated(seen))
         if module.footer:
             units.append(
                 Unit(
@@ -523,6 +524,11 @@ class PythonDriver(LanguageDriver):
         return "".join(
             u.code if u.code.endswith("\n") else u.code + "\n" for u in units
         )
+
+    def merge_blockers(self, source: str, filepath: str) -> list[str]:
+        if self.render_units(self.units(source, filepath)) != source:
+            return [f"<{filepath} cannot be split losslessly>"]
+        return []
 
     # ---------------------------------------------------------------- tooling
 
