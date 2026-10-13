@@ -18,6 +18,9 @@ from pydantic import (
 
 from faberflow.paths import validate_identifier
 
+TaskVerifyNode = Literal["verify_red", "verify_green", "verify_refactor"]
+MasterVerifyNode = Literal["run_unit_tests", "final_verification"]
+
 
 def merge_dicts[K, V](
     left: dict[K, V] | None, right: dict[K, V] | None
@@ -206,6 +209,23 @@ class MergeConflict(_Model):
     details: str = ""
 
 
+class RecoveryKind(StrEnum):
+    # The test command could not run: fix the environment, not the code.
+    INFRA = "infra"
+    # The test run changed the repository it was verifying.
+    TEST_MUTATION = "test_mutation"
+
+
+class TaskRecovery(_Model):
+    kind: RecoveryKind
+    resume_node: TaskVerifyNode
+
+
+class MasterRecovery(_Model):
+    kind: RecoveryKind
+    resume_node: MasterVerifyNode
+
+
 # ---------------------------------------------------------- graph states
 
 
@@ -242,6 +262,7 @@ class TDDTaskState(_Model):
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None
+    recovery: TaskRecovery | None = None
     green_commit: str = ""
     summary: str = ""
     # Checkpointed counter that makes agent operation ids replay-stable.
@@ -293,6 +314,7 @@ class MasterState(_Model):
     current_merge: str = ""
     merge_conflict: MergeConflict | None = None
     conflict_decision: HumanDecision | None = None
+    recovery: MasterRecovery | None = None
     reconcile_retries: int = 0
     latest_test_result: TestResult | None = None
 
@@ -317,6 +339,8 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     HumanDecision,
     TaskRecord,
     MergeConflict,
+    TaskRecovery,
+    MasterRecovery,
     TDDTaskState,
     TaskDispatch,
     MasterState,
@@ -326,4 +350,5 @@ ENUM_TYPES: tuple[type[StrEnum], ...] = (
     TaskStatus,
     TDDPhase,
     MasterPhase,
+    RecoveryKind,
 )

@@ -15,13 +15,16 @@ from faberflow import git, operations
 from faberflow.agents import AgentRun, AuditHook
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, logged_task_node, task_audit_hook
-from faberflow.harness import evaluate_red
+from faberflow.harness import GuardedResult, evaluate_red, run_guarded
 from faberflow.policy import AccessPolicy
 from faberflow.sanitize import compact_history
 from faberflow.state import (
     AgentReport,
+    RecoveryKind,
     SyntaxIssue,
+    TaskRecovery,
     TaskStatus,
+    TaskVerifyNode,
     TDDPhase,
     TDDTaskState,
     TechnicalTask,
@@ -30,6 +33,11 @@ from faberflow.state import (
 
 HUMAN_BLOCKER_GATE = "human_blocker_gate"
 MAX_CACHED_FILE_CHARS = 20_000
+AGENT_FOR: dict[TaskVerifyNode, str] = {
+    "verify_red": "phase_red",
+    "verify_green": "phase_green",
+    "verify_refactor": "phase_refactor",
+}
 
 
 def _persistable(messages: list[AnyMessage]) -> list[AnyMessage]:
@@ -88,6 +96,20 @@ def _blocked(reason: str) -> dict[str, Any]:
     }
 
 
+def pause_update(
+    guarded: GuardedResult, node: TaskVerifyNode
+) -> dict[str, Any] | None:
+    pause = guarded.pause()
+    if pause is None:
+        return None
+    kind, reason = pause
+    return {
+        "latest_test_result": guarded.result,
+        "recovery": TaskRecovery(kind=kind, resume_node=node),
+        **_blocked(reason),
+    }
+
+
 def operation_id(state: TDDTaskState, node: str) -> str:
     """Stable across replays of the same node: the counter is checkpointed."""
     return f"{state.session_id}:{state.task.task_id}:{node}:{state.agent_runs}"
@@ -142,9 +164,14 @@ def build_task_graph(
     def verify_red(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
         reverted = revert_unexpected(worktree, red_policy(state.task))
-        result = runner.run(
-            worktree, rt.driver.test_targets(state.task.test_files)
+        changed = git.changed_paths(worktree)
+        guarded = run_guarded(
+            runner, worktree, rt.driver.test_targets(state.task.test_files)
         )
+        paused = pause_update(guarded, "verify_red")
+        if paused is not None:
+            return paused
+        result = guarded.result
         verdict = evaluate_red(result)
         prefix = (
             f"PhaseRed may only write its declared test files "
@@ -159,7 +186,7 @@ def build_task_graph(
                     f"test({state.task.task_id}): red phase",
                     operation_id(state, "verify_red"),
                 ),
-                paths=git.changed_paths(worktree),
+                paths=changed,
             )
             cache = {
                 rel: (worktree / rel).read_text(encoding="utf-8")[
@@ -211,7 +238,8 @@ def build_task_graph(
     def verify_green(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
         policy = green_policy(state.task, "phase_green")
-        unexpected = policy.unexpected(git.changed_paths(worktree))
+        changed = git.changed_paths(worktree)
+        unexpected = policy.unexpected(changed)
         if unexpected:
             return _blocked(
                 "Changes outside the task's owned modules: "
@@ -230,19 +258,18 @@ def build_task_graph(
                 }
             return {"route": "syntax_recovery", "syntax_error": issue}
 
-        result = runner.run(
-            worktree, rt.driver.test_targets(state.task.test_files)
+        guarded = run_guarded(
+            runner, worktree, rt.driver.test_targets(state.task.test_files)
         )
+        result = guarded.result
         update: dict[str, Any] = {
             "latest_test_result": result,
             "syntax_error": None,
             "syntax_retries": 0,
         }
-        if result.outcome is TestOutcome.INFRA_ERROR:
-            return {
-                **update,
-                **_blocked(f"Test command could not run: {result.output}"),
-            }
+        paused = pause_update(guarded, "verify_green")
+        if paused is not None:
+            return {**update, **paused}
         if result.outcome is TestOutcome.PASSED:
             sha = git.commit_all(
                 worktree,
@@ -250,7 +277,7 @@ def build_task_graph(
                     f"feat({state.task.task_id}): green phase",
                     operation_id(state, "verify_green"),
                 ),
-                paths=git.changed_paths(worktree),
+                paths=changed,
             ) or git.head_commit(worktree)
             return {
                 **update,
@@ -298,6 +325,7 @@ def build_task_graph(
             "human_decision": None,
             "blocker_reason": "",
             "status": TaskStatus.RUNNING,
+            "recovery": None,
         }
         if decision is None:
             return {"route": HUMAN_BLOCKER_GATE}
@@ -308,6 +336,17 @@ def build_task_graph(
                 "route": END,
                 "summary": f"Aborted: {decision.feedback}",
             }
+        recovery = state.recovery
+        if recovery is not None and decision.action == "resume":
+            # Re-verify the same candidate; retry budgets are untouched.
+            return {**cleared, "route": recovery.resume_node}
+        if (
+            recovery is not None
+            and recovery.kind is RecoveryKind.INFRA
+            and decision.action == "retry"
+        ):
+            # An agent cannot repair the environment.
+            return {"human_decision": None, "route": HUMAN_BLOCKER_GATE}
         counters = {"red_retries": 0, "green_retries": 0, "syntax_retries": 0}
         red = state.phase is TDDPhase.RED
         if decision.action == "retry":
@@ -316,11 +355,18 @@ def build_task_graph(
                 if decision.feedback
                 else state.feedback
             )
+            agent = (
+                AGENT_FOR[recovery.resume_node]
+                if recovery is not None
+                else "phase_red"
+                if red
+                else "phase_green"
+            )
             return {
                 **cleared,
                 **counters,
                 "feedback": guidance,
-                "route": "phase_red" if red else "phase_green",
+                "route": agent,
             }
         # "resume": the human fixed the worktree; re-verify before moving on.
         return {
@@ -330,31 +376,38 @@ def build_task_graph(
         }
 
     def phase_refactor(state: TDDTaskState) -> dict[str, Any]:
-        worktree = Path(state.worktree_path)
         policy = green_policy(state.task, "phase_refactor")
-        outcome_op = operation_id(state, "phase_refactor:outcome")
-        update = run_agent(
+        return run_agent(
             state,
             "phase_refactor",
             lambda: rt.suite.phase_refactor(
                 state.task,
-                rt.tool_config(worktree, policy),
+                rt.tool_config(state.worktree_path, policy),
                 hook(state, "phase_refactor"),
             ),
         )
+
+    def verify_refactor(state: TDDTaskState) -> dict[str, Any]:
+        worktree = Path(state.worktree_path)
+        policy = green_policy(state.task, "phase_refactor")
+        outcome_op = operation_id(state, "verify_refactor")
         decided = operations.completed(worktree, outcome_op)
         if decided is not None:
-            return {**update, "summary": decided["note"], "route": "finalize"}
+            return {"summary": decided["note"], "route": "finalize"}
         changed = git.changed_paths(worktree)
-        issue = find_syntax_issue(rt, worktree)
-        result = (
+        broken = find_syntax_issue(rt, worktree) or policy.unexpected(changed)
+        guarded = (
             None
-            if issue or policy.unexpected(changed)
-            else runner.run(
-                worktree, rt.driver.test_targets(state.task.test_files)
+            if broken
+            else run_guarded(
+                runner, worktree, rt.driver.test_targets(state.task.test_files)
             )
         )
-        if result is None or not result.passed:
+        if guarded is not None:
+            paused = pause_update(guarded, "verify_refactor")
+            if paused is not None:
+                return paused
+        if guarded is None or not guarded.result.passed:
             git.hard_reset(worktree, state.green_commit)
             note = "Refactor reverted (broke syntax, ownership or tests)."
         else:
@@ -366,9 +419,9 @@ def build_task_graph(
                 ),
                 paths=changed,
             )
-            note = update["summary"] or "Refactor applied."
+            note = state.summary or "Refactor applied."
         operations.record(worktree, outcome_op, {"note": note})
-        return {**update, "summary": note, "route": "finalize"}
+        return {"summary": note, "route": "finalize"}
 
     def finalize(state: TDDTaskState) -> dict[str, Any]:
         return {
@@ -386,6 +439,7 @@ def build_task_graph(
         "syntax_recovery": syntax_recovery,
         HUMAN_BLOCKER_GATE: human_blocker_gate,
         "phase_refactor": phase_refactor,
+        "verify_refactor": verify_refactor,
         "finalize": finalize,
     }
     for name, fn in nodes.items():
@@ -417,13 +471,18 @@ def build_task_graph(
         [
             "phase_red",
             "phase_green",
+            "phase_refactor",
             "verify_red",
             "verify_green",
+            "verify_refactor",
             HUMAN_BLOCKER_GATE,
             END,
         ],
     )
-    graph.add_edge("phase_refactor", "finalize")
+    graph.add_edge("phase_refactor", "verify_refactor")
+    graph.add_conditional_edges(
+        "verify_refactor", by_route, ["finalize", HUMAN_BLOCKER_GATE]
+    )
     graph.add_edge("finalize", END)
     return graph.compile(
         checkpointer=checkpointer, interrupt_before=[HUMAN_BLOCKER_GATE]

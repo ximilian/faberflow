@@ -328,3 +328,67 @@ def test_run_command_end_to_end(
     assert "No blocked tasks." in result.output
     result = runner.invoke(app, ["run", "--resume", "-s", "never-started"])
     assert result.exit_code == 1 and "does not exist" in result.output
+
+
+def _cli_suite(monkeypatch: pytest.MonkeyPatch, project, fake_suite) -> None:
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr("faberflow.cli.build_llm", lambda cfg: None)
+    monkeypatch.setattr(
+        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
+    fake_suite.ops = ("add",)
+
+
+def test_task_infra_pause_offers_only_reverification(
+    project: ProjectPaths,
+    fake_suite,
+    runner_faults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _cli_suite(monkeypatch, project, fake_suite)
+    runner_faults.infra_on = {2}
+    offered: list[str] = []
+    asked = _scripted_questionary(
+        monkeypatch,
+        {
+            "Approve the task plan?": "approve",
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-add": lambda choices: (
+                offered.extend(choices),
+                "resume",
+            )[1],
+            "Approve integration?": "approve",
+        },
+    )
+    result = runner.invoke(app, ["run", "-s", "cli-infra", "-o", "Add"])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(app, ["run", "--resume"])
+    assert result.exit_code == 0, result.output
+    assert "Session cli-infra finished" in result.output
+    assert offered == ["resume", "abort"]
+    assert asked[2] == "Action for t-add (red=0 green=0 syntax=0):"
+
+
+def test_integration_infra_pause_is_presented_as_verification(
+    project: ProjectPaths,
+    fake_suite,
+    runner_faults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _cli_suite(monkeypatch, project, fake_suite)
+    runner_faults.only_in = project.integration_worktree("cli-int")
+    runner_faults.infra_on = {1}
+    _scripted_questionary(
+        monkeypatch,
+        {
+            "Approve the task plan?": "approve",
+            "Action:": "resume",
+            "Approve integration?": "approve",
+        },
+    )
+    result = runner.invoke(app, ["run", "-s", "cli-int", "-o", "Add"])
+    assert result.exit_code == 0, result.output
+    assert "Verification paused" in result.output
+    assert "could not start" in result.output
+    assert "merge the task branch" not in result.output
+    assert "Session cli-int finished" in result.output

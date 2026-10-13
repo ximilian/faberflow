@@ -225,6 +225,11 @@ class TreeChanges:
     def __bool__(self) -> bool:
         return self.head_moved or bool(self.paths)
 
+    def describe(self) -> str:
+        return ", ".join(
+            [*self.paths, *(["HEAD moved"] if self.head_moved else [])]
+        )
+
 
 _MISSING = "missing"
 

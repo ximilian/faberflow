@@ -25,7 +25,13 @@ from faberflow.paths import (
     task_thread_id,
 )
 from faberflow.persistence import list_thread_ids
-from faberflow.state import HumanDecision, MasterState, TaskStatus
+from faberflow.state import (
+    HumanDecision,
+    MasterState,
+    RecoveryKind,
+    TaskRecovery,
+    TaskStatus,
+)
 from faberflow.worktree import WorktreeDir
 
 
@@ -42,6 +48,15 @@ class BlockedTask:
     reason: str
     phase: str
     retries: str
+    recovery: RecoveryKind | None = None
+
+    @property
+    def actions(self) -> list[str]:
+        if not self.is_interrupt:
+            return ["retry", "abort"]
+        if self.recovery is RecoveryKind.INFRA:
+            return ["resume", "abort"]
+        return ["resume", "retry", "abort"]
 
 
 def _error_of(snapshot: StateSnapshot) -> str:
@@ -69,6 +84,7 @@ def list_blocked_tasks(
         values: dict[str, Any] = snapshot.values
         node = snapshot.next[0]
         is_interrupt = node == HUMAN_BLOCKER_GATE and not _error_of(snapshot)
+        recovery = values.get("recovery")
         blocked.append(
             BlockedTask(
                 task_id=parsed[1],
@@ -83,6 +99,11 @@ def list_blocked_tasks(
                     f"red={values.get('red_retries', 0)} "
                     f"green={values.get('green_retries', 0)} "
                     f"syntax={values.get('syntax_retries', 0)}"
+                ),
+                recovery=(
+                    TaskRecovery.model_validate(recovery).kind
+                    if recovery
+                    else None
                 ),
             )
         )

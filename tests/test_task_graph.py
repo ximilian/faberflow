@@ -18,8 +18,23 @@ from faberflow.graph import (
 )
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
 from faberflow.persistence import open_checkpointer
-from faberflow.state import HumanDecision, TaskStatus, TDDPhase, TDDTaskState
-from tests.conftest import FakeSuite, add_task, contract, git
+from faberflow.state import (
+    HumanDecision,
+    RecoveryKind,
+    TaskRecovery,
+    TaskStatus,
+    TDDPhase,
+    TDDTaskState,
+)
+from tests.conftest import (
+    FakeSuite,
+    RunnerFaults,
+    add_task,
+    contract,
+    git,
+    invoke_tool,
+    report,
+)
 
 SESSION = "s1"
 
@@ -257,3 +272,181 @@ def test_history_uses_configured_window(
     final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
     assert final.status is TaskStatus.COMPLETED
     assert 0 < len(final.messages) <= 4  # window + pinned task message
+
+
+def _state_of(graph, config) -> TDDTaskState:
+    return TDDTaskState.model_validate(graph.get_state(config).values)
+
+
+def _decide(graph, config, action: str) -> None:
+    graph.update_state(config, {"human_decision": HumanDecision(action=action)})
+    _run(graph, None, config)
+
+
+ALL_AGENTS = ["phase_red", "phase_green", "phase_refactor"]
+
+
+@pytest.mark.parametrize(
+    ("run", "node", "phase"),
+    [
+        (1, "verify_red", TDDPhase.RED),
+        (2, "verify_green", TDDPhase.GREEN),
+        (3, "verify_refactor", TDDPhase.REFACTOR),
+    ],
+)
+def test_infra_error_pauses_and_resume_only_reverifies(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+    run: int,
+    node: str,
+    phase: TDDPhase,
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    runner_faults.infra_on = {run}
+    _run(graph, state, config)
+
+    assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    paused = _state_of(graph, config)
+    assert paused.recovery == TaskRecovery(
+        kind=RecoveryKind.INFRA, resume_node=node
+    )
+    assert paused.phase is phase and paused.status is TaskStatus.BLOCKED
+    assert "could not start" in paused.blocker_reason
+    assert (paused.red_retries, paused.green_retries) == (0, 0)
+    agents = [c[0] for c in fake_suite.calls]
+    assert agents == ALL_AGENTS[:run]
+
+    # Re-running an agent cannot fix the environment.
+    _decide(graph, config, "retry")
+    assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    assert [c[0] for c in fake_suite.calls] == agents
+
+    _decide(graph, config, "resume")
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED and final.recovery is None
+    assert [c[0] for c in fake_suite.calls] == ALL_AGENTS
+
+
+SIDE_EFFECT = "\n# written by the test run\n"
+PHASE_COMMIT = {
+    "verify_red": "red phase",
+    "verify_green": "green phase",
+    "verify_refactor": "refactor phase",
+}
+
+
+def _append(rel: str):
+    def mutate(root: Path) -> None:
+        path = root / rel
+        path.write_text(
+            (path.read_text() if path.exists() else "") + SIDE_EFFECT
+        )
+
+    return mutate
+
+
+def _restore(root: Path, rel: str) -> None:
+    content = (root / rel).read_text().removesuffix(SIDE_EFFECT)
+    if content:
+        (root / rel).write_text(content)
+    else:
+        (root / rel).unlink()
+
+
+@pytest.mark.parametrize(
+    ("run", "node", "rel"),
+    [
+        (1, "verify_red", "tests/test_add.py"),
+        (2, "verify_green", "tests/test_add.py"),
+        (2, "verify_green", "calc/add.py"),
+        (2, "verify_green", "pyproject.toml"),
+        (3, "verify_refactor", "calc/add.py"),
+    ],
+)
+def test_test_run_side_effects_block_the_phase(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+    run: int,
+    node: str,
+    rel: str,
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    worktree = Path(state.worktree_path)
+    runner_faults.mutate_on = {run: _append(rel)}
+    _run(graph, state, config)
+
+    assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    paused = _state_of(graph, config)
+    assert paused.recovery == TaskRecovery(
+        kind=RecoveryKind.TEST_MUTATION, resume_node=node
+    )
+    assert rel in paused.blocker_reason
+    assert PHASE_COMMIT[node] not in git(worktree, "log", "--format=%s")
+    assert (worktree / rel).read_text().endswith(SIDE_EFFECT)  # evidence kept
+
+    _restore(worktree, rel)
+    _decide(graph, config, "resume")
+    assert _state_of(graph, config).status is TaskStatus.COMPLETED
+    assert "written by the test run" not in git(worktree, "log", "-p")
+
+
+DOCSTRING = 'def add(a: int, b: int) -> int:\n    """Sum."""\n    return {}\n'
+
+
+def _refactor_to(fake_suite: FakeSuite, expression: str) -> None:
+    def refactor(task, config, audit=None):
+        fake_suite.calls.append(("phase_refactor", task.task_id))
+        invoke_tool(
+            "replace_ast_node",
+            config,
+            filepath="calc/add.py",
+            target_identifier="add",
+            new_code=DOCSTRING.format(expression),
+        )
+        return report("documented add")
+
+    fake_suite.phase_refactor = refactor  # type: ignore[method-assign]
+
+
+def test_refactor_infra_pause_keeps_the_candidate(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    worktree = Path(state.worktree_path)
+    _refactor_to(fake_suite, "a + b")
+    runner_faults.infra_on = {3}
+    _run(graph, state, config)
+    assert _state_of(graph, config).recovery is not None
+    assert '"""Sum."""' in (worktree / "calc/add.py").read_text()
+
+    _decide(graph, config, "resume")
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.summary == "documented add"
+    assert "refactor(t-add)" in git(worktree, "log", "-1", "--format=%s")
+    assert '"""Sum."""' in git(worktree, "show", "HEAD:calc/add.py")
+
+
+def test_failing_refactor_is_rolled_back_to_green(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    worktree = Path(state.worktree_path)
+    _refactor_to(fake_suite, "a - b")
+    _run(graph, state, config)
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.summary.startswith("Refactor reverted")
+    assert git(worktree, "rev-parse", "HEAD").strip() == final.green_commit
+    assert "return a + b" in (worktree / "calc/add.py").read_text()

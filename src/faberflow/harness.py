@@ -15,7 +15,7 @@ from faberflow.execution import (
     child_env,
     run_bounded,
 )
-from faberflow.state import TestOutcome, TestResult
+from faberflow.state import RecoveryKind, TestOutcome, TestResult
 from faberflow.traceback_filter import filter_test_output
 
 TARGETS_PLACEHOLDER = "{targets}"
@@ -149,6 +149,22 @@ class TestExecutor(Protocol):
 class GuardedResult:
     result: TestResult
     changes: git.TreeChanges
+
+    def pause(self) -> tuple[RecoveryKind, str] | None:
+        """Why this run cannot judge the code, if it cannot."""
+        if self.changes:
+            return RecoveryKind.TEST_MUTATION, (
+                "The test run changed the repository it was verifying "
+                f"({self.changes.describe()}). Inspect and restore the "
+                "candidate, then resume to re-verify."
+            )
+        if self.result.outcome is TestOutcome.INFRA_ERROR:
+            return RecoveryKind.INFRA, (
+                f"Test command could not run: {self.result.output}\n"
+                "Fix the environment or language.test_command, then resume "
+                "to re-verify."
+            )
+        return None
 
 
 def _uninspectable(

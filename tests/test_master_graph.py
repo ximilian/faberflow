@@ -31,9 +31,16 @@ from faberflow.session import (
     resume_task,
     start_master,
 )
-from faberflow.state import HumanDecision, MasterPhase, MasterState, TaskStatus
+from faberflow.state import (
+    HumanDecision,
+    MasterPhase,
+    MasterRecovery,
+    MasterState,
+    RecoveryKind,
+    TaskStatus,
+)
 from faberflow.tools import WriteRestrictedError
-from tests.conftest import FakeSuite, git, invoke_tool, report
+from tests.conftest import FakeSuite, RunnerFaults, git, invoke_tool, report
 
 SESSION = "proj-alpha-001"
 
@@ -422,3 +429,94 @@ def test_unit_test_failures_escalate_after_reconciliation_retries(
     )
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_INTEGRATION,)
+
+
+def _calls(fake_suite: FakeSuite, agent: str) -> int:
+    return sum(c[0] == agent for c in fake_suite.calls)
+
+
+def _resume_conflict(graphs) -> tuple[str, ...]:
+    apply_gate_decision(
+        graphs, SESSION, "conflict_decision", HumanDecision(action="resume")
+    )
+    return tuple(continue_master(graphs, SESSION).next)
+
+
+@pytest.mark.parametrize(
+    ("run", "node"), [(1, "run_unit_tests"), (2, "final_verification")]
+)
+def test_integration_infra_error_pauses_without_repair(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+    run: int,
+    node: str,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    runner_faults.only_in = runtime.paths.integration_worktree(SESSION)
+    runner_faults.infra_on = {run}
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    assert tuple(master_snapshot(graphs, SESSION).next) == (
+        GATE_MERGE_CONFLICT,
+    )
+    paused = _state(graphs)
+    assert paused.recovery == MasterRecovery(
+        kind=RecoveryKind.INFRA, resume_node=node
+    )
+    assert paused.reconcile_retries == 0 and paused.verified_commit == ""
+    assert _calls(fake_suite, "reconciliation") == 0
+    assert _calls(fake_suite, "technical_writer") == run - 1
+
+    assert _resume_conflict(graphs) == (GATE_INTEGRATION,)
+    final = _state(graphs)
+    integration = Path(final.integration_path)
+    assert final.recovery is None
+    assert _calls(fake_suite, "reconciliation") == 0
+    assert _calls(fake_suite, "technical_writer") == 1
+    assert "human resolution" not in git(integration, "log", "--format=%s")
+    assert (
+        final.verified_commit == git(integration, "rev-parse", "HEAD").strip()
+    )
+
+
+def test_final_verification_rejects_test_side_effects(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    integration = runtime.paths.integration_worktree(SESSION)
+    runner_faults.only_in = integration
+    runner_faults.mutate_on = {
+        2: lambda root: (root / "calc/registry.py").write_text("tampered\n")
+    }
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    paused = _state(graphs)
+    assert paused.recovery == MasterRecovery(
+        kind=RecoveryKind.TEST_MUTATION, resume_node="final_verification"
+    )
+    assert paused.verified_commit == ""
+    assert paused.merge_conflict is not None
+    assert paused.merge_conflict.files == ["calc/registry.py"]
+    head = git(integration, "rev-parse", "HEAD")
+
+    # Never silently commit the side effect on resume.
+    assert _resume_conflict(graphs) == (GATE_MERGE_CONFLICT,)
+    blocked = _state(graphs)
+    assert blocked.merge_conflict is not None
+    assert "uncommitted" in blocked.merge_conflict.details
+    assert git(integration, "rev-parse", "HEAD") == head
+
+    git(integration, "checkout", "--", "calc/registry.py")
+    assert _resume_conflict(graphs) == (GATE_INTEGRATION,)
+    assert git(integration, "rev-parse", "HEAD") == head
+    assert _calls(fake_suite, "technical_writer") == 1
+    assert _state(graphs).verified_commit == head.strip()

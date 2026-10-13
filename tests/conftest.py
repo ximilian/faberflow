@@ -4,6 +4,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from langchain_core.runnables import RunnableConfig
 
 from faberflow.agents import AgentRun
 from faberflow.config import default_config, dump_config
+from faberflow.harness import TestRunner
 from faberflow.paths import ProjectPaths
 from faberflow.policy import AccessPolicy
 from faberflow.scaffold import scaffold
@@ -23,6 +25,8 @@ from faberflow.state import (
     Requirements,
     SyntaxIssue,
     TechnicalTask,
+    TestOutcome,
+    TestResult,
 )
 from faberflow.tools import ALL_TOOLS
 
@@ -258,3 +262,43 @@ def tool_config_for() -> Callable[..., RunnableConfig]:
 
 def load_yaml(path: Path) -> dict:
     return yaml.safe_load(path.read_text())
+
+
+@dataclass
+class RunnerFaults:
+    """Fail or add side effects to selected (1-based) test-command runs."""
+
+    infra_on: set[int] = field(default_factory=set)
+    mutate_on: dict[int, Callable[[Path], object]] = field(default_factory=dict)
+    only_in: Path | None = None
+    runs: int = 0
+
+
+LAUNCH_FAILURE = "test command could not start (ENOENT): no such file"
+
+
+@pytest.fixture
+def runner_faults(monkeypatch: pytest.MonkeyPatch) -> RunnerFaults:
+    faults = RunnerFaults()
+    original = TestRunner.run
+
+    def run(self: TestRunner, cwd: Path, targets: list[str]) -> TestResult:
+        if faults.only_in is not None and (
+            Path(cwd).resolve() != faults.only_in.resolve()
+        ):
+            return original(self, cwd, targets)
+        faults.runs += 1
+        if faults.runs in faults.infra_on:
+            return TestResult(
+                command=["pytest"],
+                exit_code=127,
+                outcome=TestOutcome.INFRA_ERROR,
+                output=LAUNCH_FAILURE,
+            )
+        result = original(self, cwd, targets)
+        if faults.runs in faults.mutate_on:
+            faults.mutate_on[faults.runs](Path(cwd))
+        return result
+
+    monkeypatch.setattr(TestRunner, "run", run)
+    return faults

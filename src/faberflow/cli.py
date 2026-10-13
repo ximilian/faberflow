@@ -257,19 +257,31 @@ def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
         files = (
             ", ".join(conflict.files) if conflict and conflict.files else "-"
         )
-        body = (
-            f"Task: {conflict.task_id if conflict else state.current_merge}\n"
-            f"Files: {files}\n"
-            f"{conflict.details if conflict else ''}\n\n"
-            f"Resolve manually in {state.integration_path} "
-            "(merge the task branch and commit), then resume."
-        )
-        console.print(
-            Panel(
-                body, title="Merge / integration conflict", border_style="red"
+        if state.recovery is not None:
+            body = (
+                f"Step: {state.recovery.resume_node}\n"
+                f"Worktree: {state.integration_path}\n"
+                f"Files: {files}\n"
+                f"{conflict.details if conflict else ''}\n\n"
+                f"Resume re-runs {state.recovery.resume_node}; nothing is "
+                "committed for you."
             )
-        )
-        if state.latest_test_result and not state.latest_test_result.passed:
+            title = "Verification paused"
+        else:
+            body = (
+                f"Task: {conflict.task_id if conflict else state.current_merge}"
+                f"\nFiles: {files}\n"
+                f"{conflict.details if conflict else ''}\n\n"
+                f"Resolve manually in {state.integration_path} "
+                "(merge the task branch and commit), then resume."
+            )
+            title = "Merge / integration conflict"
+        console.print(Panel(body, title=title, border_style="red"))
+        if (
+            state.recovery is None
+            and state.latest_test_result
+            and not state.latest_test_result.passed
+        ):
             console.print(
                 Panel(
                     state.latest_test_result.output or "(no output)",
@@ -370,13 +382,9 @@ def _resume_blocked(
     ).ask()
     if choice is None:
         return
-    actions = (
-        ["resume", "retry", "abort"]
-        if choice.is_interrupt
-        else ["retry", "abort"]
-    )
     action = questionary.select(
-        f"Action for {choice.task_id} ({choice.retries}):", choices=actions
+        f"Action for {choice.task_id} ({choice.retries}):",
+        choices=choice.actions,
     ).ask()
     if action is None:
         return

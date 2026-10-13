@@ -22,6 +22,7 @@ from faberflow.graph.runtime import (
     thread_config,
 )
 from faberflow.graph.task_graph import HUMAN_BLOCKER_GATE
+from faberflow.harness import GuardedResult, run_guarded
 from faberflow.merge import structural_merge
 from faberflow.paths import (
     integration_branch,
@@ -33,7 +34,9 @@ from faberflow.policy import AccessPolicy, plan_errors
 from faberflow.scheduler import select_wave
 from faberflow.state import (
     MasterPhase,
+    MasterRecovery,
     MasterState,
+    MasterVerifyNode,
     MergeConflict,
     ProjectContext,
     TaskDispatch,
@@ -71,6 +74,23 @@ class PlanValidationError(RuntimeError):
 def master_operation(state: MasterState, node: str) -> str:
     """Stable across replays of the same node: the counter is checkpointed."""
     return f"{state.session_id}:{node}:{state.agent_runs}"
+
+
+def integration_pause(
+    guarded: GuardedResult, node: MasterVerifyNode, task_id: str
+) -> dict[str, Any] | None:
+    pause = guarded.pause()
+    if pause is None:
+        return None
+    kind, reason = pause
+    return {
+        "latest_test_result": guarded.result,
+        "merge_conflict": MergeConflict(
+            task_id=task_id, files=list(guarded.changes.paths), details=reason
+        ),
+        "recovery": MasterRecovery(kind=kind, resume_node=node),
+        "route": GATE_MERGE_CONFLICT,
+    }
 
 
 def _read(path: Path, limit: int = 20_000) -> str:
@@ -475,7 +495,15 @@ def build_master_graph(
 
     def run_unit_tests(state: MasterState) -> dict[str, Any]:
         wt = Path(state.integration_path)
-        result = rt.test_runner().run(wt, list(rt.driver.default_test_target))
+        guarded = run_guarded(
+            rt.test_runner(), wt, list(rt.driver.default_test_target)
+        )
+        paused = integration_pause(
+            guarded, "run_unit_tests", state.current_merge
+        )
+        if paused is not None:
+            return paused
+        result = guarded.result
         update: dict[str, Any] = {"latest_test_result": result}
         if result.outcome is TestOutcome.PASSED:
             if state.merge_queue:
@@ -566,6 +594,29 @@ def build_master_graph(
                 "route": END,
             }
         wt = Path(state.integration_path)
+        if state.recovery is not None:
+            dirty = git.changed_paths(wt)
+            if not dirty and not git.merge_in_progress(wt):
+                return {
+                    "conflict_decision": None,
+                    "merge_conflict": None,
+                    "recovery": None,
+                    "route": state.recovery.resume_node,
+                }
+            base = state.merge_conflict or MergeConflict(
+                task_id=state.current_merge
+            )
+            details = (
+                "The integration worktree has uncommitted changes; restore "
+                "them (or commit an intended fix yourself), then resume."
+            )
+            return {
+                "conflict_decision": None,
+                "route": GATE_MERGE_CONFLICT,
+                "merge_conflict": base.model_copy(
+                    update={"files": dirty, "details": details}
+                ),
+            }
         problem = ""
         branch = (
             state.tasks[state.current_merge].branch
@@ -663,7 +714,16 @@ def build_master_graph(
                 "commit or revert them and resume.",
             )
             return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
-        result = rt.test_runner().run(wt, list(rt.driver.default_test_target))
+        head = git.head_commit(wt)
+        guarded = run_guarded(
+            rt.test_runner(), wt, list(rt.driver.default_test_target)
+        )
+        paused = integration_pause(
+            guarded, "final_verification", state.current_merge
+        )
+        if paused is not None:
+            return paused
+        result = guarded.result
         if result.outcome is not TestOutcome.PASSED:
             conflict = MergeConflict(
                 task_id=state.current_merge,
@@ -676,7 +736,7 @@ def build_master_graph(
             }
         return {
             "latest_test_result": result,
-            "verified_commit": git.head_commit(wt),
+            "verified_commit": head,
             "integration_decision": None,
             "phase": MasterPhase.AWAITING_INTEGRATION,
             "route": GATE_INTEGRATION,
@@ -775,7 +835,12 @@ def build_master_graph(
     graph.add_conditional_edges(
         GATE_MERGE_CONFLICT,
         by_route,
-        ["run_unit_tests", GATE_MERGE_CONFLICT, END],
+        [
+            "run_unit_tests",
+            "final_verification",
+            GATE_MERGE_CONFLICT,
+            END,
+        ],
     )
     graph.add_conditional_edges(
         "technical_writer",
