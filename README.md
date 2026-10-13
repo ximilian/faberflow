@@ -26,6 +26,109 @@ uv tool install .            # or: uv run faberflow ...
 | sandbox | `faberflow roadmap status [file]`    | Per-feature status: not started, waiting, in progress, awaiting merge, merged, aborted |
 | sandbox | `faberflow roadmap run [file]`       | Continue the milestone: one feature (one session) per invocation        |
 
+## Runbook: implementing a feature from scratch
+
+A session is one feature: plan, TDD tasks, merge, docs, verification. Faberflow never writes to your
+base branch; the result is an integration branch you merge yourself.
+
+**0. Prerequisites**
+- Host: `git`, `uv` and the `workshop` CLI (`snap install workshop`); a Go toolchain only for Go projects.
+- A project repository on the base branch (`git.base_branch`, default `main`) whose test suite is
+  **green**: the final full-suite run also covers existing tests, so a pre-existing failure ends at
+  the merge-conflict gate.
+- An OpenAI-compatible key in the variable named by `llm.api_key_env` (default `OPENAI_API_KEY`),
+  exported **inside the sandbox** where `run` executes. Use a scoped key; it is never forwarded to tests.
+
+**1. Set up once (host)**
+```bash
+faberflow init                # config, style guide, prompts, docs, .gitignore entries
+$EDITOR .faberflow/config.yaml .faberflow/project_style.md   # test_command, model, limits
+git add -A && git commit -m "chore: faberflow init"
+faberflow bootstrap           # create/launch the Workshop, link the sandbox-local state.db
+workshop shell faberflow      # enter the sandbox (the name is sandbox.name in the config)
+```
+`faberflow` must be on `PATH` in the sandbox too. Confirm the test command passes there before
+starting.
+
+**2. Start the session (sandbox)**
+```bash
+export OPENAI_API_KEY=...
+faberflow run -s invoice-export -o "Export an invoice as CSV, one row per line item"
+```
+The session id is a slug (letters, digits, `-`, `_`; at most 64 characters) and names the
+branches and worktrees. The objective is what the business analyst expands: say *what* and the
+observable result, not which files to edit. Large objectives plan badly; one reviewable change per
+session. Without `-s`/`-o`, `run` asks, and later calls continue the last session.
+
+**3. Approve the plan.** Nothing is written to the repository before this gate. Check that:
+- each task is small and testable on its own, with its own `test_files`;
+- `Mutates (lock)` sets of different tasks are disjoint wherever work can run in parallel (tasks
+  sharing a file run one after another, at most 3 at once);
+- every symbol shared between tasks appears under *Interface contracts* (these get stubbed on the
+  `<prefix>/<session>/setup` branch after approval);
+- no build, dependency or CI file is touched (those are human-owned).
+
+`reject` asks the architect again with your feedback; `abort` ends the session.
+
+**4. TDD runs unattended.** Each task goes red → green → refactor in its own worktree
+(`.faberflow/worktrees/<session>/<task>`). Watch it with `faberflow status` (active node, retries,
+blockers). When the table shows blocked tasks, `faberflow run --resume` lists them:
+
+| Blocker | What to do |
+| --- | --- |
+| Red rejected / green attempts exhausted / syntax ceiling | read the reason, inspect the worktree; `retry` with guidance, or fix the code yourself and `resume` (it is re-verified), or `abort` |
+| Test command could not start, or tests changed the repository | fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification |
+| Agent run interrupted (timeout, crash) | inspect the edits it left; `retry` authorizes exactly one new attempt |
+
+`faberflow reset-worktree <task>` wipes a task and restarts it. An aborted task aborts the session.
+
+**5. Merge-conflict gate.** Competing edits to the same declaration, failing integration tests after
+three reconciliation attempts, or a paused verification stop here. The panel names the files and the
+integration worktree (`.faberflow/worktrees/<session>/_integration`). Resolve and commit there
+(merge the task branch), then `resume`; for an interrupted agent choose `retry`.
+
+**6. Integration gate.** Faberflow shows the **verified commit** (docs updated, full suite green).
+Run your manual end-to-end checks in the integration worktree, then `approve`. Any change to that
+worktree sends it back to verification, so the approved commit is exactly the one you tested.
+
+**7. Land it (your step).** The finished work is on `<prefix>/<session>/integration`:
+```bash
+git merge --no-ff faberflow/invoice-export/integration   # or open a PR from that branch
+faberflow gc -y                                          # drop finished worktrees
+```
+Branches are kept; delete them when you no longer need them. If the base branch moved meanwhile,
+resolve as usual.
+
+**8. When something is wrong,** look at the session logs (see [Logs](#logs)): `jq` for `node_error`,
+failing `test_run` events, or one agent's `operation`. A "project busy" error means another mutating
+command is running; a shared-state error means `state.db` is not sandbox-local (run `bootstrap`).
+
+### Milestones: a roadmap of features
+
+For several related features, write a roadmap and let Faberflow run one session per feature.
+
+1. Export the schema and hand it to an LLM with your milestone description:
+   ```bash
+   faberflow roadmap schema -o roadmap.schema.json
+   ```
+   > Write `.faberflow/roadmap.yaml` for this milestone: *<goal>*. Output only YAML valid for the
+   > attached JSON Schema (`roadmap.schema.json`). One feature is one reviewable change. List
+   > features in execution order, and put in `depends_on` every earlier feature whose code a feature
+   > uses or changes. Acceptance criteria must be observable and testable.
+2. `faberflow roadmap check` validates it: unique ids, `depends_on` only naming *earlier* features,
+   slugs short enough for session ids (`<milestone_id>-<feature_id>`). Fix what it reports.
+3. In the sandbox, `faberflow roadmap run` starts the first feature (or continues the one in
+   progress) and walks you through steps 3-6. It runs **one feature per call**.
+4. Merge the feature's integration branch into the base branch (step 7). A feature counts as
+   merged once its approved commit is an ancestor of the base branch (a merge commit or
+   fast-forward; a squash merge is not detected).
+5. Repeat `roadmap run`. `faberflow roadmap status` shows each feature as *not started*, *waiting*
+   (a dependency is not merged yet), *in progress*, *awaiting merge*, *merged* or *aborted*.
+   Independent features may start while others await their merge; dependants never see unmerged work.
+
+An aborted feature's session id cannot be reused: rename its `feature_id` in the roadmap to run it
+again.
+
 ## Architecture
 
 ```mermaid
