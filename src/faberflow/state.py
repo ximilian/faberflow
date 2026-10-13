@@ -152,6 +152,9 @@ class TestOutcome(StrEnum):
     RUNTIME_ERROR = "runtime_error"
     NO_TESTS = "no_tests"
     TIMEOUT = "timeout"
+    OUTPUT_LIMIT = "output_limit"
+    # The command itself could not run: environment, not code, is at fault.
+    INFRA_ERROR = "infra_error"
 
 
 class TestResult(_Model):

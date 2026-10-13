@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 import sys
 from pathlib import Path
 
@@ -96,6 +97,8 @@ def test_classify_go(code: int, output: str, expected: TestOutcome) -> None:
         (TestOutcome.RUNTIME_ERROR, False),
         (TestOutcome.NO_TESTS, False),
         (TestOutcome.TIMEOUT, False),
+        (TestOutcome.OUTPUT_LIMIT, False),
+        (TestOutcome.INFRA_ERROR, False),
         (TestOutcome.ASSERTION_FAILURE, True),
         (TestOutcome.NOT_IMPLEMENTED, True),
     ],
@@ -141,7 +144,44 @@ def test_runner_timeout_and_missing_binary(tmp_path: Path) -> None:
     )
     assert slow.run(tmp_path, []).outcome is TestOutcome.TIMEOUT
     missing = TestRunner(PY, "definitely-not-a-binary-xyz", 5, 1500)
-    assert missing.run(tmp_path, []).exit_code == 127
+    result = missing.run(tmp_path, [])
+    assert result.exit_code == 127
+    assert result.outcome is TestOutcome.INFRA_ERROR
+
+
+def test_runner_does_not_leak_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-secret")
+    monkeypatch.setenv("PROJECT_FLAG", "forwarded")
+    script = (
+        "import os; print(os.environ.get('OPENAI_API_KEY', 'absent'), "
+        "os.environ.get('PROJECT_FLAG', 'absent'))"
+    )
+    runner = TestRunner(
+        PY,
+        f"{sys.executable} -c {shlex.quote(script)}",
+        30,
+        1500,
+        pass_env=("PROJECT_FLAG",),
+    )
+    output = runner.run(tmp_path, []).output
+    assert "synthetic-secret" not in output
+    assert "absent forwarded" in output
+
+
+def test_runner_output_limit_is_a_failure(tmp_path: Path) -> None:
+    script = "import sys\nwhile True: sys.stdout.write('x' * 65536)"
+    runner = TestRunner(
+        PY,
+        f"{sys.executable} -c {shlex.quote(script)}",
+        30,
+        1500,
+        max_output_bytes=100_000,
+    )
+    result = runner.run(tmp_path, [])
+    assert result.outcome is TestOutcome.OUTPUT_LIMIT
+    assert not result.passed and result.duration_seconds < 20
 
 
 def test_traceback_filter_strips_library_frames() -> None:

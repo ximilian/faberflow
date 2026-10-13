@@ -63,6 +63,8 @@ class Runtime:
             command_template=self.config.language.test_command,
             timeout_seconds=self.config.language.test_timeout_seconds,
             token_budget=self.config.limits.traceback_token_budget,
+            max_output_bytes=self.config.language.max_output_bytes,
+            pass_env=tuple(self.config.language.pass_env),
         )
 
 

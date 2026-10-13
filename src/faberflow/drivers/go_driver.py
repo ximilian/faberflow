@@ -179,7 +179,8 @@ class GoDriver(LanguageDriver):
     extensions = (".go",)
     default_test_target = ("./...",)
     test_profile = GoTestProfile()
-    default_test_command = "go test {targets}"
+    # -count=1: cached results are not evidence that the code was re-tested.
+    default_test_command = "go test -count=1 {targets}"
     default_sdks = ("go", "uv")
     marker_files = ("go.mod",)
 

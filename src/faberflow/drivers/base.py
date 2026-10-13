@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 
 from faberflow.drivers.test_profiles import TestProfile
+from faberflow.execution import run_bounded
+
+FORMATTER_TIMEOUT_SECONDS = 60
+FORMATTER_MIN_OUTPUT = 1024 * 1024
 
 
 class ASTParseError(Exception):
@@ -41,15 +44,15 @@ class Unit:
 def run_formatter(argv: list[str], source: str, cwd: Path | None) -> str:
     if shutil.which(argv[0]) is None:
         return source
-    proc = subprocess.run(
+    proc = run_bounded(
         argv,
-        input=source,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
+        cwd,
+        timeout=FORMATTER_TIMEOUT_SECONDS,
+        max_output_bytes=max(FORMATTER_MIN_OUTPUT, 4 * len(source)),
+        stdin=source,
     )
+    if proc.timed_out or proc.output_limited:
+        raise FormatterError(f"{' '.join(argv)} timed out or overflowed")
     if proc.returncode != 0:
         raise FormatterError(f"{' '.join(argv)} failed: {proc.stderr.strip()}")
     return proc.stdout

@@ -13,6 +13,7 @@ from pydantic import (
     Field,
     StringConstraints,
     ValidationError,
+    model_validator,
 )
 
 from faberflow.drivers import (
@@ -54,6 +55,14 @@ class LanguageConfig(_Strict):
         description="Override formatter argv (reads stdin, writes stdout).",
     )
     test_timeout_seconds: int = Field(default=600, ge=1)
+    max_output_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
+    pass_env: list[
+        Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+    ] = Field(
+        default_factory=list,
+        description="Extra environment variables forwarded to tests and "
+        "formatters (provider credentials are never forwarded).",
+    )
 
 
 class LLMConfig(_Strict):
@@ -105,6 +114,15 @@ class FaberflowConfig(_Strict):
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     git: GitConfig = Field(default_factory=GitConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+
+    @model_validator(mode="after")
+    def _credential_not_forwarded(self) -> FaberflowConfig:
+        if self.llm.api_key_env in self.language.pass_env:
+            raise ValueError(
+                "language.pass_env must not include the LLM credential "
+                f"({self.llm.api_key_env})"
+            )
+        return self
 
 
 def default_config(

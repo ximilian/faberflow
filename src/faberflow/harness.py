@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import os
 import shlex
-import subprocess
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from faberflow.drivers.test_profiles import TestProfile
+from faberflow.execution import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    child_env,
+    run_bounded,
+)
 from faberflow.state import TestOutcome, TestResult
 from faberflow.traceback_filter import filter_test_output
 
@@ -64,6 +66,10 @@ def evaluate_red(result: TestResult) -> RedVerdict:
             )
         case TestOutcome.TIMEOUT:
             return RedVerdict(False, "Tests timed out.")
+        case TestOutcome.OUTPUT_LIMIT:
+            return RedVerdict(False, "Tests exceeded the output limit.")
+        case TestOutcome.INFRA_ERROR:
+            return RedVerdict(False, "The test command could not run.")
         case TestOutcome.ASSERTION_FAILURE:
             return RedVerdict(
                 True, "Valid red state: assertions fail against the stubs."
@@ -82,45 +88,44 @@ class TestRunner:
     command_template: str
     timeout_seconds: int
     token_budget: int
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    pass_env: tuple[str, ...] = field(default_factory=tuple)
 
     def run(self, cwd: Path, targets: list[str]) -> TestResult:
         argv = build_command(self.command_template, targets)
-        started = time.monotonic()
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"}
+        env = child_env(
+            self.pass_env,
+            {"PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
+        )
         try:
-            proc = subprocess.run(
+            proc = run_bounded(
                 argv,
-                cwd=cwd,
-                capture_output=True,
-                text=True,
+                cwd,
                 timeout=self.timeout_seconds,
+                max_output_bytes=self.max_output_bytes,
                 env=env,
-                check=False,
             )
-            exit_code, raw = (
-                proc.returncode,
-                (proc.stdout or "") + (proc.stderr or ""),
+        except (FileNotFoundError, PermissionError) as exc:
+            return TestResult(
+                command=argv,
+                exit_code=127,
+                outcome=TestOutcome.INFRA_ERROR,
+                output=f"test command could not start: {exc}",
             )
-            outcome = self.profile.classify(exit_code, raw)
-        except subprocess.TimeoutExpired as exc:
-            raw = (
-                (exc.stdout or b"").decode(errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else (exc.stdout or "")
-            )
-            exit_code, outcome = -1, TestOutcome.TIMEOUT
-        except FileNotFoundError as exc:
-            raw, exit_code, outcome = (
-                f"test command not found: {exc}",
-                127,
-                TestOutcome.COMPILATION_ERROR,
-            )
+        raw = proc.output
+        if proc.timed_out:
+            outcome = TestOutcome.TIMEOUT
+        elif proc.output_limited:
+            outcome = TestOutcome.OUTPUT_LIMIT
+            raw += f"\n[output exceeded {self.max_output_bytes} bytes]"
+        else:
+            outcome = self.profile.classify(proc.returncode, raw)
         return TestResult(
             command=argv,
-            exit_code=exit_code,
+            exit_code=proc.returncode,
             outcome=outcome,
             output=filter_test_output(
                 raw, self.profile, cwd, self.token_budget
             ),
-            duration_seconds=round(time.monotonic() - started, 3),
+            duration_seconds=proc.duration_seconds,
         )
