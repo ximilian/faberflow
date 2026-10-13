@@ -1,7 +1,7 @@
 [project]
 name = "faberflow"
 version = "0.1.0"
-description = "Deterministic, local-first, config-driven SDLC AI pipeline (LangGraph TDD orchestration in Canonical Workshop sandboxes)."
+description = "Deterministic, config-driven SDLC AI pipeline."
 readme = "README.md"
 authors = [
     { name = "ximilian", email = "github@sukoshimainichi.com" }

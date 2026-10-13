@@ -105,7 +105,7 @@ limits:
   message_window: 12
   stale_worktree_hours: 24
 git: {base_branch: main, branch_prefix: faberflow}
-sandbox: {name: faberflow, base: ubuntu@24.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}
+sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}
 ```
 
 `{targets}` expands to the task's test files (Python) or packages (Go) as separate argv entries; no

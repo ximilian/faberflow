@@ -1,3 +1,3 @@
 module faberflow-goast
 
-go 1.21
+go 1.27
