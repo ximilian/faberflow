@@ -55,6 +55,31 @@ _EXAMPLE: dict[str, Any] = {
 }
 
 
+ROADMAP_TEMPLATE = """\
+# Faberflow roadmap template. Edit, then run `faberflow roadmap check`.
+# Features run in order; `depends_on` may only name earlier features.
+schema_version: 1
+milestone_id: lorem-ipsum
+title: Lorem ipsum milestone
+goal: Lorem ipsum dolor sit amet, consectetur adipiscing elit.
+features:
+  - feature_id: first-feature
+    title: Lorem ipsum first feature
+    objective: Lorem ipsum dolor sit amet, consectetur adipiscing elit.
+    acceptance_criteria:
+      - Sed do eiusmod tempor incididunt ut labore
+      - Ut enim ad minim veniam, quis nostrud exercitation
+  - feature_id: second-feature
+    title: Lorem ipsum second feature
+    objective: Duis aute irure dolor in reprehenderit in voluptate.
+    acceptance_criteria:
+      - Excepteur sint occaecat cupidatat non proident
+    depends_on:
+      - first-feature
+    notes: Optional constraints or context for the planner.
+"""
+
+
 class RoadmapError(RuntimeError):
     pass
 

@@ -23,6 +23,7 @@ from faberflow.paths import ProjectPaths, validate_identifier
 from faberflow.persistence import open_checkpointer
 from faberflow.roadmap import (
     _EXAMPLE,
+    ROADMAP_TEMPLATE,
     FeatureStatus,
     RoadmapError,
     feature_objective,
@@ -125,6 +126,11 @@ def test_schema_is_strict_documented_and_carries_an_example() -> None:
         (lambda d: d["features"][0].update(feature_id="bad id"), "feature_id"),
         (lambda d: d["features"][0].update(feature_id="x" * 33), "feature_id"),
         (lambda d: d.update(milestone_id="m" * 32), "milestone_id"),
+        (lambda d: d.pop("goal"), "goal"),
+        (lambda d: d["features"][0].pop("objective"), "objective"),
+        (lambda d: d["features"][0].update(title=""), "title"),
+        (lambda d: d["features"][0].update(depends_on="x"), "depends_on"),
+        (lambda d: d.update(features={"a": 1}), "features"),
     ],
     ids=[
         "duplicate",
@@ -138,6 +144,11 @@ def test_schema_is_strict_documented_and_carries_an_example() -> None:
         "bad-slug",
         "long-feature-id",
         "long-milestone-id",
+        "missing-goal",
+        "missing-objective",
+        "empty-title",
+        "depends-on-not-a-list",
+        "features-not-a-list",
     ],
 )
 def test_invalid_roadmaps_are_rejected_with_the_offending_field(
@@ -156,6 +167,8 @@ def test_unreadable_roadmaps_are_roadmap_errors(tmp_path: Path) -> None:
         parse_roadmap("features: [unclosed")
     with pytest.raises(RoadmapError, match="<root>"):
         parse_roadmap("- just\n- a list\n")
+    with pytest.raises(RoadmapError, match="<root>"):
+        parse_roadmap("")
 
 
 def test_session_ids_of_the_longest_names_are_still_valid() -> None:
@@ -357,6 +370,57 @@ def test_cli_schema_prints_the_json_schema(tmp_path: Path) -> None:
         cli.invoke(app, ["roadmap", "schema", "-o", str(target)]).exit_code == 0
     )
     assert json.loads(target.read_text()) == roadmap_schema()
+
+
+@pytest.mark.parametrize("command", ["check", "status", "run"])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("features: [unclosed", "not valid YAML"),
+        ("", "invalid roadmap"),
+        ("milestone_id: only-this\n", "invalid roadmap"),
+    ],
+    ids=["bad-yaml", "empty", "missing-fields"],
+)
+def test_cli_rejects_a_wrong_roadmap_file(
+    project: ProjectPaths,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    content: str,
+    message: str,
+) -> None:
+    monkeypatch.chdir(project.root)
+    project.roadmap_file.write_text(content)
+    result = cli.invoke(app, ["roadmap", command])
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+
+
+@pytest.mark.parametrize("command", ["check", "status", "run"])
+def test_cli_reports_a_missing_roadmap_file(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.chdir(project.root)
+    result = cli.invoke(app, ["roadmap", command, "nope.yaml"])
+    assert result.exit_code == 1, result.output
+    assert "cannot read" in result.output
+
+
+def test_cli_init_writes_a_valid_template(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    assert parse_roadmap(ROADMAP_TEMPLATE).features
+    result = cli.invoke(app, ["roadmap", "init"])
+    assert result.exit_code == 0, result.output
+    assert project.roadmap_file.read_text() == ROADMAP_TEMPLATE
+    assert cli.invoke(app, ["roadmap", "check"]).exit_code == 0
+
+    project.roadmap_file.write_text("keep me")
+    again = cli.invoke(app, ["roadmap", "init"])
+    assert again.exit_code == 1 and "--force" in again.output
+    assert project.roadmap_file.read_text() == "keep me"
+    assert cli.invoke(app, ["roadmap", "init", "--force"]).exit_code == 0
 
 
 def test_cli_check_validates_the_default_file(

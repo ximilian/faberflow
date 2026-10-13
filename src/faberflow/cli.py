@@ -48,6 +48,7 @@ from faberflow.persistence import (
 )
 from faberflow.prompts import PromptLibrary
 from faberflow.roadmap import (
+    ROADMAP_TEMPLATE,
     FeatureProgress,
     FeatureStatus,
     Roadmap,
@@ -221,6 +222,12 @@ def bootstrap() -> None:
             "\nEnter the sandbox with "
             f"[bold]workshop shell {config.sandbox.name}[/], then run "
             '[bold]faberflow run -s <session> -o "<objective>"[/].'
+        )
+        console.print(
+            "\nTo plan a whole milestone, create a roadmap with "
+            "[bold]faberflow roadmap init[/] (lorem ipsum template at "
+            f"{paths.roadmap_file.relative_to(paths.root)}), edit it, then "
+            "[bold]faberflow roadmap check[/]."
         )
 
 
@@ -765,6 +772,26 @@ def _print_next(progress: list[FeatureProgress], base_branch: str) -> None:
         )
     elif not actions:
         console.print(idle_reason(progress, base_branch))
+
+
+@roadmap_app.command("init")
+def roadmap_init(
+    file: RoadmapFile = None,
+    force: Annotated[
+        bool, typer.Option("--force", help="Overwrite an existing file.")
+    ] = False,
+) -> None:
+    """[host/sandbox] Write a lorem ipsum roadmap template to edit."""
+    with _cli_errors():
+        target = file or ProjectPaths.discover().roadmap_file
+        if target.exists() and not force:
+            raise RoadmapError(f"{target} exists (use --force to overwrite)")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(ROADMAP_TEMPLATE, encoding="utf-8")
+        console.print(
+            f"[green]created[/] {target}. Edit it, then run "
+            "[bold]faberflow roadmap check[/]."
+        )
 
 
 @roadmap_app.command("schema")
