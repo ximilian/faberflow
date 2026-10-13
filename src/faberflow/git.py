@@ -12,6 +12,8 @@ _FALLBACK_IDENTITY = {
     "GIT_COMMITTER_NAME": "Faberflow",
     "GIT_COMMITTER_EMAIL": "faberflow@localhost",
 }
+# Repository hooks are project code; automated commits must not run them.
+_NO_HOOKS = ("-c", f"core.hooksPath={os.devnull}")
 
 
 class GitError(RuntimeError):
@@ -51,6 +53,28 @@ def head_commit(cwd: Path) -> str:
     return run_git(cwd, "rev-parse", "HEAD").strip()
 
 
+def resolve_commit(cwd: Path, ref: str) -> str:
+    return run_git(cwd, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+
+
+OPERATION_TRAILER = "Faberflow-Operation"
+
+
+def with_operation(message: str, operation_id: str) -> str:
+    return f"{message}\n\n{OPERATION_TRAILER}: {operation_id}"
+
+
+def commit_operation(cwd: Path, commit: str = "HEAD") -> str:
+    """The operation id recorded in `commit`'s trailer, or ''."""
+    return run_git(
+        cwd,
+        "log",
+        "-1",
+        f"--format=%(trailers:key={OPERATION_TRAILER},valueonly)",
+        commit,
+    ).strip()
+
+
 def current_branch(cwd: Path) -> str:
     return run_git(cwd, "rev-parse", "--abbrev-ref", "HEAD").strip()
 
@@ -68,42 +92,74 @@ def commit_all(
 ) -> str | None:
     """Stage everything (or only `paths`) and commit.
 
+    With `paths`, only those paths are committed even if others are staged.
     Returns the new sha, or None if nothing changed.
     """
     if paths is None:
         run_git(cwd, "add", "-A")
-    else:
-        run_git(cwd, "add", "--", *paths)
-    if (
-        not allow_empty
-        and not run_git(cwd, "diff", "--cached", "--name-only").strip()
-    ):
+        pathspec: list[str] = []
+    elif not paths:
         return None
-    args = ["commit", "-q", "-m", message]
+    else:
+        run_git(cwd, "add", "-A", "--", *paths)
+        pathspec = ["--", *paths]
+    staged = run_git(cwd, "diff", "--cached", "--name-only", *pathspec)
+    if not allow_empty and not staged.strip():
+        return None
+    args = [*_NO_HOOKS, "commit", "-q", "-m", message]
     if allow_empty:
         args.append("--allow-empty")
-    run_git(cwd, *args, env=_identity_env(cwd))
+    run_git(cwd, *args, *pathspec, env=_identity_env(cwd))
     return head_commit(cwd)
 
 
 def commit_merge(cwd: Path, message: str) -> str:
     run_git(
-        cwd, "commit", "-q", "--no-edit", "-m", message, env=_identity_env(cwd)
+        cwd,
+        *_NO_HOOKS,
+        "commit",
+        "-q",
+        "--no-edit",
+        "-m",
+        message,
+        env=_identity_env(cwd),
     )
     return head_commit(cwd)
 
 
 def revert(cwd: Path, commit: str) -> None:
-    run_git(cwd, "revert", "--no-edit", commit, env=_identity_env(cwd))
+    run_git(
+        cwd,
+        *_NO_HOOKS,
+        "revert",
+        "--no-edit",
+        commit,
+        env=_identity_env(cwd),
+    )
+
+
+def changed_paths(cwd: Path) -> list[str]:
+    """Every path with staged, unstaged or untracked changes (incl. renames)."""
+    out = run_git(
+        cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all"
+    )
+    paths: set[str] = set()
+    entries = iter(out.split("\0"))
+    for entry in entries:
+        if len(entry) < 4:
+            continue
+        paths.add(entry[3:])
+        if entry[0] in "RC":
+            paths.add(next(entries, ""))
+    return sorted(p for p in paths if p)
 
 
 def changed_files(cwd: Path, since: str | None = None) -> list[str]:
-    """Tracked files changed vs `since` (or HEAD) plus untracked, unignored."""
-    tracked = run_git(cwd, "diff", "--name-only", since or "HEAD").splitlines()
-    untracked = run_git(
-        cwd, "ls-files", "--others", "--exclude-standard"
-    ).splitlines()
-    return sorted({p for p in (*tracked, *untracked) if p})
+    """Paths changed vs `since` (default: working tree vs HEAD)."""
+    if since is None:
+        return changed_paths(cwd)
+    tracked = run_git(cwd, "diff", "-z", "--name-only", since).split("\0")
+    return sorted({p for p in (*tracked, *changed_paths(cwd)) if p})
 
 
 def hard_reset(cwd: Path, commit: str) -> None:

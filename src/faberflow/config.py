@@ -86,9 +86,12 @@ class LimitsConfig(_Strict):
     stale_worktree_hours: float = Field(default=24.0, gt=0)
 
 
+_REF = r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:[./][A-Za-z0-9][A-Za-z0-9_-]*)*$"
+
+
 class GitConfig(_Strict):
-    base_branch: str = "main"
-    branch_prefix: str = "faberflow"
+    base_branch: str = Field(default="main", pattern=_REF)
+    branch_prefix: str = Field(default="faberflow", pattern=_REF)
 
 
 class MountSpec(_Strict):
