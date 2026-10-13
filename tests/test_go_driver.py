@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -39,6 +40,15 @@ func Describe(b Box) string { return fmt.Sprint(b.Size) }
 @pytest.fixture
 def go() -> GoDriver:
     return GoDriver()
+
+
+def test_new_file_header_package_resolution(go: GoDriver, tmp_path: Path) -> None:
+    assert go.new_file_header(tmp_path, tmp_path / "main.go") == "package main\n\n"
+    (tmp_path / "My-Pkg").mkdir()
+    assert go.new_file_header(tmp_path, tmp_path / "My-Pkg" / "x.go") == "package mypkg\n\n"
+    (tmp_path / "shapes").mkdir()
+    (tmp_path / "shapes" / "a.go").write_text("package geometry\n")
+    assert go.new_file_header(tmp_path, tmp_path / "shapes" / "b.go") == "package geometry\n\n"
 
 
 def test_inspect_exports(go: GoDriver) -> None:

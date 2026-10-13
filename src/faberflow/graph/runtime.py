@@ -57,7 +57,7 @@ class Runtime:
 
     def test_runner(self) -> TestRunner:
         return TestRunner(
-            language=self.config.language.name,
+            profile=self.driver.test_profile,
             command_template=self.config.language.test_command,
             timeout_seconds=self.config.language.test_timeout_seconds,
             token_budget=self.config.limits.traceback_token_budget,

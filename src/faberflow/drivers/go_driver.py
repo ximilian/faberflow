@@ -24,6 +24,7 @@ from faberflow.drivers.base import (
     parse_position,
     run_formatter,
 )
+from faberflow.drivers.test_profiles import GoTestProfile
 
 _BUILD_LOCK = threading.Lock()
 _IMPORT_RE = re.compile(r'^(?:import\s+)?(?:(?P<name>[A-Za-z_][A-Za-z0-9_]*|\.)\s+)?"?(?P<path>[^"\s]+)"?$')
@@ -153,9 +154,27 @@ class GoDriver(LanguageDriver):
     name = "go"
     extensions = (".go",)
     default_test_target = ("./...",)
+    test_profile = GoTestProfile()
+    default_test_command = "go test {targets}"
+    default_sdks = ("go", "uv")
+    marker_files = ("go.mod",)
 
     def is_test_file(self, filepath: str) -> bool:
         return filepath.endswith("_test.go")
+
+    def new_file_header(self, root: Path, target: Path) -> str:
+        return f"package {self._package_for(root, target)}\n\n"
+
+    def _package_for(self, root: Path, target: Path) -> str:
+        for sibling in sorted(target.parent.glob("*.go")):
+            if sibling.name.endswith("_test.go"):
+                continue
+            parsed = parse_go(sibling.read_text(encoding="utf-8"), sibling.name)
+            if parsed.package:
+                return parsed.package
+        if target.parent.resolve() == root.resolve():
+            return "main"
+        return re.sub(r"[^a-z0-9_]", "", target.parent.name.lower()) or "main"
 
     def _parse(self, source: str, filepath: str) -> GoFile:
         parsed = parse_go(source, filepath)

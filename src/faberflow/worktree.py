@@ -1,4 +1,5 @@
 """Git worktree lifecycle management under `.faberflow/worktrees/<session>/<name>`."""
+
 from __future__ import annotations
 
 import shutil

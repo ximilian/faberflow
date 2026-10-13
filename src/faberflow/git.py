@@ -1,4 +1,5 @@
 """Thin, shell-free wrapper around the git CLI."""
+
 from __future__ import annotations
 
 import os

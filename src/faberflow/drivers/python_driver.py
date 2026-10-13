@@ -18,6 +18,7 @@ from faberflow.drivers.base import (
     parse_position,
     run_formatter,
 )
+from faberflow.drivers.test_profiles import PythonTestProfile
 
 _STATEMENT_TYPES = {"constant", "variable", "assignment", "type_alias", "export"}
 _LONG_STATEMENT = 400
@@ -135,6 +136,10 @@ class PythonDriver(LanguageDriver):
     name = "python"
     extensions = (".py", ".pyi")
     default_test_target: tuple[str, ...] = ()
+    test_profile = PythonTestProfile()
+    default_test_command = "python -m pytest -q -p no:cacheprovider {targets}"
+    default_sdks = ("uv",)
+    marker_files: tuple[str, ...] = ()
 
     def is_test_file(self, filepath: str) -> bool:
         path = PurePosixPath(filepath)

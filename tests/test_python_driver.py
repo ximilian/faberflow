@@ -1,8 +1,18 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from faberflow.drivers import ASTParseError, DuplicateSymbolError, PythonDriver, SymbolNotFoundError, get_driver
+from faberflow.drivers import (
+    ASTParseError,
+    DuplicateSymbolError,
+    PythonDriver,
+    SymbolNotFoundError,
+    detect_language,
+    driver_class,
+    get_driver,
+)
 
 SOURCE = '''"""Module doc."""
 
@@ -37,6 +47,18 @@ def test_get_driver() -> None:
     assert get_driver("go").name == "go"
     with pytest.raises(ValueError):
         get_driver("rust")
+
+
+def test_driver_registry(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unsupported language"):
+        driver_class("rust")
+    assert detect_language(tmp_path) == "python"
+    (tmp_path / "go.mod").write_text("module x\n")
+    assert detect_language(tmp_path) == "go"
+
+
+def test_python_new_file_header_is_empty(py: PythonDriver, tmp_path: Path) -> None:
+    assert py.new_file_header(tmp_path, tmp_path / "a.py") == ""
 
 
 def test_inspect_exports_strips_bodies_but_keeps_docs(py: PythonDriver) -> None:

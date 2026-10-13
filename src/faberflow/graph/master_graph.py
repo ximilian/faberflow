@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextvars
-import re
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +14,6 @@ from langgraph.types import Send
 
 from faberflow import git
 from faberflow.agents import AuditHook
-from faberflow.drivers.go_driver import parse_go
 from faberflow.graph.runtime import Runtime, logged_master_node, task_audit_hook, thread_config
 from faberflow.graph.task_graph import HUMAN_BLOCKER_GATE
 from faberflow.merge import structural_merge
@@ -62,18 +60,6 @@ def resolve_context(rt: Runtime) -> ProjectContext:
     )
 
 
-def _go_package_for(rt: Runtime, root: Path, target: Path) -> str:
-    for sibling in sorted(target.parent.glob("*.go")):
-        if sibling.name.endswith("_test.go"):
-            continue
-        parsed = parse_go(sibling.read_text(encoding="utf-8"), sibling.name)
-        if parsed.package:
-            return parsed.package
-    if target.parent.resolve() == root.resolve():
-        return "main"
-    return re.sub(r"[^a-z0-9_]", "", target.parent.name.lower()) or "main"
-
-
 def apply_contract_stubs(rt: Runtime, root: Path, state: MasterState) -> list[str]:
     """Pre-stub every shared interface contract; existing symbols are never overwritten."""
     assert state.plan is not None
@@ -87,7 +73,7 @@ def apply_contract_stubs(rt: Runtime, root: Path, state: MasterState) -> list[st
             if updated == source:
                 continue
         else:
-            header = f"package {_go_package_for(rt, root, path)}\n\n" if rt.driver.name == "go" else ""
+            header = rt.driver.new_file_header(root, path)
             updated = header + contract.stub_code.strip() + "\n"
         rt.driver.check_syntax(updated, contract.module_path)
         path.parent.mkdir(parents=True, exist_ok=True)

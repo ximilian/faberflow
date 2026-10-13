@@ -6,11 +6,19 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from faberflow.drivers import DEFAULT_LANGUAGE, LANGUAGES, PythonDriver, driver_class
 from faberflow.paths import ProjectPaths
 
-LanguageName = Literal["python", "go"]
+
+def _known_language(value: str) -> str:
+    if value not in LANGUAGES:
+        raise ValueError(f"unsupported language {value!r}; expected one of {sorted(LANGUAGES)}")
+    return value
+
+
+LanguageName = Annotated[str, AfterValidator(_known_language)]
 
 
 class ConfigError(RuntimeError):
@@ -22,9 +30,9 @@ class _Strict(BaseModel):
 
 
 class LanguageConfig(_Strict):
-    name: LanguageName = "python"
+    name: LanguageName = DEFAULT_LANGUAGE
     # `{targets}` expands to the test files/packages under test; omit it to always run the full suite.
-    test_command: str = "python -m pytest -q -p no:cacheprovider {targets}"
+    test_command: str = PythonDriver.default_test_command
     formatter: list[str] | None = Field(
         default=None, description="Override formatter argv (reads stdin, writes stdout)."
     )
@@ -64,7 +72,7 @@ class MountSpec(_Strict):
 
 class SandboxConfig(_Strict):
     name: str = Field(default="faberflow", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
-    base: str = "ubuntu@24.04"
+    base: str = "ubuntu@26.04"
     sdks: list[str] = Field(default_factory=lambda: ["uv"])
     apt_packages: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.+-]*$")]] = Field(
         default_factory=lambda: ["git", "ripgrep"]
@@ -83,13 +91,12 @@ class FaberflowConfig(_Strict):
 
 
 def default_config(language: LanguageName, project_name: str) -> FaberflowConfig:
-    if language == "go":
-        return FaberflowConfig(
-            project_name=project_name,
-            language=LanguageConfig(name="go", test_command="go test {targets}"),
-            sandbox=SandboxConfig(sdks=["go", "uv"]),
-        )
-    return FaberflowConfig(project_name=project_name)
+    driver = driver_class(language)
+    return FaberflowConfig(
+        project_name=project_name,
+        language=LanguageConfig(name=language, test_command=driver.default_test_command),
+        sandbox=SandboxConfig(sdks=list(driver.default_sdks)),
+    )
 
 
 def load_config(paths: ProjectPaths) -> FaberflowConfig:

@@ -18,6 +18,7 @@ from faberflow import __version__
 from faberflow.agents import LLMAgentSuite
 from faberflow.config import ConfigError, load_config
 from faberflow.docs import render_document
+from faberflow.drivers import LANGUAGES, detect_language
 from faberflow.drivers.go_driver import GoToolchainError
 from faberflow.git import GitError
 from faberflow.graph import (
@@ -130,13 +131,13 @@ def init(
     name: Annotated[str | None, typer.Option("--name", help="Project name.")] = None,
     force: Annotated[bool, typer.Option("--force", help="Overwrite existing files.")] = False,
 ) -> None:
-    """(host) Scaffold .faberflow/ config, style guide, docs, README and prompt templates."""
+    """[host] Scaffold .faberflow/ config, style guide, docs, README and prompt templates."""
     paths = ProjectPaths(Path.cwd().resolve())
-    detected = language or ("go" if (paths.root / "go.mod").is_file() else "python")
-    if detected not in ("python", "go"):
-        console.print("[red]--language must be 'python' or 'go'[/]")
+    detected = language or detect_language(paths.root)
+    if detected not in LANGUAGES:
+        console.print(f"[red]--language must be one of: {', '.join(LANGUAGES)}[/]")
         raise typer.Exit(2)
-    report = scaffold(paths, detected, project_name=name, force=force)  # type: ignore[arg-type]
+    report = scaffold(paths, detected, project_name=name, force=force)
     for path in report.created:
         console.print(f"[green]created[/] {path.relative_to(paths.root)}")
     for path in report.skipped:
@@ -146,7 +147,7 @@ def init(
 
 @app.command()
 def bootstrap() -> None:
-    """(host) Create/launch the Canonical Workshop sandbox, link sandbox-local state and run pre-flight checks."""
+    """[host] Create/launch the Canonical Workshop sandbox, link sandbox-local state and run pre-flight checks."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
@@ -285,7 +286,7 @@ def run(
     ] = None,
     resume: Annotated[bool, typer.Option("--resume", help="Unblock a paused task thread interactively.")] = False,
 ) -> None:
-    """(sandbox) Start or continue a session; --resume unblocks interrupted task threads."""
+    """[sandbox] Start or continue a session; --resume unblocks interrupted task threads."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = session or paths.read_current_session()
@@ -327,7 +328,7 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
 
 @app.command()
 def status(session: SessionOpt = None) -> None:
-    """(sandbox) Show active nodes, pending human approvals and blocked tasks."""
+    """[sandbox] Show active nodes, pending human approvals and blocked tasks."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _resolve_session(paths, session)
@@ -354,7 +355,7 @@ def docs(
     session: SessionOpt = None,
     diagrams_only: Annotated[bool, typer.Option("--diagrams-only", help="Only render Mermaid diagrams.")] = False,
 ) -> None:
-    """(sandbox) Render the current architecture document and diagrams in the terminal."""
+    """[sandbox] Render the current architecture document and diagrams in the terminal."""
     paths = ProjectPaths.discover()
     target = paths.architecture_doc
     session_id = session or paths.read_current_session()
@@ -372,7 +373,7 @@ def docs(
 
 @app.command()
 def gc(yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation.")] = False) -> None:
-    """(sandbox) Remove orphaned/stale worktrees and prune git worktree metadata."""
+    """[sandbox] Remove orphaned/stale worktrees and prune git worktree metadata."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         with _open(paths, with_llm=False) as (rt, graphs, _saver):
@@ -400,7 +401,7 @@ def reset_worktree(
     session: SessionOpt = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation.")] = False,
 ) -> None:
-    """(sandbox) Wipe a task's dirty worktree, branch and thread so it restarts fresh."""
+    """[sandbox] Wipe a task's dirty worktree, branch and thread so it restarts fresh."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _resolve_session(paths, session)

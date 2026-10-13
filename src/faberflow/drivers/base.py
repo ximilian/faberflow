@@ -8,6 +8,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 
+from faberflow.drivers.test_profiles import TestProfile
+
 
 class ASTParseError(Exception):
     def __init__(self, filepath: str, message: str) -> None:
@@ -49,6 +51,10 @@ class LanguageDriver(ABC):
     name: str
     extensions: tuple[str, ...]
     default_test_target: tuple[str, ...]
+    test_profile: TestProfile
+    default_test_command: str
+    default_sdks: tuple[str, ...]
+    marker_files: tuple[str, ...]
 
     def __init__(self, formatter: list[str] | None = None) -> None:
         self.formatter_override = formatter
@@ -95,6 +101,10 @@ class LanguageDriver(ABC):
 
     @abstractmethod
     def test_targets(self, files: list[str]) -> list[str]: ...
+
+    def new_file_header(self, root: Path, target: Path) -> str:
+        """Boilerplate required at the top of a newly created file (e.g. Go's package clause)."""
+        return ""
 
     def ensure_stub(self, source: str, symbol: str, stub_code: str) -> str:
         """Insert `stub_code` unless `symbol` already exists (existing implementations are never overwritten)."""

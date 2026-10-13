@@ -99,7 +99,7 @@ def test_bootstrap_launches_and_links_state(project: ProjectPaths) -> None:
     bootstrap(project, load_config(project), messages.append, client)
     verbs = [c[0] for c in client.commands]
     assert verbs == ["init", "info", "launch", "exec", "exec"]
-    assert client.commands[0][:4] == ("init", "faberflow", "--base", "ubuntu@24.04")
+    assert client.commands[0][:4] == ("init", "faberflow", "--base", "ubuntu@26.04")
     assert "--uid" in client.commands[3] and "apt-get" in client.commands[3][-1]
     assert project.state_db.is_symlink()
     assert str(project.state_db.readlink()).startswith(str(client.sandbox_home))

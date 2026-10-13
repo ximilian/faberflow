@@ -6,19 +6,10 @@ import math
 import re
 from pathlib import Path
 
+from faberflow.drivers.test_profiles import TestProfile
+
 # Deterministic, offline estimate (~4 characters per token) to avoid tokenizer downloads in the sandbox.
 CHARS_PER_TOKEN = 4
-
-_PY_KEEP = re.compile(
-    r"^(?:E\s{2,}|>\s|_{3,}|={3,}|FAILED |ERROR |[\w./-]+\.py:\d+:|ImportError|ModuleNotFoundError|"
-    r"SyntaxError|IndentationError|\s+File \"|\w+Error:|\w+Exception:|Traceback|.*short test summary)"
-)
-_PY_NOISE = re.compile(r"site-packages|dist-packages|/lib/python\d|<frozen |_pytest/|pluggy/")
-_GO_KEEP = re.compile(
-    r"^(?:\s*--- FAIL|FAIL\b|panic:|# |\s*[\w./-]+_test\.go:\d+|\s*[\w./-]+\.go:\d+:\d+:|\s+Error Trace:|"
-    r"\s+Error:|\s+Test:|\s+Messages:|\s+expected|\s+actual|\s+[\w./-]+\.go:\d+ \+0x|goroutine \d+ \[)"
-)
-_GO_NOISE = re.compile(r"/usr/local/go/|/usr/lib/go|/go/pkg/mod/|runtime/|testing/testing\.go")
 
 
 def estimate_tokens(text: str) -> int:
@@ -65,14 +56,10 @@ def _select(lines: list[str], keep: re.Pattern[str], noise: re.Pattern[str]) -> 
     return deduped
 
 
-def filter_test_output(output: str, language: str, worktree: Path | None = None, budget_tokens: int = 1500) -> str:
+def filter_test_output(
+    output: str, profile: TestProfile, worktree: Path | None = None, budget_tokens: int = 1500
+) -> str:
     text = _relativize(output, worktree)
-    lines = text.splitlines()
-    if language == "python":
-        selected = _select(lines, _PY_KEEP, _PY_NOISE)
-    elif language == "go":
-        selected = _select(lines, _GO_KEEP, _GO_NOISE)
-    else:
-        selected = lines
+    selected = _select(text.splitlines(), profile.keep, profile.noise)
     filtered = "\n".join(selected) if selected else text.strip()
     return truncate_to_budget(filtered, budget_tokens)
