@@ -16,7 +16,9 @@ from faberflow.workshop import (
     WorkshopError,
     bootstrap,
     preflight_orphan_check,
+    project_state_slug,
 )
+from faberflow.worktree import WorktreeManager, WorktreeSafetyError
 from tests.conftest import git
 
 runner = CliRunner()
@@ -110,7 +112,9 @@ class FakeWorkshop(WorkshopClient):
             stdout = f"name: faberflow\nstatus: {self._status}\n"
         if args[0] == "exec" and "printf" in args[-1]:
             target = (
-                self.sandbox_home / ".local/state/faberflow" / self.project.name
+                self.sandbox_home
+                / ".local/state/faberflow"
+                / project_state_slug(ProjectPaths(self.project))
             )
             stdout = str(target)
         return subprocess.CompletedProcess(args, 0, stdout, "")
@@ -152,6 +156,13 @@ def test_bootstrap_requires_workshop(project: ProjectPaths) -> None:
         bootstrap(project, load_config(project), print, Missing(project.root))
 
 
+def test_state_slug_separates_same_named_projects(tmp_path: Path) -> None:
+    a = ProjectPaths(tmp_path / "one" / "app")
+    b = ProjectPaths(tmp_path / "two" / "app")
+    assert project_state_slug(a).startswith("app-")
+    assert project_state_slug(a) != project_state_slug(b)
+
+
 def test_preflight_orphan_check_is_read_only(project: ProjectPaths) -> None:
     stray = project.worktrees_dir / "s1" / "t1"
     stray.mkdir(parents=True)
@@ -171,6 +182,26 @@ def test_preflight_orphan_check_is_read_only(project: ProjectPaths) -> None:
     assert report.stray_directories == [stray]
     assert report.dangling_metadata == ["ghost"]
     assert meta.exists()
+
+
+def test_worktree_ensure_never_deletes_unknown_dirs(
+    project: ProjectPaths,
+) -> None:
+    manager = WorktreeManager(project)
+    path = project.task_worktree("s1", "t1")
+    path.mkdir(parents=True)
+    (path / "precious.txt").write_text("keep")
+    with pytest.raises(WorktreeSafetyError, match="not a registered"):
+        manager.ensure(path, "ff/s1/tasks/t1", "HEAD")
+    assert (path / "precious.txt").read_text() == "keep"
+
+    other = project.task_worktree("s1", "t2")
+    manager.ensure(other, "ff/s1/tasks/t2", "HEAD")
+    assert not manager.is_dirty(other)
+    with pytest.raises(WorktreeSafetyError, match="expected"):
+        manager.ensure(other, "ff/s1/tasks/elsewhere", "HEAD")
+    (other / "new.txt").write_text("x")
+    assert manager.is_dirty(other)
 
 
 def test_status_gc_and_reset_commands(
@@ -208,9 +239,20 @@ def test_status_gc_and_reset_commands(
 
     result = runner.invoke(app, ["gc", "--yes"])
     assert result.exit_code == 0, result.output
-    assert "t-add" in result.output and "thread finished" in result.output
-    assert not project.task_worktree("cli-s", "t-add").exists()
+    # The session is still paused, so even finished task worktrees are owned.
+    assert "No orphaned worktrees" in result.output
+    assert project.task_worktree("cli-s", "t-add").exists()
     assert project.task_worktree("cli-s", "t-mul").exists()
+
+    stray = project.worktrees_dir / "old-s" / "t-x"
+    stray.mkdir(parents=True)
+    (stray / "notes.txt").write_text("unsaved")
+    result = runner.invoke(app, ["gc", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "not registered" in result.output and stray.exists()
+    result = runner.invoke(app, ["gc", "--yes", "--discard-dirty"])
+    assert result.exit_code == 0, result.output
+    assert not stray.exists()
 
     result = runner.invoke(app, ["reset-worktree", "t-mul", "--yes"])
     assert result.exit_code == 0, result.output

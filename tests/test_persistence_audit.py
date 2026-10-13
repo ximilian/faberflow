@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -8,11 +10,13 @@ import pytest
 
 from faberflow.audit import AuditLog
 from faberflow.persistence import (
+    ProjectBusyError,
     SharedStateError,
     connect,
     ensure_sandbox_local,
     list_thread_ids,
     open_checkpointer,
+    project_lock,
 )
 
 MOUNTINFO = """\
@@ -77,6 +81,58 @@ def test_sandbox_mount_guard(
             ensure_sandbox_local(Path(path), info, containerized=containerized)
     else:
         ensure_sandbox_local(Path(path), info, containerized=containerized)
+
+
+@pytest.mark.parametrize("link_on_share", [True, False])
+def test_mount_guard_checks_symlink_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_on_share: bool
+) -> None:
+    monkeypatch.delenv("FABERFLOW_ALLOW_SHARED_STATE", raising=False)
+    shared, local = tmp_path / "shared", tmp_path / "local"
+    shared.mkdir()
+    local.mkdir()
+    link_dir, target_dir = (shared, local) if link_on_share else (local, shared)
+    link = link_dir / "state.db"
+    link.symlink_to(target_dir / "real.db")
+    info = tmp_path / "mountinfo"
+    info.write_text(
+        "1 0 8:1 / / rw - ext4 /dev/x rw\n"
+        f"2 1 0:1 / {shared} rw - virtiofs share rw\n"
+    )
+    if link_on_share:
+        ensure_sandbox_local(link, info, containerized=True)
+    else:
+        with pytest.raises(SharedStateError):
+            ensure_sandbox_local(link, info, containerized=True)
+
+
+_HOLD_LOCK = """
+import sys, time
+from pathlib import Path
+from faberflow.persistence import project_lock
+with project_lock(Path(sys.argv[1])):
+    print("locked", flush=True)
+    time.sleep(60)
+"""
+
+
+def test_project_lock_excludes_other_processes(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_LOCK, str(db)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        with pytest.raises(ProjectBusyError), project_lock(db):
+            pass
+    finally:
+        holder.kill()
+        holder.wait()
+    with project_lock(db):
+        pass  # released when the holding process died
 
 
 def test_list_thread_ids_escapes_like(tmp_path: Path) -> None:

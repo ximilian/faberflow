@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -30,6 +31,10 @@ _HOST_SHARE_FSTYPES = {
 
 
 class SharedStateError(RuntimeError):
+    pass
+
+
+class ProjectBusyError(RuntimeError):
     pass
 
 
@@ -77,7 +82,7 @@ def ensure_sandbox_local(
     ):
         return
     mount = _mount_for(
-        db_path.parent.resolve(), mountinfo_file.read_text(encoding="utf-8")
+        db_path.resolve().parent, mountinfo_file.read_text(encoding="utf-8")
     )
     if mount is None:
         return
@@ -98,7 +103,7 @@ def ensure_sandbox_local(
 def connect(db_path: Path) -> sqlite3.Connection:
     # Resolve symlinks first so WAL/SHM files land next to the real database.
     db_path = db_path.resolve()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     conn = sqlite3.connect(
         str(db_path),
         timeout=CONNECTION_TIMEOUT_SECONDS,
@@ -122,20 +127,44 @@ def build_checkpointer(conn: sqlite3.Connection) -> SqliteSaver:
 def open_checkpointer(
     db_path: Path, *, enforce_sandbox: bool = True
 ) -> Iterator[SqliteSaver]:
-    if db_path.is_symlink() and not db_path.resolve().parent.is_dir():
+    target = db_path.resolve()
+    if db_path.is_symlink() and not target.parent.is_dir():
         raise SharedStateError(
             f"{db_path} points to sandbox-local storage "
-            f"({db_path.resolve()}) that does not exist here. "
+            f"({target}) that does not exist here. "
             "Run this command inside the workshop sandbox "
             "(`workshop shell <name>`)."
         )
     if enforce_sandbox:
-        ensure_sandbox_local(db_path)
-    conn = connect(db_path)
+        ensure_sandbox_local(target)
+    conn = connect(target)
     try:
         yield build_checkpointer(conn)
     finally:
         conn.close()
+
+
+@contextmanager
+def project_lock(db_path: Path) -> Iterator[None]:
+    """Exclusive, non-blocking lease for commands that mutate project state.
+
+    The OS drops the lock when the holding process exits.
+    """
+    target = db_path.resolve()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_file = target.with_name(target.name + ".lock")
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ProjectBusyError(
+                "another faberflow command is modifying this project; "
+                "wait for it to finish and retry"
+            ) from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def _escape_like(value: str) -> str:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -39,7 +39,12 @@ from faberflow.paths import (
     task_thread_id,
     validate_identifier,
 )
-from faberflow.persistence import SharedStateError, open_checkpointer
+from faberflow.persistence import (
+    ProjectBusyError,
+    SharedStateError,
+    open_checkpointer,
+    project_lock,
+)
 from faberflow.prompts import PromptLibrary
 from faberflow.scaffold import scaffold
 from faberflow.session import (
@@ -48,6 +53,7 @@ from faberflow.session import (
     apply_gate_decision,
     continue_master,
     find_orphans,
+    find_stale,
     list_blocked_tasks,
     master_snapshot,
     purge_orphans,
@@ -58,6 +64,7 @@ from faberflow.session import (
 from faberflow.state import HumanDecision, MasterState, TaskStatus, TDDTaskState
 from faberflow.workshop import WorkshopError
 from faberflow.workshop import bootstrap as run_bootstrap
+from faberflow.worktree import WorktreeSafetyError
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -74,6 +81,8 @@ _EXPECTED_ERRORS = (
     GitError,
     InvalidIdentifierError,
     GoToolchainError,
+    ProjectBusyError,
+    WorktreeSafetyError,
 )
 _STATUS_STYLE = {
     TaskStatus.PENDING: "dim",
@@ -109,7 +118,7 @@ def _cli_errors() -> Iterator[None]:
 
 @contextmanager
 def _open(
-    paths: ProjectPaths, *, with_llm: bool
+    paths: ProjectPaths, *, with_llm: bool, mutating: bool = False
 ) -> Iterator[tuple[Runtime, Graphs, SqliteSaver]]:
     config = load_config(paths)
     suite = (
@@ -122,7 +131,10 @@ def _open(
         if with_llm
         else _OfflineSuite()
     )
-    with open_checkpointer(paths.state_db) as saver:
+    with ExitStack() as stack:
+        saver = stack.enter_context(open_checkpointer(paths.state_db))
+        if mutating:
+            stack.enter_context(project_lock(paths.state_db))
         rt = Runtime(paths, config, suite)  # type: ignore[arg-type]
         yield rt, build_graphs(rt, saver), saver
 
@@ -406,7 +418,11 @@ def run(
             session_id = questionary.text("Session id:").ask()
         session_id = validate_identifier(session_id or "", "session id")
         paths.write_current_session(session_id)
-        with _open(paths, with_llm=True) as (_rt, graphs, saver):
+        with _open(paths, with_llm=True, mutating=True) as (
+            _rt,
+            graphs,
+            saver,
+        ):
             if resume:
                 _resume_blocked(graphs, saver, session_id)
             state, _ = _master_state(graphs, session_id)
@@ -526,23 +542,41 @@ def gc(
     yes: Annotated[
         bool, typer.Option("--yes", "-y", help="Skip confirmation.")
     ] = False,
+    discard_dirty: Annotated[
+        bool,
+        typer.Option(
+            "--discard-dirty",
+            help="Also remove orphans with uncommitted or unknown changes.",
+        ),
+    ] = False,
 ) -> None:
-    """[sandbox] Remove orphaned/stale worktrees and prune git metadata."""
+    """[sandbox] Remove worktrees of finished/missing sessions."""
     with _cli_errors():
         paths = ProjectPaths.discover()
-        with _open(paths, with_llm=False) as (rt, graphs, _saver):
+        with _open(paths, with_llm=False, mutating=True) as (
+            rt,
+            graphs,
+            _saver,
+        ):
+            for stale in find_stale(rt, graphs):
+                rel = stale.worktree.path.relative_to(paths.root)
+                console.print(
+                    f"[yellow]kept[/] {rel}: {stale.reason} "
+                    "(session still active)"
+                )
             orphans = find_orphans(rt, graphs)
             if not orphans:
                 rt.worktrees.prune()
                 console.print("No orphaned worktrees.")
                 return
             table = Table(title="Orphaned worktrees")
-            table.add_column("Path")
-            table.add_column("Reason")
+            for column in ("Path", "Reason", "Dirty"):
+                table.add_column(column)
             for orphan in orphans:
                 table.add_row(
                     str(orphan.worktree.path.relative_to(paths.root)),
                     orphan.reason,
+                    "[red]yes[/]" if orphan.dirty else "no",
                 )
             console.print(table)
             if (
@@ -553,9 +587,15 @@ def gc(
             ):
                 console.print("Aborted.")
                 return
-            for path in purge_orphans(rt, orphans):
+            removed = purge_orphans(rt, orphans, discard_dirty=discard_dirty)
+            for path in removed:
                 console.print(
                     f"[green]removed[/] {path.relative_to(paths.root)}"
+                )
+            if len(removed) < len(orphans):
+                console.print(
+                    "Dirty worktrees were kept; inspect them and re-run with "
+                    "[bold]--discard-dirty[/] to delete their changes."
                 )
 
 
@@ -584,7 +624,11 @@ def reset_worktree(
         ):
             console.print("Aborted.")
             return
-        with _open(paths, with_llm=False) as (rt, graphs, saver):
+        with _open(paths, with_llm=False, mutating=True) as (
+            rt,
+            graphs,
+            saver,
+        ):
             reset_task_worktree(rt, graphs, saver, session_id, task_id)
         console.print(
             f"Task {task_id} reset. "

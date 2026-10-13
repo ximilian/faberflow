@@ -58,14 +58,28 @@ class WorktreeManager:
     def ensure(self, path: Path, branch: str, start_point: str) -> Path:
         """Create (or reuse) a worktree at `path` on `branch`.
 
-        A new branch starts from `start_point`.
+        A new branch starts from `start_point`. Unknown directories at
+        `path` are never deleted implicitly.
         """
         path = self._guard(path)
         with _GIT_LOCK:
             if path in self.registered() and path.is_dir():
+                current = run_git(
+                    path, "rev-parse", "--abbrev-ref", "HEAD"
+                ).strip()
+                if current != branch:
+                    raise WorktreeSafetyError(
+                        f"worktree {path} is on {current!r}, "
+                        f"expected {branch!r}"
+                    )
                 return path
+            if path.exists() and any(path.iterdir()):
+                raise WorktreeSafetyError(
+                    f"{path} exists but is not a registered worktree; "
+                    "inspect it, then remove it or run `faberflow gc`"
+                )
             if path.exists():
-                shutil.rmtree(path)
+                path.rmdir()
             run_git(self.repo, "worktree", "prune")
             path.parent.mkdir(parents=True, exist_ok=True)
             branch_exists = bool(
@@ -110,6 +124,18 @@ class WorktreeManager:
     def prune(self) -> None:
         with _GIT_LOCK:
             run_git(self.repo, "worktree", "prune")
+
+    def is_dirty(self, path: Path) -> bool:
+        """True for uncommitted changes or anything unverifiable as clean."""
+        if self._guard(path) not in self.registered():
+            return True
+        try:
+            status = run_git(
+                path, "status", "--porcelain", "--untracked-files=all"
+            )
+        except GitError:
+            return True
+        return bool(status.strip())
 
     def list_dirs(self) -> list[WorktreeDir]:
         root = self.paths.worktrees_dir

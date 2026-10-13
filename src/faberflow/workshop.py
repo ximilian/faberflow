@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shlex
 import shutil
 import subprocess
@@ -121,6 +122,12 @@ def _definition_path(paths: ProjectPaths, name: str) -> Path:
     return paths.root / ".workshop" / f"{name}.yaml"
 
 
+def project_state_slug(paths: ProjectPaths) -> str:
+    """Per-project state dir name; same-named projects must not collide."""
+    digest = hashlib.sha256(str(paths.root.resolve()).encode()).hexdigest()
+    return f"{paths.root.name or 'project'}-{digest[:12]}"
+
+
 def link_sandbox_state(
     paths: ProjectPaths, client: WorkshopClient, name: str, report: Reporter
 ) -> None:
@@ -128,11 +135,11 @@ def link_sandbox_state(
 
     Keeps the DB from ever crossing the host mount.
     """
-    slug = paths.root.name or "project"
+    slug = project_state_slug(paths)
     sandbox_dir = client.exec(
         name,
         f'dir="$HOME/{SANDBOX_STATE_ROOT}/"{shlex.quote(slug)}; '
-        'mkdir -p "$dir" && printf %s "$dir"',
+        'mkdir -p "$dir" && chmod 700 "$dir" && printf %s "$dir"',
     ).strip()
     if not sandbox_dir.startswith("/"):
         raise WorkshopError(

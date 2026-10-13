@@ -20,7 +20,6 @@ from faberflow.graph import (
     thread_config,
 )
 from faberflow.paths import (
-    INTEGRATION_WORKTREE,
     parse_task_thread_id,
     task_branch,
     task_thread_id,
@@ -136,10 +135,12 @@ def start_master(
 class Orphan:
     worktree: WorktreeDir
     reason: str
+    dirty: bool = False
 
 
 def _thread_for(wt: WorktreeDir) -> tuple[str, bool]:
-    if wt.name == INTEGRATION_WORKTREE:
+    # Task ids start alphanumerically; `_`-prefixed trees belong to the session.
+    if wt.name.startswith("_"):
         return wt.session_id, True
     return task_thread_id(wt.session_id, wt.name), False
 
@@ -154,46 +155,66 @@ def _parse_ts(value: str | None) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def find_orphans(
-    rt: Runtime, graphs: Graphs, now: datetime | None = None
-) -> list[Orphan]:
-    """Worktrees whose thread is missing, finished, or idle past the limit."""
-    now = now or datetime.now(UTC)
-    stale_after = timedelta(hours=rt.limits.stale_worktree_hours)
+def find_orphans(rt: Runtime, graphs: Graphs) -> list[Orphan]:
+    """Worktrees no active session owns (missing or finished threads).
+
+    Worktrees of a session that is still running or paused are owned even if
+    their own task thread already finished.
+    """
     orphans: list[Orphan] = []
     registered = rt.worktrees.registered()
+    for wt in rt.worktrees.list_dirs():
+        dirty = rt.worktrees.is_dirty(wt.path)
+        if wt.path.resolve() not in registered:
+            orphans.append(
+                Orphan(wt, "directory not registered as a git worktree", True)
+            )
+            continue
+        session = master_snapshot(graphs, wt.session_id)
+        if session.values and session.next:
+            continue
+        thread_id, is_master = _thread_for(wt)
+        if session.values:
+            orphans.append(Orphan(wt, "session finished", dirty))
+        elif (
+            is_master
+            or not graphs.task.get_state(thread_config(thread_id)).values
+        ):
+            orphans.append(Orphan(wt, "no thread in state.db", dirty))
+        else:
+            orphans.append(Orphan(wt, "session missing", dirty))
+    return orphans
+
+
+def find_stale(
+    rt: Runtime, graphs: Graphs, now: datetime | None = None
+) -> list[Orphan]:
+    """Owned worktrees idle past the threshold; reported, never purged."""
+    now = now or datetime.now(UTC)
+    stale_after = timedelta(hours=rt.limits.stale_worktree_hours)
+    stale: list[Orphan] = []
     for wt in rt.worktrees.list_dirs():
         thread_id, is_master = _thread_for(wt)
         graph = graphs.master if is_master else graphs.task
         snapshot = graph.get_state(thread_config(thread_id))
-        if not snapshot.values:
-            orphans.append(Orphan(wt, "no thread in state.db"))
-            continue
-        if not snapshot.next:
-            orphans.append(Orphan(wt, "thread finished"))
-            continue
         ts = _parse_ts(snapshot.created_at)
-        if ts is not None and now - ts > stale_after:
-            orphans.append(
-                Orphan(
-                    wt,
-                    f"stale: last checkpoint "
-                    f"{ts.isoformat(timespec='seconds')}",
-                )
-            )
-            continue
-        if wt.path.resolve() not in registered:
-            orphans.append(
-                Orphan(wt, "directory not registered as a git worktree")
-            )
-    return orphans
+        if snapshot.next and ts is not None and now - ts > stale_after:
+            when = ts.isoformat(timespec="seconds")
+            stale.append(Orphan(wt, f"idle since {when}"))
+    return stale
 
 
-def purge_orphans(rt: Runtime, orphans: list[Orphan]) -> list[Path]:
+def purge_orphans(
+    rt: Runtime, orphans: list[Orphan], *, discard_dirty: bool = False
+) -> list[Path]:
+    """Remove orphaned worktrees; dirty ones only with `discard_dirty`."""
     removed: list[Path] = []
     for orphan in orphans:
-        rt.worktrees.remove(orphan.worktree.path)
-        removed.append(orphan.worktree.path)
+        path = orphan.worktree.path
+        if not discard_dirty and rt.worktrees.is_dirty(path):
+            continue
+        rt.worktrees.remove(path)
+        removed.append(path)
     rt.worktrees.prune()
     for session_dir in {o.worktree.path.parent for o in orphans}:
         if session_dir.is_dir() and not any(session_dir.iterdir()):
