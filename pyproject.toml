@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "ximilian", email = "github@sukoshimainichi.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "langchain-core>=1.6.6",
     "langchain-openai>=1.6.7",
@@ -44,8 +44,8 @@ source = ["faberflow"]
 branch = true
 
 [tool.ruff]
-line-length = 120
-target-version = "py312"
+line-length = 80
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]

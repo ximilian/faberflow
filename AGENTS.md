@@ -1,0 +1,44 @@
+# AGENTS.md
+
+Faberflow: deterministic, config-driven SDLC pipeline (LangGraph + SQLite checkpoints) that runs a
+TDD loop per task in isolated git worktrees and reconciles them via AST-aware structural merge.
+See [README.md](README.md) for workflow, architecture and design decisions.
+
+## Stack
+
+- Python ≥ 3.14, managed with `uv` (`uv_build` backend). CLI entry point: `faberflow.cli:app` (Typer).
+- LangGraph + `langgraph-checkpoint-sqlite`, langchain-core/openai, Pydantic v2, LibCST, Rich, questionary.
+- Go driver uses a bundled `go/ast` helper in `src/faberflow/drivers/goast/`.
+
+## Commands
+
+```bash
+make install       # uv sync
+make test          # full suite
+make test-fast     # skip tests marked `go` (no Go toolchain needed)
+make lint          # ruff check src tests
+make format        # ruff format src tests
+make check         # lint + format-check + test (run before committing)
+```
+
+## Layout
+
+Module map is in the README ("Key modules"). Agent prompts live in `src/faberflow/templates/prompts/`;
+shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/conftest.py`.
+
+## Conventions
+
+- Ruff: line length 80, rules `E,F,I,B,UP,SIM,RUF`. Keep imports sorted.
+- Use `from __future__ import annotations` and full type hints; package ships `py.typed`.
+- Tests needing Go must be marked `@pytest.mark.go` (`--strict-markers` is on).
+- `tests/conftest.py` autouse-sets `FABERFLOW_ALLOW_SHARED_STATE=1`; clear it explicitly when testing the mount guard.
+- Subprocess calls use argv lists, never `shell=True`.
+- Conventional Commits with optional scope: `feat(cli): ...`, `test(graph): ...`, `docs: ...`.
+
+## Invariants (don't break)
+
+- Every graph routing decision is read from a `route` state field, so `graph.update_state` at human gates never re-routes.
+- Each task's TDD subgraph runs on its own thread `"{session_id}:task:{task_id}"`, isolated from the parent checkpoint namespace.
+- Max fan-out is hard-capped at 3.
+- Agent tools must reject path traversal, symlink escapes and `.git` access.
+- Never hard-reset the base branch; rejected plans are undone with `git revert`.
