@@ -19,7 +19,7 @@ uv tool install .            # or: uv run faberflow ...
 | sandbox | `faberflow run --resume`             | Pick a blocked task thread and resume / retry / abort it                |
 | sandbox | `faberflow status`                   | Active node, pending approvals, per-task status table                   |
 | sandbox | `faberflow docs [--diagrams-only]`   | Render `docs/architecture.md` + Mermaid diagrams (uses `mermaid-ascii` if installed) |
-| sandbox | `faberflow gc [-y]`                  | Remove worktrees with no active thread, finished threads, or idle > 24h |
+| sandbox | `faberflow gc [-y] [--discard-dirty]` | Remove clean worktrees of finished/missing sessions; reports idle ones, never deletes dirty work without `--discard-dirty` |
 | sandbox | `faberflow reset-worktree <task>`    | Wipe a task's worktree, branch and thread; it is re-dispatched fresh    |
 
 ## Architecture
@@ -27,19 +27,23 @@ uv tool install .            # or: uv run faberflow ...
 ```mermaid
 flowchart TB
     subgraph Planning
-        CR[context_resolver] --> BA[business_analyst] --> SA[software_architect] --> PS[phase_setup] --> G1{{gate_human_task_approval}}
+        CR[context_resolver] --> BA[business_analyst] --> SA[software_architect<br/>read-only, plan validated] --> G1{{gate_human_task_approval}}
     end
     G1 -- reject --> SA
-    G1 -- approve: Send ≤3 --> RT[run_task ×N]
+    G1 -- approve --> PS[phase_setup<br/>stubs on setup branch]
+    PS -- Send ≤3 --> RT[run_task ×N]
     RT --> TB[task_barrier] -- next wave --> RT
     TB -- blocked --> GB{{gate_blocked_tasks}} -- synced --> RT
     TB -- all done --> PR[prepare_reconciliation] --> FI[task_fan_in] --> SM[structural_merge]
+    PR -- a task failed --> X[aborted]
     SM -- conflict, git merge --abort --> GM{{gate_human_merge_conflict}} --> UT
     SM --> UT[run_unit_tests]
     UT -- fail, retries < 3 --> RA[reconciliation_agent] --> UT
     UT -- fail, retries ≥ 3 --> GM
     UT -- queue not empty --> FI
-    UT -- queue empty --> GI{{gate_human_integration}} --> TW[technical_writer] --> F[finalize]
+    UT -- queue empty --> TW[technical_writer] --> FV[final_verification] --> GI{{gate_human_integration}}
+    GI -- approve verified commit --> F[finalize]
+    GI -- tree changed --> FV
 ```
 
 Each `run_task` invokes the TDD subgraph on its **own thread** `"{session_id}:task:{task_id}"`
@@ -69,11 +73,13 @@ state never re-routes a paused graph.
 | `state.py` | Pydantic v2 contracts: `MasterState`, `TDDTaskState`, `TechnicalTask` (`mutates_modules` lock), agent outputs |
 | `persistence.py` | `SqliteSaver` with WAL, `synchronous=NORMAL`, 30 s timeout, msgpack allow-list, host-mount guard |
 | `sanitize.py` | Tool-output receipts for older turns, message windowing, compacting reducer |
-| `tools.py` | Worktree-bounded tools + role access matrix (path traversal / symlink escape / `.git` rejected) |
+| `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
+| `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
+| `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt) |
 | `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol |
 | `traceback_filter.py` | Language-aware traceback extraction capped at 1,500 tokens |
-| `merge.py` | Three-way structural merge on top-level declarations |
+| `merge.py` | Conservative three-way structural merge on top-level declarations |
 | `scheduler.py` | Module-lock overlap validation and wave selection (fan-out ≤ 3) |
 | `graph/` | Master graph, TDD subgraph, node audit logging |
 | `session.py` | Resume, status, gc and reset operations |
@@ -88,9 +94,12 @@ state never re-routes a paused graph.
 
 ```yaml
 language:
-  name: python                       # or go
+  name: python                       # or go (go test -count=1 {targets})
   test_command: python -m pytest -q -p no:cacheprovider {targets}
   formatter: null                    # optional argv override (stdin -> stdout)
+  test_timeout_seconds: 600
+  max_output_bytes: 2097152          # test output beyond this fails the run
+  pass_env: []                       # extra env vars for tests (never the LLM key)
 llm:
   model: gpt-4.1
   base_url: null                     # any OpenAI-compatible endpoint
@@ -103,7 +112,7 @@ limits:
   max_reconcile_retries: 3
   traceback_token_budget: 1500
   message_window: 12
-  stale_worktree_hours: 24
+  stale_worktree_hours: 24           # gc reports (never deletes) idle worktrees
 git: {base_branch: main, branch_prefix: faberflow}
 sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}
 ```
@@ -112,25 +121,55 @@ sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, r
 shell is involved. `.faberflow/project_style.md` is appended to every agent system prompt;
 `.faberflow/prompts/*.md` override the packaged prompt templates.
 
+## Trust model
+
+Workshop is the only isolation boundary: Faberflow, its state and the tests it runs share the
+sandbox and its user. Inside it:
+
+- **Agent tools** are restricted by a trusted, per-role `AccessPolicy` built from the approved plan:
+  the architect is read-only, PhaseRed writes only its declared test files, PhaseGreen/refactor only
+  its `mutates_modules`, reconciliation only the merged tasks' modules, the technical writer only
+  `README.md` and `docs/**/*.md`. Build/dependency/CI configuration and hidden paths are human-owned.
+  Missing policies deny writes.
+- **Actual changes** are checked with `git status` before every commit, so out-of-band edits (for
+  example a test run rewriting a test file) block the task instead of being committed.
+- **Executed code is not sandboxed from Faberflow.** Tests and formatters run with an allow-listed
+  environment (the LLM key is never forwarded), bounded output and runtime, and process-group
+  cleanup, but they can still read anything the sandbox user can. Keep Workshop mounts minimal, don't
+  forward SSH agents or cloud credentials, and use a scoped LLM key.
+- One mutating command (`run`, `gc`, `reset-worktree`) may hold the project lock at a time.
+
+There is no backward compatibility while Faberflow is in development: regenerate the config with
+`faberflow init --force` and start new sessions after upgrading.
+
 ## Design decisions
 
-- **Sandbox-local state.** `bootstrap` creates `~/.local/state/faberflow/<project>` inside the
-  workshop and symlinks `.faberflow/state.db` to it, so the database (and its WAL files) never live on
-  the host mount. Opening the DB refuses container bind mounts and virtio/9p/NFS shares
-  (override: `FABERFLOW_ALLOW_SHARED_STATE=1`).
+- **Sandbox-local state.** `bootstrap` creates `~/.local/state/faberflow/<project>-<hash>` inside
+  the workshop and symlinks `.faberflow/state.db` to it, so the database (and its WAL files) never
+  live on the host mount. Opening the DB checks the mount of the symlink's *target* and refuses
+  container bind mounts and virtio/9p/NFS shares (override: `FABERFLOW_ALLOW_SHARED_STATE=1`).
 - **Valid Red state.** Assertion failures are accepted; so are failures that reach the pre-stubbed
   `NotImplementedError` / `panic("not implemented")`, since tests are written against stubs. Syntax,
-  import/unresolved-symbol and other runtime errors are rejected. PhaseRed changes to production code
-  are reverted.
+  import/unresolved-symbol and other runtime errors are rejected. PhaseRed changes outside its test
+  files are reverted.
 - **Syntax ceiling.** `syntax_retries` counts consecutive parser failures and resets once the worktree
   parses; the exact parser error is injected into each recovery prompt.
 - **Blocker resume** re-runs verification before refactoring, so a manual fix that still fails is not
   promoted. Failed refactors are hard-reset to the green commit.
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
-- **Base branch safety.** PhaseSetup commits only the stubbed files, requires a clean `main`, and a
-  rejected plan is undone with `git revert` (never a hard reset).
+- **Base branch safety.** Planning is read-only and the base branch is never written: after
+  approval, stubs are committed on `<prefix>/<session>/setup` (task branches are
+  `<prefix>/<session>/tasks/<id>`, integration is `<prefix>/<session>/integration`). The setup
+  commit carries a `Faberflow-Operation` trailer, so a replay after a crash reuses it instead of
+  committing twice.
+- **Commit-bound approval.** Documentation is written before the final full-suite run; the human
+  approves that exact verified commit, and any later change sends the session back to verification.
+  `NO_TESTS` never counts as a pass, and a failed or aborted task aborts the session.
 - **Structural merge** works on top-level declarations (functions, classes/types, methods, imports,
-  assignments). Conflicting edits to the same declaration abort the git merge cleanly and escalate.
+  assignments) and is conservative: one-sided changes are taken verbatim; competing edits to the
+  same declaration, two-sided edits to anonymous statements (e.g. top-level `if`), repeated
+  declarations (Go `init`), two-sided reorders, and Go files with free-standing comments/directives
+  all escalate to the human gate rather than being guessed.
 
 ## Development
 
