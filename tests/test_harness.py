@@ -1,19 +1,30 @@
 from __future__ import annotations
 
+import errno
+import os
 import shlex
+import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from faberflow import harness
 from faberflow.drivers import GoTestProfile, PythonTestProfile
-from faberflow.harness import TestRunner, build_command, evaluate_red
+from faberflow.harness import (
+    TestRunner,
+    build_command,
+    evaluate_red,
+    run_guarded,
+)
 from faberflow.state import TestOutcome, TestResult
 from faberflow.traceback_filter import (
     estimate_tokens,
     filter_test_output,
     truncate_to_budget,
 )
+from tests.conftest import git
 
 PY = PythonTestProfile()
 GO = GoTestProfile()
@@ -182,6 +193,185 @@ def test_runner_output_limit_is_a_failure(tmp_path: Path) -> None:
     result = runner.run(tmp_path, [])
     assert result.outcome is TestOutcome.OUTPUT_LIMIT
     assert not result.passed and result.duration_seconds < 20
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code"),
+    [
+        (errno.ENOENT, 127),
+        (errno.EACCES, 126),
+        (errno.ENOEXEC, 126),
+        (errno.ENOTDIR, 126),
+        (errno.EAGAIN, 126),
+        (errno.EMFILE, 126),
+        (errno.ENOMEM, 126),
+    ],
+)
+def test_runner_reports_launch_failures_as_infra(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    error: int,
+    exit_code: int,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(harness, "run_bounded", fail)
+    result = TestRunner(PY, "pytest -q", 5, 1500).run(tmp_path, [])
+    assert result.outcome is TestOutcome.INFRA_ERROR
+    assert result.exit_code == exit_code
+    assert errno.errorcode[error] in result.output
+
+
+def test_runner_real_launch_failures_are_infra(tmp_path: Path) -> None:
+    script = tmp_path / "no-shebang"
+    script.write_text("echo hi\n")
+    script.chmod(0o755)
+    bad_format = TestRunner(PY, shlex.quote(str(script)), 5, 1500)
+    result = bad_format.run(tmp_path, [])
+    assert result.outcome is TestOutcome.INFRA_ERROR
+    assert "ENOEXEC" in result.output
+    runner = TestRunner(PY, f"{shlex.quote(sys.executable)} -c pass", 5, 1500)
+    missing_cwd = runner.run(tmp_path / "gone", [])
+    assert missing_cwd.outcome is TestOutcome.INFRA_ERROR
+
+
+def test_runner_does_not_hide_programming_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def bug(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(harness, "run_bounded", bug)
+    with pytest.raises(RuntimeError, match="bug"):
+        TestRunner(PY, "pytest", 5, 1500).run(tmp_path, [])
+
+
+@pytest.mark.parametrize(
+    "template", ["", "   ", "{targets}", "{targets} -q", "pytest 'open"]
+)
+def test_command_template_must_start_with_an_executable(template: str) -> None:
+    with pytest.raises(ValueError):
+        build_command(template, ["t.py"])
+
+
+PASSED = TestResult(
+    command=["fake"], exit_code=0, outcome=TestOutcome.PASSED, output=""
+)
+
+
+class MutatingSuite:
+    def __init__(self, mutate: Callable[[Path], object]) -> None:
+        self.mutate = mutate
+        self.calls = 0
+
+    def run(self, cwd: Path, targets: list[str]) -> TestResult:
+        self.calls += 1
+        self.mutate(cwd)
+        return PASSED
+
+
+@pytest.fixture
+def candidate(git_repo: Path) -> Path:
+    """A worktree with dirty, untracked, symlinked and ignored paths."""
+    (git_repo / ".gitignore").write_text("*.log\n")
+    git(git_repo, "add", ".gitignore")
+    git(git_repo, "commit", "-q", "-m", "ignore logs")
+    (git_repo / "calc" / "registry.py").write_text("dirty = 1\n")
+    (git_repo / "calc" / "new.py").write_text("new = 1\n")
+    (git_repo / "link").symlink_to("calc/__init__.py")
+    return git_repo
+
+
+def _rename(root: Path) -> None:
+    (root / "calc" / "__init__.py").rename(root / "calc" / "init.py")
+
+
+def _retarget(root: Path) -> None:
+    (root / "link").unlink()
+    (root / "link").symlink_to("calc/registry.py")
+
+
+MUTATIONS: dict[str, tuple[Callable[[Path], object], set[str]]] = {
+    "tracked": (
+        lambda r: (r / "calc/__init__.py").write_text("x = 2\n"),
+        {"calc/__init__.py"},
+    ),
+    "already dirty": (
+        lambda r: (r / "calc/registry.py").write_text("dirty = 2\n"),
+        {"calc/registry.py"},
+    ),
+    "untracked": (
+        lambda r: (r / "calc/new.py").write_text("new = 2\n"),
+        {"calc/new.py"},
+    ),
+    "created": (
+        lambda r: (r / "calc/extra.py").write_text(""),
+        {"calc/extra.py"},
+    ),
+    "deleted": (
+        lambda r: (r / "calc/__init__.py").unlink(),
+        {"calc/__init__.py"},
+    ),
+    "renamed": (_rename, {"calc/__init__.py", "calc/init.py"}),
+    "mode": (
+        lambda r: (r / "calc/__init__.py").chmod(0o755),
+        {"calc/__init__.py"},
+    ),
+    "symlink": (_retarget, {"link"}),
+    "staged": (
+        lambda r: git(r, "add", "calc/registry.py"),
+        {"calc/registry.py"},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(MUTATIONS))
+def test_guarded_run_detects_persistent_changes(
+    candidate: Path, name: str
+) -> None:
+    mutate, expected = MUTATIONS[name]
+    guarded = run_guarded(MutatingSuite(mutate), candidate, [])
+    assert guarded.result.passed
+    assert guarded.changes and set(guarded.changes.paths) == expected
+    assert not guarded.changes.head_moved
+
+
+def test_guarded_run_detects_commits(candidate: Path) -> None:
+    suite = MutatingSuite(lambda r: git(r, "commit", "-qam", "sneaky"))
+    guarded = run_guarded(suite, candidate, [])
+    assert guarded.changes.head_moved
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: None,
+        lambda r: (r / "run.log").write_text("artifact"),
+        lambda r: (r / "calc" / "debug.log").write_text("artifact"),
+    ],
+    ids=["read-only", "ignored", "nested-ignored"],
+)
+def test_guarded_run_allows_ignored_artifacts(
+    candidate: Path, mutate: Callable[[Path], object]
+) -> None:
+    guarded = run_guarded(MutatingSuite(mutate), candidate, [])
+    assert guarded.result.passed and not guarded.changes
+
+
+def test_guarded_run_needs_an_inspectable_worktree(tmp_path: Path) -> None:
+    suite = MutatingSuite(lambda r: None)
+    guarded = run_guarded(suite, tmp_path / "gone", [])
+    assert guarded.result.outcome is TestOutcome.INFRA_ERROR
+    assert suite.calls == 0
+
+
+def test_guarded_run_fails_closed_when_tests_destroy_the_worktree(
+    candidate: Path,
+) -> None:
+    guarded = run_guarded(MutatingSuite(shutil.rmtree), candidate, [])
+    assert guarded.result.outcome is TestOutcome.INFRA_ERROR
+    assert not guarded.result.passed
 
 
 def test_traceback_filter_strips_library_frames() -> None:

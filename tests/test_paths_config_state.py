@@ -92,6 +92,12 @@ def test_config_rejects_fan_out_above_three() -> None:
         FaberflowConfig.model_validate({"limits": {"max_fan_out": 4}})
 
 
+@pytest.mark.parametrize("command", ["", "{targets}", "pytest 'open"])
+def test_config_rejects_unusable_test_command(command: str) -> None:
+    with pytest.raises(ValueError, match="test_command"):
+        FaberflowConfig.model_validate({"language": {"test_command": command}})
+
+
 def test_config_errors_are_friendly(tmp_path: Path) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("language: {name: rust}\n")

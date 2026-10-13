@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
 import subprocess
-from pathlib import Path
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 _FALLBACK_IDENTITY = {
     "GIT_AUTHOR_NAME": "Faberflow",
@@ -204,3 +208,86 @@ def conflicted_files(cwd: Path) -> list[str]:
     return sorted(
         set(run_git(cwd, "diff", "--name-only", "--diff-filter=U").splitlines())
     )
+
+
+@dataclass(frozen=True)
+class TreeSnapshot:
+    head: str
+    index: Mapping[str, str]
+    files: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class TreeChanges:
+    paths: tuple[str, ...] = ()
+    head_moved: bool = False
+
+    def __bool__(self) -> bool:
+        return self.head_moved or bool(self.paths)
+
+
+_MISSING = "missing"
+
+
+def _fingerprint(root: Path, rel: str, linked_dirs: dict[str, str]) -> str:
+    parent = ""
+    for part in PurePosixPath(rel).parts[:-1]:
+        parent = f"{parent}/{part}" if parent else part
+        if parent not in linked_dirs:
+            target = root / parent
+            linked_dirs[parent] = (
+                os.readlink(target) if target.is_symlink() else ""
+            )
+        if linked_dirs[parent]:
+            # Never follow a directory symlink out of the worktree.
+            return f"under-link:{parent}->{linked_dirs[parent]}"
+    path = root / rel
+    try:
+        st = path.lstat()
+    except FileNotFoundError, NotADirectoryError:
+        return _MISSING
+    if stat.S_ISLNK(st.st_mode):
+        return f"link:{os.readlink(path)}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"other:{stat.S_IFMT(st.st_mode):o}"
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return f"file:{st.st_mode & 0o111:o}:{digest.hexdigest()}"
+
+
+def snapshot_tree(cwd: Path) -> TreeSnapshot:
+    """Capture HEAD, the index and every tracked or non-ignored file.
+
+    Read-only: never refreshes the index or runs content filters.
+    """
+    root = Path(run_git(cwd, "rev-parse", "--show-toplevel").strip())
+    head = run_git(root, "rev-parse", "-q", "--verify", "HEAD", check=False)
+    index: dict[str, str] = {}
+    for entry in run_git(root, "ls-files", "-s", "-z").split("\0"):
+        meta, sep, rel = entry.partition("\t")
+        if sep:
+            index[rel] = f"{index.get(rel, '')}{meta};"
+    listed = run_git(
+        root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
+    ).split("\0")
+    linked_dirs: dict[str, str] = {}
+    files = {
+        rel: _fingerprint(root, rel, linked_dirs) for rel in set(listed) if rel
+    }
+    return TreeSnapshot(head.strip(), index, files)
+
+
+def tree_changes(before: TreeSnapshot, after: TreeSnapshot) -> TreeChanges:
+    paths = {
+        rel
+        for rel in before.files.keys() | after.files.keys()
+        if before.files.get(rel, _MISSING) != after.files.get(rel, _MISSING)
+    }
+    paths |= {
+        rel
+        for rel in before.index.keys() | after.index.keys()
+        if before.index.get(rel) != after.index.get(rel)
+    }
+    return TreeChanges(tuple(sorted(paths)), before.head != after.head)

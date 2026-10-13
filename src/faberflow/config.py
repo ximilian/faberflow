@@ -22,6 +22,7 @@ from faberflow.drivers import (
     PythonDriver,
     driver_class,
 )
+from faberflow.harness import build_command
 from faberflow.paths import ProjectPaths
 
 
@@ -34,7 +35,13 @@ def _known_language(value: str) -> str:
     return value
 
 
+def _runnable_command(value: str) -> str:
+    build_command(value, [])
+    return value
+
+
 LanguageName = Annotated[str, AfterValidator(_known_language)]
+TestCommand = Annotated[str, AfterValidator(_runnable_command)]
 
 
 class ConfigError(RuntimeError):
@@ -49,7 +56,7 @@ class LanguageConfig(_Strict):
     name: LanguageName = DEFAULT_LANGUAGE
     # `{targets}` expands to the test files/packages under test; omit it to
     # always run the full suite.
-    test_command: str = PythonDriver.default_test_command
+    test_command: TestCommand = PythonDriver.default_test_command
     formatter: list[str] | None = Field(
         default=None,
         description="Override formatter argv (reads stdin, writes stdout).",

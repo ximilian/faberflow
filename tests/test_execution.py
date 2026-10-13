@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import errno
 import os
+import selectors
 import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 from faberflow.execution import child_env, run_bounded
 
@@ -119,6 +124,28 @@ def test_missing_executable_raises() -> None:
     except FileNotFoundError:
         return
     raise AssertionError("expected FileNotFoundError")
+
+
+def test_setup_failure_after_spawn_reaps_the_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def recording(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    def exhausted() -> None:
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    monkeypatch.setattr(subprocess, "Popen", recording)
+    monkeypatch.setattr(selectors, "DefaultSelector", exhausted)
+    with pytest.raises(OSError):
+        run_bounded(_py("import time; time.sleep(60)"), None, timeout=30)
+    assert spawned and spawned[0].poll() is not None
+    assert spawned[0].stdout is not None and spawned[0].stdout.closed
 
 
 def test_shell_metacharacters_are_not_interpreted(tmp_path: Path) -> None:

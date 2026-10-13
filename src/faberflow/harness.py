@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
+from faberflow import git
 from faberflow.drivers.test_profiles import TestProfile
 from faberflow.execution import (
     DEFAULT_MAX_OUTPUT_BYTES,
@@ -19,8 +22,14 @@ TARGETS_PLACEHOLDER = "{targets}"
 
 
 def build_command(template: str, targets: list[str]) -> list[str]:
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        raise ValueError(f"test_command cannot be parsed: {exc}") from None
+    if not tokens or tokens[0] == TARGETS_PLACEHOLDER:
+        raise ValueError("test_command must start with an executable")
     argv: list[str] = []
-    for token in shlex.split(template):
+    for token in tokens:
         if token == TARGETS_PLACEHOLDER:
             argv.extend(targets)
         else:
@@ -105,12 +114,13 @@ class TestRunner:
                 max_output_bytes=self.max_output_bytes,
                 env=env,
             )
-        except (FileNotFoundError, PermissionError) as exc:
+        except OSError as exc:
+            name = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
             return TestResult(
                 command=argv,
-                exit_code=127,
+                exit_code=127 if exc.errno == errno.ENOENT else 126,
                 outcome=TestOutcome.INFRA_ERROR,
-                output=f"test command could not start: {exc}",
+                output=f"test command could not start in {cwd} ({name}): {exc}",
             )
         raw = proc.output
         if proc.timed_out:
@@ -129,3 +139,43 @@ class TestRunner:
             ),
             duration_seconds=proc.duration_seconds,
         )
+
+
+class TestExecutor(Protocol):
+    def run(self, cwd: Path, targets: list[str]) -> TestResult: ...
+
+
+@dataclass(frozen=True)
+class GuardedResult:
+    result: TestResult
+    changes: git.TreeChanges
+
+
+def _uninspectable(
+    cwd: Path, exc: Exception, ran: TestResult | None = None
+) -> TestResult:
+    output = f"cannot inspect worktree {cwd}: {exc}"
+    return TestResult(
+        command=ran.command if ran else [],
+        exit_code=ran.exit_code if ran else -1,
+        outcome=TestOutcome.INFRA_ERROR,
+        output=f"{output}\n\n{ran.output}" if ran else output,
+    )
+
+
+def run_guarded(
+    executor: TestExecutor, cwd: Path, targets: list[str]
+) -> GuardedResult:
+    """Run tests and report the persistent repository changes they made."""
+    try:
+        before = git.snapshot_tree(cwd)
+    except (git.GitError, OSError) as exc:
+        return GuardedResult(_uninspectable(cwd, exc), git.TreeChanges())
+    result = executor.run(cwd, targets)
+    try:
+        after = git.snapshot_tree(cwd)
+    except (git.GitError, OSError) as exc:
+        return GuardedResult(
+            _uninspectable(cwd, exc, result), git.TreeChanges()
+        )
+    return GuardedResult(result, git.tree_changes(before, after))

@@ -132,24 +132,27 @@ def run_bounded(
         close_fds=True,
     )
     feeder = None
-    if stdin is not None:
-        feeder = threading.Thread(
-            target=_feed, args=(proc, stdin.encode("utf-8")), daemon=True
-        )
-        feeder.start()
+    selector: selectors.BaseSelector | None = None
     assert proc.stdout is not None and proc.stderr is not None
     buffers = {
         proc.stdout.fileno(): bytearray(),
         proc.stderr.fileno(): bytearray(),
     }
-    selector = selectors.DefaultSelector()
-    for stream in (proc.stdout, proc.stderr):
-        selector.register(stream, selectors.EVENT_READ)
     deadline = started + timeout
     exited_at: float | None = None
     timed_out = limited = False
     total = 0
     try:
+        if stdin is not None:
+            feeder = threading.Thread(
+                target=_feed,
+                args=(proc, stdin.encode("utf-8")),
+                daemon=True,
+            )
+            feeder.start()
+        selector = selectors.DefaultSelector()
+        for stream in (proc.stdout, proc.stderr):
+            selector.register(stream, selectors.EVENT_READ)
         while selector.get_map():
             now = time.monotonic()
             if now >= deadline:
@@ -173,12 +176,15 @@ def run_bounded(
             if limited:
                 break
     finally:
-        selector.close()
+        if selector is not None:
+            selector.close()
         _kill_group(proc)
         for stream in (proc.stdout, proc.stderr):
             stream.close()
         if feeder is not None:
             feeder.join(timeout=_KILL_GRACE_SECONDS)
+        elif proc.stdin is not None:
+            proc.stdin.close()
     returncode = proc.returncode if proc.returncode is not None else -9
     out, err = (bytes(b) for b in buffers.values())
     return ProcessResult(
