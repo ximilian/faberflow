@@ -226,37 +226,68 @@ def test_policy_cannot_be_spoofed(worktree: Path) -> None:
         invoke_tool("read_file", config, filepath="pkg/mod.py")
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "kwargs", "match"),
+    [
+        (
+            "write_whole_file",
+            {"filepath": "alias.py", "content": ""},
+            "symlink",
+        ),
+        (
+            "add_import",
+            {"filepath": "pkg/mod.py", "import_statement": "import os"},
+            "hard-linked",
+        ),
+    ],
+    ids=["symlink", "hardlink"],
+)
 def test_writes_reject_symlink_and_hardlink_aliases(
-    worktree: Path, tool_config_for
+    worktree: Path,
+    tool_config_for,
+    tool_name: str,
+    kwargs: dict[str, str],
+    match: str,
 ) -> None:
     (worktree / "alias.py").symlink_to(worktree / "pkg" / "mod.py")
     os.link(worktree / "pkg" / "mod.py", worktree.parent / "outside.py")
     config = tool_config_for(worktree, writable=("pkg/mod.py", "alias.py"))
-    with pytest.raises(PathSecurityError, match="symlink"):
-        invoke_tool("write_whole_file", config, filepath="alias.py", content="")
-    with pytest.raises(PathSecurityError, match="hard-linked"):
-        invoke_tool(
-            "add_import",
-            config,
-            filepath="pkg/mod.py",
-            import_statement="import os",
-        )
+    with pytest.raises(PathSecurityError, match=match):
+        invoke_tool(tool_name, config, **kwargs)
 
 
-def test_protected_and_runtime_paths(worktree: Path, tool_config_for) -> None:
+@pytest.mark.parametrize("rel", ["pyproject.toml", ".github/ci.yml"])
+def test_protected_paths_are_not_writable(
+    worktree: Path, tool_config_for, rel: str
+) -> None:
     config = tool_config_for(
         worktree, writable=("pyproject.toml", ".github/ci.yml")
     )
-    for rel in ("pyproject.toml", ".github/ci.yml"):
-        with pytest.raises(WriteRestrictedError):
-            invoke_tool("write_whole_file", config, filepath=rel, content="")
+    with pytest.raises(WriteRestrictedError):
+        invoke_tool("write_whole_file", config, filepath=rel, content="")
+
+
+@pytest.fixture
+def runtime_secrets(worktree: Path) -> None:
     (worktree / ".faberflow").mkdir()
     (worktree / ".faberflow" / "config.yaml").write_text("secret: 1\n")
     (worktree / ".env").write_text("TOKEN=abc\n")
-    for rel in (".faberflow/config.yaml", ".env"):
-        with pytest.raises(PathSecurityError):
-            invoke_tool("read_file", config, filepath=rel)
-    out = invoke_tool("search_codebase", config, query="secret|TOKEN")
+
+
+@pytest.mark.usefixtures("runtime_secrets")
+@pytest.mark.parametrize("rel", [".faberflow/config.yaml", ".env"])
+def test_runtime_paths_are_not_readable(
+    tool_config_for, worktree: Path, rel: str
+) -> None:
+    with pytest.raises(PathSecurityError):
+        invoke_tool("read_file", tool_config_for(worktree), filepath=rel)
+
+
+@pytest.mark.usefixtures("runtime_secrets")
+def test_search_skips_runtime_paths(worktree: Path, tool_config_for) -> None:
+    out = invoke_tool(
+        "search_codebase", tool_config_for(worktree), query="secret|TOKEN"
+    )
     assert out == "[no matches]"
 
 
@@ -309,14 +340,17 @@ EXPECTED_MATRIX = {
 }
 
 
-def test_tool_access_matrix_matches_spec() -> None:
-    for tool_name, roles in EXPECTED_MATRIX.items():
-        actual = {
-            role
-            for role, allowed in TOOL_ACCESS.items()
-            if tool_name in allowed
-        }
-        assert actual == roles, tool_name
+@pytest.mark.parametrize(("tool_name", "roles"), EXPECTED_MATRIX.items())
+def test_tool_access_matrix_matches_spec(
+    tool_name: str, roles: set[Role]
+) -> None:
+    actual = {
+        role for role, allowed in TOOL_ACCESS.items() if tool_name in allowed
+    }
+    assert actual == roles
+
+
+def test_tool_registry_matches_spec() -> None:
     assert set(ALL_TOOLS) == set(EXPECTED_MATRIX)
     assert {t.name for t in tools_for(Role.TECH_WRITER)} == {
         "read_file",
@@ -324,6 +358,6 @@ def test_tool_access_matrix_matches_spec() -> None:
     }
 
 
-def test_tool_schemas_hide_runnable_config() -> None:
-    for tool in ALL_TOOLS.values():
-        assert "config" not in tool.args
+@pytest.mark.parametrize("tool_name", sorted(ALL_TOOLS))
+def test_tool_schemas_hide_runnable_config(tool_name: str) -> None:
+    assert "config" not in ALL_TOOLS[tool_name].args

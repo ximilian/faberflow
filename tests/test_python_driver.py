@@ -93,12 +93,22 @@ def test_replace_method_and_function(py: PythonDriver) -> None:
         out, "helper", "def helper(a):\n    return -a\n", None
     )
     assert "# helper comment\ndef helper(a):\n    return -a" in out
-    with pytest.raises(SymbolNotFoundError):
-        py.replace_node(SOURCE, "missing", "def missing(): ...", None)
-    with pytest.raises(ValueError):
-        py.replace_node(SOURCE, "helper", "x = 1", None)
-    with pytest.raises(ASTParseError):
-        py.replace_node(SOURCE, "helper", "def helper(:", None)
+
+
+@pytest.mark.parametrize(
+    ("symbol", "code", "error"),
+    [
+        ("missing", "def missing(): ...", SymbolNotFoundError),
+        ("helper", "x = 1", ValueError),
+        ("helper", "def helper(:", ASTParseError),
+    ],
+    ids=["missing-symbol", "wrong-node-type", "syntax-error"],
+)
+def test_replace_node_errors(
+    py: PythonDriver, symbol: str, code: str, error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        py.replace_node(SOURCE, symbol, code, None)
 
 
 def test_insert_positions(py: PythonDriver) -> None:
@@ -116,10 +126,21 @@ def test_insert_positions(py: PythonDriver) -> None:
     assert (
         out.index("LIMIT = 3") < out.index("def top") < out.index("class Box")
     )
-    with pytest.raises(DuplicateSymbolError):
-        py.insert_node(SOURCE, None, "def helper(): ...", "append")
-    with pytest.raises(ValueError):
-        py.insert_node(SOURCE, None, "def z(): ...", "middle")
+
+
+@pytest.mark.parametrize(
+    ("code", "position", "error"),
+    [
+        ("def helper(): ...", "append", DuplicateSymbolError),
+        ("def z(): ...", "middle", ValueError),
+    ],
+    ids=["duplicate-symbol", "bad-position"],
+)
+def test_insert_node_errors(
+    py: PythonDriver, code: str, position: str, error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        py.insert_node(SOURCE, None, code, position)
 
 
 def test_insert_replaces_placeholder_body(py: PythonDriver) -> None:
@@ -145,10 +166,21 @@ def test_upsert_module_statement(py: PythonDriver) -> None:
         SOURCE, "type_alias", "Size", "type Size = int"
     )
     assert "type Size = int" in out
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "code"),
+    [
+        ("constant", "OTHER", "LIMIT = 1"),
+        ("bogus", "LIMIT", "LIMIT = 1"),
+    ],
+    ids=["name-mismatch", "unknown-kind"],
+)
+def test_upsert_module_statement_errors(
+    py: PythonDriver, kind: str, name: str, code: str
+) -> None:
     with pytest.raises(ValueError):
-        py.upsert_module_statement(SOURCE, "constant", "OTHER", "LIMIT = 1")
-    with pytest.raises(ValueError):
-        py.upsert_module_statement(SOURCE, "bogus", "LIMIT", "LIMIT = 1")
+        py.upsert_module_statement(SOURCE, kind, name, code)
 
 
 def test_add_import_merges_and_dedupes(py: PythonDriver) -> None:
@@ -163,14 +195,25 @@ def test_add_import_merges_and_dedupes(py: PythonDriver) -> None:
     assert py.add_import(doc_only, "import os").startswith(
         '"""Doc."""\nimport os'
     )
+
+
+@pytest.mark.parametrize("statement", ["x = 1", "def f(): ..."])
+def test_add_import_rejects_non_imports(
+    py: PythonDriver, statement: str
+) -> None:
     with pytest.raises(ValueError):
-        py.add_import(src, "x = 1")
+        py.add_import("from typing import Any\n\nx = 1\n", statement)
 
 
-def test_has_symbol_and_ensure_stub(py: PythonDriver) -> None:
-    assert py.has_symbol(SOURCE, "Box.grow")
-    assert py.has_symbol(SOURCE, "LIMIT")
-    assert not py.has_symbol(SOURCE, "Box.nope")
+@pytest.mark.parametrize(
+    ("symbol", "expected"),
+    [("Box.grow", True), ("LIMIT", True), ("Box.nope", False)],
+)
+def test_has_symbol(py: PythonDriver, symbol: str, expected: bool) -> None:
+    assert py.has_symbol(SOURCE, symbol) is expected
+
+
+def test_ensure_stub(py: PythonDriver) -> None:
     assert (
         py.ensure_stub(
             SOURCE, "helper", "def helper(): raise NotImplementedError"

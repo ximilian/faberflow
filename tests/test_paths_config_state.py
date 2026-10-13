@@ -98,17 +98,40 @@ def test_config_rejects_unusable_test_command(command: str) -> None:
         FaberflowConfig.model_validate({"language": {"test_command": command}})
 
 
-def test_config_errors_are_friendly(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("content", "match"),
+    [
+        ("language: {name: rust}\n", "Invalid configuration"),
+        ("::: not yaml :::\n  - [", "Invalid YAML"),
+    ],
+    ids=["bad-value", "bad-yaml"],
+)
+def test_config_errors_are_friendly(
+    tmp_path: Path, content: str, match: str
+) -> None:
     path = tmp_path / "config.yaml"
-    path.write_text("language: {name: rust}\n")
-    with pytest.raises(ConfigError, match="Invalid configuration"):
-        parse_config(path)
-    path.write_text("::: not yaml :::\n  - [")
-    with pytest.raises(ConfigError, match="Invalid YAML"):
+    path.write_text(content)
+    with pytest.raises(ConfigError, match=match):
         parse_config(path)
 
 
-def test_technical_task_normalizes_and_validates_paths() -> None:
+@pytest.mark.parametrize(
+    "bad",
+    ["/etc/passwd", "../x.py", ".git/config"],
+    ids=["absolute", "traversal", "dotgit"],
+)
+def test_technical_task_rejects_unsafe_paths(bad: str) -> None:
+    with pytest.raises(ValueError):
+        TechnicalTask(
+            task_id="t1",
+            title="x",
+            description="y",
+            mutates_modules=[bad],
+            test_files=["t.py"],
+        )
+
+
+def test_technical_task_normalizes_paths() -> None:
     task = TechnicalTask(
         task_id="t1",
         title="x",
@@ -118,15 +141,6 @@ def test_technical_task_normalizes_and_validates_paths() -> None:
     )
     assert task.mutates_modules == ["pkg/a.py"]
     assert task.locked_paths == {"pkg/a.py", "tests/t.py"}
-    for bad in ("/etc/passwd", "../x.py", ".git/config"):
-        with pytest.raises(ValueError):
-            TechnicalTask(
-                task_id="t1",
-                title="x",
-                description="y",
-                mutates_modules=[bad],
-                test_files=["t.py"],
-            )
 
 
 def test_plan_rejects_duplicate_task_ids() -> None:

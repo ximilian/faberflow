@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from langchain_core.messages import (
     AIMessage,
     HumanMessage,
@@ -37,22 +38,63 @@ def _tool_turn(call_id: str, content: str, receipt: str) -> list:
     ]
 
 
-def test_receipts() -> None:
-    assert (
-        make_receipt("read_file", {"filepath": "main.py"}, "a\n" * 142)
-        == "[Tool Output: read_file successfully read main.py (142 lines)]"
-    )
-    assert "returned 2 matches" in make_receipt(
-        "search_codebase", {"query": "x"}, "a.py:1:x\nb.py:2:x"
-    )
-    assert (
-        make_receipt("add_import", {}, "ERROR: boom\nmore", is_error=True)
-        == "[Tool Output: add_import failed: ERROR: boom]"
-    )
-    assert (
-        make_receipt("replace_ast_node", {}, "Replaced foo in a.py")
-        == "[Tool Output: replace_ast_node: Replaced foo in a.py]"
-    )
+@pytest.mark.parametrize(
+    ("tool", "args", "output", "is_error", "expected"),
+    [
+        (
+            "read_file",
+            {"filepath": "main.py"},
+            "a\n" * 142,
+            False,
+            "[Tool Output: read_file successfully read main.py (142 lines)]",
+        ),
+        (
+            "search_codebase",
+            {"query": "x"},
+            "a.py:1:x\nb.py:2:x",
+            False,
+            "[Tool Output: search_codebase for 'x' returned 2 matches]",
+        ),
+        (
+            "search_codebase",
+            {"query": "x"},
+            "[no matches]",
+            False,
+            "[Tool Output: search_codebase for 'x' returned 0 matches]",
+        ),
+        (
+            "inspect_ast_exports",
+            {"filepath": "a.py"},
+            "def f(): ...\nclass C: ...",
+            False,
+            "[Tool Output: inspect_ast_exports listed exports of a.py "
+            "(2 lines)]",
+        ),
+        (
+            "add_import",
+            {},
+            "ERROR: boom\nmore",
+            True,
+            "[Tool Output: add_import failed: ERROR: boom]",
+        ),
+        (
+            "replace_ast_node",
+            {},
+            "Replaced foo in a.py",
+            False,
+            "[Tool Output: replace_ast_node: Replaced foo in a.py]",
+        ),
+    ],
+    ids=["read", "search", "search-empty", "inspect", "error", "mutation"],
+)
+def test_receipts(
+    tool: str,
+    args: dict[str, str],
+    output: str,
+    is_error: bool,
+    expected: str,
+) -> None:
+    assert make_receipt(tool, args, output, is_error=is_error) == expected
 
 
 def test_sanitize_keeps_current_turn_expanded() -> None:
