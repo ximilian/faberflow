@@ -30,12 +30,18 @@ class WorkshopClient:
     def available(self) -> bool:
         return shutil.which(self.binary) is not None
 
-    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, *args: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
         proc = subprocess.run(
-            [self.binary, "--project", str(self.project), *args], capture_output=True, text=True, check=False
+            [self.binary, "--project", str(self.project), *args],
+            capture_output=True,
+            text=True,
+            check=False,
         )
         if check and proc.returncode != 0:
-            raise WorkshopError(f"workshop {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}")
+            output = (proc.stderr or proc.stdout).strip()
+            raise WorkshopError(f"workshop {' '.join(args)} failed: {output}")
         return proc
 
     def status(self, name: str) -> str | None:
@@ -70,7 +76,7 @@ class OrphanReport:
 
 
 def preflight_orphan_check(paths: ProjectPaths) -> OrphanReport:
-    """Read-only host check. Worktrees are registered with sandbox paths, so never prune from the host."""
+    """Read-only host check; never prune from the host (sandbox paths)."""
     report = OrphanReport()
     if paths.worktrees_dir.is_dir():
         for session_dir in paths.worktrees_dir.iterdir():
@@ -81,8 +87,14 @@ def preflight_orphan_check(paths: ProjectPaths) -> OrphanReport:
                 if not link.is_file():
                     report.stray_directories.append(wt)
                     continue
-                gitdir = link.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
-                if not (paths.root / ".git" / "worktrees" / Path(gitdir).name).is_dir():
+                gitdir = (
+                    link.read_text(encoding="utf-8")
+                    .removeprefix("gitdir:")
+                    .strip()
+                )
+                if not (
+                    paths.root / ".git" / "worktrees" / Path(gitdir).name
+                ).is_dir():
                     report.stray_directories.append(wt)
     meta_root = paths.root / ".git" / "worktrees"
     marker = "/.faberflow/worktrees/"
@@ -94,7 +106,12 @@ def preflight_orphan_check(paths: ProjectPaths) -> OrphanReport:
             target = gitdir_file.read_text(encoding="utf-8").strip()
             if marker not in target:
                 continue
-            host_path = paths.root / ".faberflow" / "worktrees" / target.split(marker, 1)[1]
+            host_path = (
+                paths.root
+                / ".faberflow"
+                / "worktrees"
+                / target.split(marker, 1)[1]
+            )
             if not host_path.exists():
                 report.dangling_metadata.append(meta.name)
     return report
@@ -104,15 +121,23 @@ def _definition_path(paths: ProjectPaths, name: str) -> Path:
     return paths.root / ".workshop" / f"{name}.yaml"
 
 
-def link_sandbox_state(paths: ProjectPaths, client: WorkshopClient, name: str, report: Reporter) -> None:
-    """Point `.faberflow/state.db` at sandbox-local storage so the DB never crosses the host mount."""
+def link_sandbox_state(
+    paths: ProjectPaths, client: WorkshopClient, name: str, report: Reporter
+) -> None:
+    """Point `.faberflow/state.db` at sandbox-local storage.
+
+    Keeps the DB from ever crossing the host mount.
+    """
     slug = paths.root.name or "project"
     sandbox_dir = client.exec(
         name,
-        f'dir="$HOME/{SANDBOX_STATE_ROOT}/"{shlex.quote(slug)}; mkdir -p "$dir" && printf %s "$dir"',
+        f'dir="$HOME/{SANDBOX_STATE_ROOT}/"{shlex.quote(slug)}; '
+        'mkdir -p "$dir" && printf %s "$dir"',
     ).strip()
     if not sandbox_dir.startswith("/"):
-        raise WorkshopError(f"unexpected sandbox state directory: {sandbox_dir!r}")
+        raise WorkshopError(
+            f"unexpected sandbox state directory: {sandbox_dir!r}"
+        )
     target = Path(sandbox_dir) / "state.db"
     link = paths.state_db
     paths.dir.mkdir(parents=True, exist_ok=True)
@@ -122,19 +147,27 @@ def link_sandbox_state(paths: ProjectPaths, client: WorkshopClient, name: str, r
             return
         link.unlink()
     elif link.exists():
-        report(f"[yellow]warning[/]: {link} is a regular file on the host; leaving it untouched")
+        report(
+            f"[yellow]warning[/]: {link} is a regular file on the host; "
+            "leaving it untouched"
+        )
         return
     link.symlink_to(target)
     report(f"linked {link} -> {target} (sandbox-local)")
 
 
 def bootstrap(
-    paths: ProjectPaths, config: FaberflowConfig, report: Reporter, client: WorkshopClient | None = None
+    paths: ProjectPaths,
+    config: FaberflowConfig,
+    report: Reporter,
+    client: WorkshopClient | None = None,
 ) -> None:
     client = client or WorkshopClient(paths.root)
     sandbox = config.sandbox
     if not client.available():
-        raise WorkshopError("the `workshop` CLI is not installed (snap install workshop)")
+        raise WorkshopError(
+            "the `workshop` CLI is not installed (snap install workshop)"
+        )
     if not (paths.root / ".git").exists():
         raise WorkshopError(f"{paths.root} is not a git repository")
 
@@ -149,7 +182,9 @@ def bootstrap(
 
     status = client.status(sandbox.name)
     if status is None:
-        report(f"launching workshop {sandbox.name!r} (this may take a while)...")
+        report(
+            f"launching workshop {sandbox.name!r} (this may take a while)..."
+        )
         client.run("launch", sandbox.name)
     elif status.lower() not in ("ready", "waiting"):
         report(f"starting workshop {sandbox.name!r} (status: {status})")
@@ -158,14 +193,19 @@ def bootstrap(
         report(f"workshop {sandbox.name!r} is {status}")
 
     for mount in sandbox.mounts:
-        client.run("remount", f"{sandbox.name}/{mount.plug}", str(Path(mount.source).expanduser().resolve()))
+        client.run(
+            "remount",
+            f"{sandbox.name}/{mount.plug}",
+            str(Path(mount.source).expanduser().resolve()),
+        )
         report(f"mounted {mount.source} -> {mount.plug}")
 
     if sandbox.apt_packages:
         packages = " ".join(shlex.quote(p) for p in sandbox.apt_packages)
         client.exec(
             sandbox.name,
-            f"apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {packages}",
+            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
+            f"apt-get install -y -qq {packages}",
             root=True,
         )
         report(f"installed sandbox packages: {', '.join(sandbox.apt_packages)}")
@@ -179,5 +219,8 @@ def bootstrap(
         for path in orphans.stray_directories:
             report(f"[yellow]pre-flight[/]: stray worktree directory {path}")
         for meta in orphans.dangling_metadata:
-            report(f"[yellow]pre-flight[/]: dangling worktree metadata .git/worktrees/{meta}")
+            report(
+                f"[yellow]pre-flight[/]: dangling worktree metadata "
+                f".git/worktrees/{meta}"
+            )
         report("run `faberflow gc` inside the sandbox to clean up")

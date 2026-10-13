@@ -1,4 +1,4 @@
-"""Go strategy: go/ast (via a bundled helper), gofmt formatter, go test harness."""
+"""Go strategy: go/ast (bundled helper), gofmt formatter, go test harness."""
 
 from __future__ import annotations
 
@@ -27,7 +27,9 @@ from faberflow.drivers.base import (
 from faberflow.drivers.test_profiles import GoTestProfile
 
 _BUILD_LOCK = threading.Lock()
-_IMPORT_RE = re.compile(r'^(?:import\s+)?(?:(?P<name>[A-Za-z_][A-Za-z0-9_]*|\.)\s+)?"?(?P<path>[^"\s]+)"?$')
+_IMPORT_RE = re.compile(
+    r'^(?:import\s+)?(?:(?P<name>[A-Za-z_][A-Za-z0-9_]*|\.)\s+)?"?(?P<path>[^"\s]+)"?$'
+)
 _STATEMENT_KINDS = {
     "const": "const",
     "var": "var",
@@ -85,7 +87,7 @@ def _cache_dir() -> Path:
 
 
 def helper_binary() -> Path:
-    """Build (once per helper source revision) and return the go/ast helper binary."""
+    """Build (once per helper source revision) and return the go/ast helper."""
     source_dir = resources.files("faberflow.drivers") / "goast"
     main_go = (source_dir / "main.go").read_bytes()
     go_mod = (source_dir / "go.mod").read_bytes()
@@ -95,7 +97,9 @@ def helper_binary() -> Path:
         return target
     go = shutil.which("go")
     if go is None:
-        raise GoToolchainError("the Go toolchain (`go`) is required for the Go language driver")
+        raise GoToolchainError(
+            "the Go toolchain (`go`) is required for the Go language driver"
+        )
     with _BUILD_LOCK:
         if target.is_file():
             return target
@@ -104,12 +108,24 @@ def helper_binary() -> Path:
             Path(tmp, "main.go").write_bytes(main_go)
             Path(tmp, "go.mod").write_bytes(go_mod)
             out = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-            env = {**os.environ, "CGO_ENABLED": "0", "GOWORK": "off", "GOFLAGS": "-mod=mod"}
+            env = {
+                **os.environ,
+                "CGO_ENABLED": "0",
+                "GOWORK": "off",
+                "GOFLAGS": "-mod=mod",
+            }
             proc = subprocess.run(
-                [go, "build", "-o", str(out), "."], cwd=tmp, env=env, capture_output=True, text=True, check=False
+                [go, "build", "-o", str(out), "."],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
             )
             if proc.returncode != 0:
-                raise GoToolchainError(f"failed to build go/ast helper: {proc.stderr.strip()}")
+                raise GoToolchainError(
+                    f"failed to build go/ast helper: {proc.stderr.strip()}"
+                )
             os.replace(out, target)
     return target
 
@@ -123,7 +139,8 @@ def parse_go(source: str, filepath: str = "input.go") -> GoFile:
         timeout=60,
     )
     if proc.returncode != 0:
-        raise GoToolchainError(f"go/ast helper failed: {proc.stderr.decode(errors='replace').strip()}")
+        stderr = proc.stderr.decode(errors="replace").strip()
+        raise GoToolchainError(f"go/ast helper failed: {stderr}")
     raw = json.loads(proc.stdout)
     return GoFile(
         data=source.encode("utf-8"),
@@ -138,7 +155,10 @@ def parse_go(source: str, filepath: str = "input.go") -> GoFile:
 
 
 def _errors_text(errors: list[dict[str, Any]], limit: int = 5) -> str:
-    return "; ".join(f"line {e['line']}:{e['column']}: {e['message']}" for e in errors[:limit])
+    return "; ".join(
+        f"line {e['line']}:{e['column']}: {e['message']}"
+        for e in errors[:limit]
+    )
 
 
 def _splice(data: bytes, start: int, end: int, text: str) -> str:
@@ -147,7 +167,11 @@ def _splice(data: bytes, start: int, end: int, text: str) -> str:
 
 def _strip_keyword(code: str, keyword: str) -> str:
     stripped = code.strip()
-    return stripped[len(keyword) :].lstrip() if stripped.startswith(keyword + " ") else stripped
+    return (
+        stripped[len(keyword) :].lstrip()
+        if stripped.startswith(keyword + " ")
+        else stripped
+    )
 
 
 class GoDriver(LanguageDriver):
@@ -193,7 +217,7 @@ class GoDriver(LanguageDriver):
     def check_syntax(self, source: str, filepath: str) -> None:
         self._parse(source, filepath)
 
-    # ------------------------------------------------------------------ inspection
+    # ------------------------------------------------------------- inspection
 
     def inspect_exports(self, source: str, filepath: str) -> str:
         gf = self._parse(source, filepath)
@@ -206,7 +230,9 @@ class GoDriver(LanguageDriver):
             seen.add((decl.start, decl.end))
             if decl.kind in ("func", "method"):
                 doc = gf.text(decl.start, decl.node_start)
-                parts.append(doc + gf.text(decl.node_start, decl.header_end).rstrip())
+                parts.append(
+                    doc + gf.text(decl.node_start, decl.header_end).rstrip()
+                )
                 continue
             text = gf.text(decl.start, decl.end)
             if decl.kind != "type" and len(text) > _LONG_DECL:
@@ -216,9 +242,12 @@ class GoDriver(LanguageDriver):
 
     def has_symbol(self, source: str, symbol: str) -> bool:
         gf = self._parse(source, "<source>")
-        return any(d.qualified == symbol or (not d.recv and d.name == symbol) for d in gf.decls)
+        return any(
+            d.qualified == symbol or (not d.recv and d.name == symbol)
+            for d in gf.decls
+        )
 
-    # ------------------------------------------------------------------ mutation
+    # -------------------------------------------------------------- mutation
 
     def _find(self, gf: GoFile, name: str, recv: str | None) -> GoDecl:
         if recv is None and "." in name:
@@ -226,14 +255,22 @@ class GoDriver(LanguageDriver):
         if recv:
             matches = [d for d in gf.decls if d.name == name and d.recv == recv]
         else:
-            matches = [d for d in gf.decls if d.name == name and not d.recv] or [d for d in gf.decls if d.name == name]
+            matches = [
+                d for d in gf.decls if d.name == name and not d.recv
+            ] or [d for d in gf.decls if d.name == name]
         if not matches:
-            raise SymbolNotFoundError(f"{recv + '.' if recv else ''}{name} not found")
+            raise SymbolNotFoundError(
+                f"{recv + '.' if recv else ''}{name} not found"
+            )
         if len({(m.start, m.end) for m in matches}) > 1:
-            raise SymbolNotFoundError(f"{name!r} is ambiguous; specify parent_class (receiver type)")
+            raise SymbolNotFoundError(
+                f"{name!r} is ambiguous; specify parent_class (receiver type)"
+            )
         return matches[0]
 
-    def replace_node(self, source: str, target: str, new_code: str, parent_class: str | None) -> str:
+    def replace_node(
+        self, source: str, target: str, new_code: str, parent_class: str | None
+    ) -> str:
         gf = self._parse(source, "<source>")
         snippet = self._parse_snippet(new_code, "new_code")
         decl = self._find(gf, target, parent_class)
@@ -244,28 +281,55 @@ class GoDriver(LanguageDriver):
         start = decl.start if code.startswith(("//", "/*")) else decl.node_start
         return _splice(gf.data, start, decl.end, code)
 
-    def insert_node(self, source: str, target_class: str | None, new_code: str, position: str = "append") -> str:
+    def insert_node(
+        self,
+        source: str,
+        target_class: str | None,
+        new_code: str,
+        position: str = "append",
+    ) -> str:
         kind, anchor = parse_position(position)
         gf = self._parse(source, "<source>")
         snippet = self._parse_snippet(new_code, "new_code")
         existing = {d.qualified for d in gf.decls}
         for decl in snippet.decls:
             if decl.qualified in existing:
-                raise DuplicateSymbolError(f"{decl.qualified!r} already exists; use replace_ast_node instead")
+                raise DuplicateSymbolError(
+                    f"{decl.qualified!r} already exists; "
+                    "use replace_ast_node instead"
+                )
         code = new_code.strip()
 
         if target_class:
-            type_decl = next((d for d in gf.decls if d.kind == "type" and d.name == target_class), None)
+            type_decl = next(
+                (
+                    d
+                    for d in gf.decls
+                    if d.kind == "type" and d.name == target_class
+                ),
+                None,
+            )
             if type_decl is None:
                 raise SymbolNotFoundError(f"type {target_class!r} not found")
             methods = [d for d in gf.decls if d.recv == target_class]
             if kind == "append":
-                offset = max([type_decl.group_end if type_decl.grouped else type_decl.end] + [m.end for m in methods])
+                offset = max(
+                    [
+                        type_decl.group_end
+                        if type_decl.grouped
+                        else type_decl.end
+                    ]
+                    + [m.end for m in methods]
+                )
             elif kind == "prepend":
-                offset = type_decl.group_end if type_decl.grouped else type_decl.end
+                offset = (
+                    type_decl.group_end if type_decl.grouped else type_decl.end
+                )
             else:
                 anchor_decl = self._find(gf, anchor or "", target_class)
-                offset = anchor_decl.start if kind == "before" else anchor_decl.end
+                offset = (
+                    anchor_decl.start if kind == "before" else anchor_decl.end
+                )
         elif kind == "append":
             offset = len(gf.data)
         elif kind == "prepend":
@@ -273,29 +337,60 @@ class GoDriver(LanguageDriver):
         else:
             anchor_decl = self._find(gf, anchor or "", None)
             offset = (
-                (anchor_decl.group_start if anchor_decl.grouped else anchor_decl.start)
+                (
+                    anchor_decl.group_start
+                    if anchor_decl.grouped
+                    else anchor_decl.start
+                )
                 if kind == "before"
-                else (anchor_decl.group_end if anchor_decl.grouped else anchor_decl.end)
+                else (
+                    anchor_decl.group_end
+                    if anchor_decl.grouped
+                    else anchor_decl.end
+                )
             )
 
         text = f"{code}\n\n" if kind == "before" else f"\n\n{code}\n"
         return _splice(gf.data, offset, offset, text)
 
-    def upsert_module_statement(self, source: str, statement_type: str, variable_name: str, statement_code: str) -> str:
+    def upsert_module_statement(
+        self,
+        source: str,
+        statement_type: str,
+        variable_name: str,
+        statement_code: str,
+    ) -> str:
         if statement_type not in _STATEMENT_KINDS:
-            raise ValueError(f"statement_type must be one of {sorted(_STATEMENT_KINDS)}")
+            raise ValueError(
+                f"statement_type must be one of {sorted(_STATEMENT_KINDS)}"
+            )
         gf = self._parse(source, "<source>")
         snippet = self._parse_snippet(statement_code, "statement_code")
-        declared = [d for d in snippet.decls if d.name == variable_name and d.kind in ("var", "const", "type")]
+        declared = [
+            d
+            for d in snippet.decls
+            if d.name == variable_name and d.kind in ("var", "const", "type")
+        ]
         if not declared:
             raise ValueError(f"statement_code must declare {variable_name!r}")
         expected = _STATEMENT_KINDS[statement_type]
         if expected and declared[0].kind != expected:
-            raise ValueError(f"statement_code declares a {declared[0].kind}, expected {expected}")
+            raise ValueError(
+                f"statement_code declares a {declared[0].kind}, "
+                f"expected {expected}"
+            )
         code = statement_code.strip()
         for decl in gf.decls:
-            if decl.name == variable_name and not decl.recv and decl.kind in ("var", "const", "type"):
-                replacement = _strip_keyword(code, declared[0].kind) if decl.grouped else code
+            if (
+                decl.name == variable_name
+                and not decl.recv
+                and decl.kind in ("var", "const", "type")
+            ):
+                replacement = (
+                    _strip_keyword(code, declared[0].kind)
+                    if decl.grouped
+                    else code
+                )
                 return _splice(gf.data, decl.start, decl.end, replacement)
         offset = max([gf.package_end] + [d["end"] for d in gf.import_decls])
         return _splice(gf.data, offset, offset, f"\n\n{code}\n")
@@ -303,7 +398,10 @@ class GoDriver(LanguageDriver):
     def add_import(self, source: str, import_statement: str) -> str:
         match = _IMPORT_RE.match(import_statement.strip())
         if not match:
-            raise ValueError('import_statement must look like `"pkg/path"` or `alias "pkg/path"`')
+            raise ValueError(
+                'import_statement must look like `"pkg/path"` '
+                'or `alias "pkg/path"`'
+            )
         name, path = match.group("name") or "", match.group("path")
         spec = f'{name + " " if name else ""}"{path}"'
         gf = self._parse(source, "<source>")
@@ -311,44 +409,77 @@ class GoDriver(LanguageDriver):
             return source
         grouped = next((d for d in gf.import_decls if d["lparen"] >= 0), None)
         if grouped is not None:
-            return _splice(gf.data, grouped["rparen"], grouped["rparen"], f"\t{spec}\n")
+            return _splice(
+                gf.data, grouped["rparen"], grouped["rparen"], f"\t{spec}\n"
+            )
         if gf.import_decls:
             single = gf.import_decls[0]
-            old = next(i for i in gf.imports if single["start"] <= i["start"] < single["end"])
-            block = f"import (\n\t{gf.text(old['start'], old['end'])}\n\t{spec}\n)"
+            old = next(
+                i
+                for i in gf.imports
+                if single["start"] <= i["start"] < single["end"]
+            )
+            block = (
+                f"import (\n\t{gf.text(old['start'], old['end'])}\n\t{spec}\n)"
+            )
             return _splice(gf.data, single["start"], single["end"], block)
-        return _splice(gf.data, gf.package_end, gf.package_end, f"\n\nimport {spec}\n")
+        return _splice(
+            gf.data, gf.package_end, gf.package_end, f"\n\nimport {spec}\n"
+        )
 
-    # ------------------------------------------------------------------ structural merge
+    # ----------------------------------------------------- structural merge
 
     def units(self, source: str, filepath: str) -> list[Unit]:
         gf = self._parse(source, filepath)
         units = [Unit("package", gf.text(0, gf.package_end))]
         for imp in gf.imports:
-            units.append(Unit(f"import:{imp['name']} {imp['path']}", gf.text(imp["start"], imp["end"])))
+            units.append(
+                Unit(
+                    f"import:{imp['name']} {imp['path']}",
+                    gf.text(imp["start"], imp["end"]),
+                )
+            )
         seen: set[tuple[int, int]] = set()
         for decl in gf.decls:
-            start, end = (decl.group_start, decl.group_end) if decl.grouped else (decl.start, decl.end)
+            start, end = (
+                (decl.group_start, decl.group_end)
+                if decl.grouped
+                else (decl.start, decl.end)
+            )
             if (start, end) in seen:
                 continue
             seen.add((start, end))
-            key = f"group:{decl.kind}:{decl.name}" if decl.grouped else f"{decl.kind}:{decl.qualified}"
+            key = (
+                f"group:{decl.kind}:{decl.name}"
+                if decl.grouped
+                else f"{decl.kind}:{decl.qualified}"
+            )
             units.append(Unit(key, gf.text(start, end)))
         return units
 
     def render_units(self, units: list[Unit]) -> str:
-        package = next((u.code for u in units if u.key == "package"), "package main")
+        package = next(
+            (u.code for u in units if u.key == "package"), "package main"
+        )
         imports = [u.code.strip() for u in units if u.key.startswith("import:")]
-        decls = [u.code.strip() for u in units if u.key != "package" and not u.key.startswith("import:")]
+        decls = [
+            u.code.strip()
+            for u in units
+            if u.key != "package" and not u.key.startswith("import:")
+        ]
         parts = [package.rstrip()]
         if imports:
-            parts.append("import (\n" + "\n".join(f"\t{i}" for i in imports) + "\n)")
+            parts.append(
+                "import (\n" + "\n".join(f"\t{i}" for i in imports) + "\n)"
+            )
         parts.extend(decls)
         return "\n\n".join(parts) + "\n"
 
-    # ------------------------------------------------------------------ tooling
+    # ---------------------------------------------------------------- tooling
 
-    def format(self, source: str, filepath: str, cwd: Path | None = None) -> str:
+    def format(
+        self, source: str, filepath: str, cwd: Path | None = None
+    ) -> str:
         return run_formatter(self.formatter_override or ["gofmt"], source, cwd)
 
     def test_targets(self, files: list[str]) -> list[str]:

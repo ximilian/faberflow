@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from faberflow.config import ConfigError, FaberflowConfig, default_config, dump_config, parse_config
+from faberflow.config import (
+    ConfigError,
+    FaberflowConfig,
+    default_config,
+    dump_config,
+    parse_config,
+)
 from faberflow.paths import (
     InvalidIdentifierError,
     ProjectPaths,
@@ -22,7 +28,9 @@ def test_valid_identifiers(value: str) -> None:
     assert validate_identifier(value) == value
 
 
-@pytest.mark.parametrize("value", ["", "../x", "a/b", "-lead", "a:b", "x" * 65, "a b", "a%b"])
+@pytest.mark.parametrize(
+    "value", ["", "../x", "a/b", "-lead", "a:b", "x" * 65, "a b", "a%b"]
+)
 def test_invalid_identifiers(value: str) -> None:
     with pytest.raises(InvalidIdentifierError):
         validate_identifier(value)
@@ -43,7 +51,10 @@ def test_branch_names() -> None:
 def test_project_paths_layout(tmp_path: Path) -> None:
     paths = ProjectPaths(tmp_path)
     assert paths.state_db == tmp_path / ".faberflow" / "state.db"
-    assert paths.task_worktree("s", "t") == tmp_path / ".faberflow" / "worktrees" / "s" / "t"
+    assert (
+        paths.task_worktree("s", "t")
+        == tmp_path / ".faberflow" / "worktrees" / "s" / "t"
+    )
     assert paths.session_logs("s") == tmp_path / ".faberflow" / "logs" / "s"
     with pytest.raises(InvalidIdentifierError):
         paths.task_worktree("s", "../../etc")
@@ -91,21 +102,39 @@ def test_config_errors_are_friendly(tmp_path: Path) -> None:
 
 def test_technical_task_normalizes_and_validates_paths() -> None:
     task = TechnicalTask(
-        task_id="t1", title="x", description="y", mutates_modules=["./pkg/a.py", "pkg/a.py"], test_files=["tests/t.py"]
+        task_id="t1",
+        title="x",
+        description="y",
+        mutates_modules=["./pkg/a.py", "pkg/a.py"],
+        test_files=["tests/t.py"],
     )
     assert task.mutates_modules == ["pkg/a.py"]
     assert task.locked_paths == {"pkg/a.py", "tests/t.py"}
     for bad in ("/etc/passwd", "../x.py", ".git/config"):
         with pytest.raises(ValueError):
-            TechnicalTask(task_id="t1", title="x", description="y", mutates_modules=[bad], test_files=["t.py"])
+            TechnicalTask(
+                task_id="t1",
+                title="x",
+                description="y",
+                mutates_modules=[bad],
+                test_files=["t.py"],
+            )
 
 
 def test_plan_rejects_duplicate_task_ids() -> None:
-    task = TechnicalTask(task_id="t1", title="x", description="y", mutates_modules=["a.py"], test_files=["t.py"])
+    task = TechnicalTask(
+        task_id="t1",
+        title="x",
+        description="y",
+        mutates_modules=["a.py"],
+        test_files=["t.py"],
+    )
     with pytest.raises(ValueError, match="duplicate"):
         ArchitecturePlan(overview="o", tasks=[task, task])
 
 
 def test_contract_path_validation() -> None:
     with pytest.raises(ValueError):
-        InterfaceContract(module_path="../a.py", symbol="a", stub_code="def a(): ...")
+        InterfaceContract(
+            module_path="../a.py", symbol="a", stub_code="def a(): ..."
+        )

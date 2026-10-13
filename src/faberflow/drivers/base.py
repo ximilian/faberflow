@@ -41,7 +41,15 @@ class Unit:
 def run_formatter(argv: list[str], source: str, cwd: Path | None) -> str:
     if shutil.which(argv[0]) is None:
         return source
-    proc = subprocess.run(argv, input=source, cwd=cwd, capture_output=True, text=True, check=False, timeout=60)
+    proc = subprocess.run(
+        argv,
+        input=source,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
     if proc.returncode != 0:
         raise FormatterError(f"{' '.join(argv)} failed: {proc.stderr.strip()}")
     return proc.stdout
@@ -73,14 +81,26 @@ class LanguageDriver(ABC):
     def inspect_exports(self, source: str, filepath: str) -> str: ...
 
     @abstractmethod
-    def replace_node(self, source: str, target: str, new_code: str, parent_class: str | None) -> str: ...
+    def replace_node(
+        self, source: str, target: str, new_code: str, parent_class: str | None
+    ) -> str: ...
 
     @abstractmethod
-    def insert_node(self, source: str, target_class: str | None, new_code: str, position: str) -> str: ...
+    def insert_node(
+        self,
+        source: str,
+        target_class: str | None,
+        new_code: str,
+        position: str,
+    ) -> str: ...
 
     @abstractmethod
     def upsert_module_statement(
-        self, source: str, statement_type: str, variable_name: str, statement_code: str
+        self,
+        source: str,
+        statement_type: str,
+        variable_name: str,
+        statement_code: str,
     ) -> str: ...
 
     @abstractmethod
@@ -97,17 +117,19 @@ class LanguageDriver(ABC):
     def render_units(self, units: list[Unit]) -> str: ...
 
     @abstractmethod
-    def format(self, source: str, filepath: str, cwd: Path | None = None) -> str: ...
+    def format(
+        self, source: str, filepath: str, cwd: Path | None = None
+    ) -> str: ...
 
     @abstractmethod
     def test_targets(self, files: list[str]) -> list[str]: ...
 
     def new_file_header(self, root: Path, target: Path) -> str:
-        """Boilerplate required at the top of a newly created file (e.g. Go's package clause)."""
+        """Boilerplate for the top of a new file (e.g. Go's package clause)."""
         return ""
 
     def ensure_stub(self, source: str, symbol: str, stub_code: str) -> str:
-        """Insert `stub_code` unless `symbol` already exists (existing implementations are never overwritten)."""
+        """Insert `stub_code` unless `symbol` exists (never overwrite it)."""
         if self.has_symbol(source, symbol):
             return source
         parent, _, _ = symbol.rpartition(".")
@@ -120,4 +142,7 @@ def parse_position(position: str) -> tuple[str, str | None]:
     kind, sep, anchor = position.partition(":")
     if sep and kind in ("before", "after") and anchor:
         return kind, anchor
-    raise ValueError("position must be 'append', 'prepend', 'before:<name>' or 'after:<name>'")
+    raise ValueError(
+        "position must be 'append', 'prepend', "
+        "'before:<name>' or 'after:<name>'"
+    )

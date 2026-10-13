@@ -20,7 +20,8 @@ def validate_identifier(value: str, kind: str = "identifier") -> str:
     """Session/task ids end up in paths, branch names and SQL LIKE patterns."""
     if not _SAFE_ID.fullmatch(value):
         raise InvalidIdentifierError(
-            f"Invalid {kind} {value!r}: use 1-64 chars of [A-Za-z0-9_-], starting alphanumeric."
+            f"Invalid {kind} {value!r}: use 1-64 chars of [A-Za-z0-9_-], "
+            "starting alphanumeric."
         )
     return value
 
@@ -42,7 +43,7 @@ class ProjectPaths:
 
     @classmethod
     def discover(cls, start: Path | None = None) -> ProjectPaths:
-        """Walk upwards to the nearest directory containing `.faberflow/` (or a git repo)."""
+        """Walk upwards to the nearest dir with `.faberflow/` or a git repo."""
         start = (start or Path.cwd()).resolve()
         for candidate in (start, *start.parents):
             if (candidate / FABERFLOW_DIRNAME).is_dir():
@@ -96,10 +97,14 @@ class ProjectPaths:
         return self.logs_dir / validate_identifier(session_id, "session id")
 
     def session_worktrees(self, session_id: str) -> Path:
-        return self.worktrees_dir / validate_identifier(session_id, "session id")
+        return self.worktrees_dir / validate_identifier(
+            session_id, "session id"
+        )
 
     def task_worktree(self, session_id: str, task_id: str) -> Path:
-        return self.session_worktrees(session_id) / validate_identifier(task_id, "task id")
+        return self.session_worktrees(session_id) / validate_identifier(
+            task_id, "task id"
+        )
 
     def integration_worktree(self, session_id: str) -> Path:
         return self.session_worktrees(session_id) / INTEGRATION_WORKTREE
@@ -112,10 +117,15 @@ class ProjectPaths:
 
     def write_current_session(self, session_id: str) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.session_file.write_text(validate_identifier(session_id, "session id") + "\n", encoding="utf-8")
+        self.session_file.write_text(
+            validate_identifier(session_id, "session id") + "\n",
+            encoding="utf-8",
+        )
 
 
-def task_branch(session_id: str, task_id: str, prefix: str = "faberflow") -> str:
+def task_branch(
+    session_id: str, task_id: str, prefix: str = "faberflow"
+) -> str:
     return f"{prefix}/{session_id}/{task_id}"
 
 

@@ -35,7 +35,9 @@ class Runtime:
     prompts: PromptLibrary = field(init=False)
 
     def __post_init__(self) -> None:
-        self.driver = get_driver(self.config.language.name, self.config.language.formatter)
+        self.driver = get_driver(
+            self.config.language.name, self.config.language.formatter
+        )
         self.worktrees = WorktreeManager(self.paths)
         self.prompts = PromptLibrary(self.paths)
 
@@ -65,11 +67,17 @@ class Runtime:
 
 
 def master_config(session_id: str) -> RunnableConfig:
-    return {"configurable": {"thread_id": session_id}, "recursion_limit": RECURSION_LIMIT}
+    return {
+        "configurable": {"thread_id": session_id},
+        "recursion_limit": RECURSION_LIMIT,
+    }
 
 
 def thread_config(thread_id: str) -> RunnableConfig:
-    return {"configurable": {"thread_id": thread_id}, "recursion_limit": RECURSION_LIMIT}
+    return {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": RECURSION_LIMIT,
+    }
 
 
 def task_audit_hook(log: AuditLog, agent_name: str, task_id: str) -> AuditHook:
@@ -93,9 +101,16 @@ def logged_master_node[S: BaseModel](
         try:
             update = fn(state)
         except Exception as exc:
-            log.master("node_error", node=name, error=f"{type(exc).__name__}: {exc}")
+            log.master(
+                "node_error", node=name, error=f"{type(exc).__name__}: {exc}"
+            )
             raise
-        log.master("node_end", node=name, duration_s=round(time.monotonic() - started, 3), **_summarize(update))
+        log.master(
+            "node_end",
+            node=name,
+            duration_s=round(time.monotonic() - started, 3),
+            **_summarize(update),
+        )
         return update
 
     return wrapper
@@ -113,10 +128,21 @@ def logged_task_node[S: BaseModel](
         try:
             update = fn(state)
         except Exception as exc:
-            log.task(name, task_id, "node_error", node=name, error=f"{type(exc).__name__}: {exc}")
+            log.task(
+                name,
+                task_id,
+                "node_error",
+                node=name,
+                error=f"{type(exc).__name__}: {exc}",
+            )
             raise
         log.task(
-            name, task_id, "node_end", node=name, duration_s=round(time.monotonic() - started, 3), **_summarize(update)
+            name,
+            task_id,
+            "node_end",
+            node=name,
+            duration_s=round(time.monotonic() - started, 3),
+            **_summarize(update),
         )
         return update
 

@@ -16,12 +16,16 @@ _FALLBACK_IDENTITY = {
 
 class GitError(RuntimeError):
     def __init__(self, args: list[str], returncode: int, stderr: str) -> None:
-        super().__init__(f"git {' '.join(args)} failed ({returncode}): {stderr.strip()}")
+        super().__init__(
+            f"git {' '.join(args)} failed ({returncode}): {stderr.strip()}"
+        )
         self.returncode = returncode
         self.stderr = stderr
 
 
-def run_git(cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = None) -> str:
+def run_git(
+    cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = None
+) -> str:
     proc = subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -55,13 +59,25 @@ def is_clean(cwd: Path) -> bool:
     return not run_git(cwd, "status", "--porcelain").strip()
 
 
-def commit_all(cwd: Path, message: str, *, allow_empty: bool = False, paths: list[str] | None = None) -> str | None:
-    """Stage everything (or only `paths`) and commit; returns the new sha, or None if nothing changed."""
+def commit_all(
+    cwd: Path,
+    message: str,
+    *,
+    allow_empty: bool = False,
+    paths: list[str] | None = None,
+) -> str | None:
+    """Stage everything (or only `paths`) and commit.
+
+    Returns the new sha, or None if nothing changed.
+    """
     if paths is None:
         run_git(cwd, "add", "-A")
     else:
         run_git(cwd, "add", "--", *paths)
-    if not allow_empty and not run_git(cwd, "diff", "--cached", "--name-only").strip():
+    if (
+        not allow_empty
+        and not run_git(cwd, "diff", "--cached", "--name-only").strip()
+    ):
         return None
     args = ["commit", "-q", "-m", message]
     if allow_empty:
@@ -71,7 +87,9 @@ def commit_all(cwd: Path, message: str, *, allow_empty: bool = False, paths: lis
 
 
 def commit_merge(cwd: Path, message: str) -> str:
-    run_git(cwd, "commit", "-q", "--no-edit", "-m", message, env=_identity_env(cwd))
+    run_git(
+        cwd, "commit", "-q", "--no-edit", "-m", message, env=_identity_env(cwd)
+    )
     return head_commit(cwd)
 
 
@@ -80,9 +98,11 @@ def revert(cwd: Path, commit: str) -> None:
 
 
 def changed_files(cwd: Path, since: str | None = None) -> list[str]:
-    """Tracked files changed vs `since` (or HEAD) plus untracked, non-ignored files."""
+    """Tracked files changed vs `since` (or HEAD) plus untracked, unignored."""
     tracked = run_git(cwd, "diff", "--name-only", since or "HEAD").splitlines()
-    untracked = run_git(cwd, "ls-files", "--others", "--exclude-standard").splitlines()
+    untracked = run_git(
+        cwd, "ls-files", "--others", "--exclude-standard"
+    ).splitlines()
     return sorted({p for p in (*tracked, *untracked) if p})
 
 
@@ -92,12 +112,19 @@ def hard_reset(cwd: Path, commit: str) -> None:
 
 
 def merge_in_progress(cwd: Path) -> bool:
-    return bool(run_git(cwd, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).strip())
+    return bool(
+        run_git(
+            cwd, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False
+        ).strip()
+    )
 
 
 def is_ancestor(cwd: Path, ancestor: str, descendant: str = "HEAD") -> bool:
     proc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=cwd, capture_output=True, check=False
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=cwd,
+        capture_output=True,
+        check=False,
     )
     return proc.returncode == 0
 
@@ -107,9 +134,17 @@ def ls_files(cwd: Path, limit: int = 500) -> list[str]:
 
 
 def show_stage(cwd: Path, stage: int, path: str) -> str | None:
-    proc = subprocess.run(["git", "show", f":{stage}:{path}"], cwd=cwd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        ["git", "show", f":{stage}:{path}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     return proc.stdout if proc.returncode == 0 else None
 
 
 def conflicted_files(cwd: Path) -> list[str]:
-    return sorted(set(run_git(cwd, "diff", "--name-only", "--diff-filter=U").splitlines()))
+    return sorted(
+        set(run_git(cwd, "diff", "--name-only", "--diff-filter=U").splitlines())
+    )

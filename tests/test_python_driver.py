@@ -57,7 +57,9 @@ def test_driver_registry(tmp_path: Path) -> None:
     assert detect_language(tmp_path) == "go"
 
 
-def test_python_new_file_header_is_empty(py: PythonDriver, tmp_path: Path) -> None:
+def test_python_new_file_header_is_empty(
+    py: PythonDriver, tmp_path: Path
+) -> None:
     assert py.new_file_header(tmp_path, tmp_path / "a.py") == ""
 
 
@@ -66,18 +68,30 @@ def test_inspect_exports_strips_bodies_but_keeps_docs(py: PythonDriver) -> None:
     assert '"""Module doc."""' in out
     assert "import os" in out
     assert "LIMIT = 3" in out
-    assert 'def grow(self, n: int) -> int:\n        """Grow."""\n        ...' in out
+    assert (
+        'def grow(self, n: int) -> int:\n        """Grow."""\n        ...'
+        in out
+    )
     assert "size: int = 1" in out
     assert "# helper comment" in out
     assert "return self.size" not in out
 
 
 def test_replace_method_and_function(py: PythonDriver) -> None:
-    out = py.replace_node(SOURCE, "grow", "def grow(self, n: int) -> int:\n    return n * 2\n", "Box")
+    out = py.replace_node(
+        SOURCE,
+        "grow",
+        "def grow(self, n: int) -> int:\n    return n * 2\n",
+        "Box",
+    )
     assert "return n * 2" in out
-    out = py.replace_node(out, "Box.grow", "def grow(self, n):\n    return 0\n", None)
+    out = py.replace_node(
+        out, "Box.grow", "def grow(self, n):\n    return 0\n", None
+    )
     assert "return 0" in out
-    out = py.replace_node(out, "helper", "def helper(a):\n    return -a\n", None)
+    out = py.replace_node(
+        out, "helper", "def helper(a):\n    return -a\n", None
+    )
     assert "# helper comment\ndef helper(a):\n    return -a" in out
     with pytest.raises(SymbolNotFoundError):
         py.replace_node(SOURCE, "missing", "def missing(): ...", None)
@@ -88,14 +102,20 @@ def test_replace_method_and_function(py: PythonDriver) -> None:
 
 
 def test_insert_positions(py: PythonDriver) -> None:
-    out = py.insert_node(SOURCE, "Box", "def shrink(self):\n    return 0", "append")
+    out = py.insert_node(
+        SOURCE, "Box", "def shrink(self):\n    return 0", "append"
+    )
     assert out.index("def grow") < out.index("def shrink")
-    out = py.insert_node(SOURCE, None, "def first():\n    return 1", "before:helper")
+    out = py.insert_node(
+        SOURCE, None, "def first():\n    return 1", "before:helper"
+    )
     assert out.index("def first") < out.index("def helper")
     out = py.insert_node(SOURCE, None, "def last():\n    return 1", "append")
     assert out.rstrip().endswith("return 1")
     out = py.insert_node(SOURCE, None, "def top():\n    return 1", "prepend")
-    assert out.index("LIMIT = 3") < out.index("def top") < out.index("class Box")
+    assert (
+        out.index("LIMIT = 3") < out.index("def top") < out.index("class Box")
+    )
     with pytest.raises(DuplicateSymbolError):
         py.insert_node(SOURCE, None, "def helper(): ...", "append")
     with pytest.raises(ValueError):
@@ -103,17 +123,27 @@ def test_insert_positions(py: PythonDriver) -> None:
 
 
 def test_insert_replaces_placeholder_body(py: PythonDriver) -> None:
-    out = py.insert_node("class A:\n    pass\n", "A", "def m(self):\n    return 1", "append")
+    out = py.insert_node(
+        "class A:\n    pass\n", "A", "def m(self):\n    return 1", "append"
+    )
     assert "pass" not in out
     py.check_syntax(out, "a.py")
 
 
 def test_upsert_module_statement(py: PythonDriver) -> None:
-    out = py.upsert_module_statement(SOURCE, "constant", "LIMIT", "LIMIT: int = 5")
+    out = py.upsert_module_statement(
+        SOURCE, "constant", "LIMIT", "LIMIT: int = 5"
+    )
     assert "LIMIT: int = 5" in out and "LIMIT = 3" not in out
-    out = py.upsert_module_statement(SOURCE, "export", "__all__", '__all__ = ["Box"]')
-    assert out.index("import os") < out.index("__all__") < out.index("class Box")
-    out = py.upsert_module_statement(SOURCE, "type_alias", "Size", "type Size = int")
+    out = py.upsert_module_statement(
+        SOURCE, "export", "__all__", '__all__ = ["Box"]'
+    )
+    assert (
+        out.index("import os") < out.index("__all__") < out.index("class Box")
+    )
+    out = py.upsert_module_statement(
+        SOURCE, "type_alias", "Size", "type Size = int"
+    )
     assert "type Size = int" in out
     with pytest.raises(ValueError):
         py.upsert_module_statement(SOURCE, "constant", "OTHER", "LIMIT = 1")
@@ -130,7 +160,9 @@ def test_add_import_merges_and_dedupes(py: PythonDriver) -> None:
     assert out.index("import os") < out.index("x = 1")
     assert py.add_import(out, "import os") == out
     doc_only = '"""Doc."""\n'
-    assert py.add_import(doc_only, "import os").startswith('"""Doc."""\nimport os')
+    assert py.add_import(doc_only, "import os").startswith(
+        '"""Doc."""\nimport os'
+    )
     with pytest.raises(ValueError):
         py.add_import(src, "x = 1")
 
@@ -139,8 +171,15 @@ def test_has_symbol_and_ensure_stub(py: PythonDriver) -> None:
     assert py.has_symbol(SOURCE, "Box.grow")
     assert py.has_symbol(SOURCE, "LIMIT")
     assert not py.has_symbol(SOURCE, "Box.nope")
-    assert py.ensure_stub(SOURCE, "helper", "def helper(): raise NotImplementedError") == SOURCE
-    out = py.ensure_stub(SOURCE, "Box.open", "def open(self):\n    raise NotImplementedError")
+    assert (
+        py.ensure_stub(
+            SOURCE, "helper", "def helper(): raise NotImplementedError"
+        )
+        == SOURCE
+    )
+    out = py.ensure_stub(
+        SOURCE, "Box.open", "def open(self):\n    raise NotImplementedError"
+    )
     assert "def open(self)" in out
 
 
@@ -151,7 +190,13 @@ def test_check_syntax_reports_location(py: PythonDriver) -> None:
 
 def test_units_keys(py: PythonDriver) -> None:
     keys = [u.key for u in py.units(SOURCE, "m.py")]
-    assert keys == ["docstring", "import:import os", "assign:LIMIT", "def:Box", "def:helper"]
+    assert keys == [
+        "docstring",
+        "import:import os",
+        "assign:LIMIT",
+        "def:Box",
+        "def:helper",
+    ]
     assert py.render_units(py.units(SOURCE, "m.py")) == SOURCE
 
 

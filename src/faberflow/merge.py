@@ -18,10 +18,16 @@ class StructuralMergeResult:
 
 
 def _norm(code: str | None) -> str | None:
-    return None if code is None else "\n".join(line.rstrip() for line in code.strip().splitlines())
+    return (
+        None
+        if code is None
+        else "\n".join(line.rstrip() for line in code.strip().splitlines())
+    )
 
 
-def merge_units(base: list[Unit], ours: list[Unit], theirs: list[Unit]) -> tuple[list[Unit], list[str]]:
+def merge_units(
+    base: list[Unit], ours: list[Unit], theirs: list[Unit]
+) -> tuple[list[Unit], list[str]]:
     b = {u.key: u.code for u in base}
     o = {u.key: u.code for u in ours}
     t = {u.key: u.code for u in theirs}
@@ -30,8 +36,17 @@ def merge_units(base: list[Unit], ours: list[Unit], theirs: list[Unit]) -> tuple
     for index, unit in enumerate(theirs):
         if unit.key in order:
             continue
-        predecessor = next((theirs[j].key for j in range(index - 1, -1, -1) if theirs[j].key in order), None)
-        order.insert(order.index(predecessor) + 1 if predecessor else 0, unit.key)
+        predecessor = next(
+            (
+                theirs[j].key
+                for j in range(index - 1, -1, -1)
+                if theirs[j].key in order
+            ),
+            None,
+        )
+        order.insert(
+            order.index(predecessor) + 1 if predecessor else 0, unit.key
+        )
     order.extend(k for k in b if k not in order)
 
     merged: list[Unit] = []
@@ -53,14 +68,25 @@ def merge_units(base: list[Unit], ours: list[Unit], theirs: list[Unit]) -> tuple
 
 
 def structural_merge(
-    driver: LanguageDriver, filepath: str, base: str | None, ours: str | None, theirs: str | None
+    driver: LanguageDriver,
+    filepath: str,
+    base: str | None,
+    ours: str | None,
+    theirs: str | None,
 ) -> StructuralMergeResult:
-    """Merge three file versions at declaration granularity; returns conflicts for semantic clashes."""
+    """Merge three file versions at declaration granularity.
+
+    Returns conflicts for semantic clashes.
+    """
     if ours is None or theirs is None:
         return StructuralMergeResult(None, ["<file deleted on one side>"])
     try:
         base_units = driver.units(base, filepath) if base else []
-        merged, conflicts = merge_units(base_units, driver.units(ours, filepath), driver.units(theirs, filepath))
+        merged, conflicts = merge_units(
+            base_units,
+            driver.units(ours, filepath),
+            driver.units(theirs, filepath),
+        )
     except ASTParseError as exc:
         return StructuralMergeResult(None, [f"<parse error: {exc.message}>"])
     if conflicts:
@@ -69,5 +95,7 @@ def structural_merge(
     try:
         driver.check_syntax(source, filepath)
     except ASTParseError as exc:
-        return StructuralMergeResult(None, [f"<merged result does not parse: {exc.message}>"])
+        return StructuralMergeResult(
+            None, [f"<merged result does not parse: {exc.message}>"]
+        )
     return StructuralMergeResult(source)

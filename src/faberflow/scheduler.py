@@ -12,11 +12,20 @@ class ModuleLockError(ValueError):
 
 
 def _paths_overlap(a: str, b: str) -> bool:
-    return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+    return (
+        a == b
+        or a.startswith(b.rstrip("/") + "/")
+        or b.startswith(a.rstrip("/") + "/")
+    )
 
 
 def overlapping_paths(a: TechnicalTask, b: TechnicalTask) -> list[str]:
-    pairs = [(x, y) for x in a.locked_paths for y in b.locked_paths if _paths_overlap(x, y)]
+    pairs = [
+        (x, y)
+        for x in a.locked_paths
+        for y in b.locked_paths
+        if _paths_overlap(x, y)
+    ]
     return sorted({p for pair in pairs for p in pair})
 
 
@@ -27,18 +36,26 @@ def assert_no_module_overlap(tasks: Iterable[TechnicalTask]) -> None:
         for second in tasks[i + 1 :]:
             shared = overlapping_paths(first, second)
             if shared:
-                raise ModuleLockError(f"tasks {first.task_id!r} and {second.task_id!r} both lock {', '.join(shared)}")
+                raise ModuleLockError(
+                    f"tasks {first.task_id!r} and {second.task_id!r} "
+                    f"both lock {', '.join(shared)}"
+                )
 
 
-def select_wave(tasks: list[TechnicalTask], records: dict[str, TaskRecord], max_fan_out: int) -> list[TechnicalTask]:
-    """Pick up to `max_fan_out` pending tasks (plan order) whose locks don't overlap with in-flight tasks.
+def select_wave(
+    tasks: list[TechnicalTask], records: dict[str, TaskRecord], max_fan_out: int
+) -> list[TechnicalTask]:
+    """Pick up to `max_fan_out` pending tasks (plan order) without lock overlap.
 
-    Blocked tasks keep their locks because their worktrees still hold unmerged mutations.
+    Locks of in-flight tasks count as taken. Blocked tasks keep their locks
+    because their worktrees still hold unmerged mutations.
     """
     in_flight = [
         t
         for t in tasks
-        if records.get(t.task_id) and records[t.task_id].status in (TaskStatus.RUNNING, TaskStatus.BLOCKED)
+        if records.get(t.task_id)
+        and records[t.task_id].status
+        in (TaskStatus.RUNNING, TaskStatus.BLOCKED)
     ]
     wave: list[TechnicalTask] = []
     for task in tasks:

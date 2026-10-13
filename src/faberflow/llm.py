@@ -14,7 +14,10 @@ from faberflow.config import ConfigError, LLMConfig
 def build_llm(config: LLMConfig) -> BaseChatModel:
     api_key = os.environ.get(config.api_key_env)
     if not api_key:
-        raise ConfigError(f"environment variable {config.api_key_env} is not set (see llm.api_key_env)")
+        raise ConfigError(
+            f"environment variable {config.api_key_env} is not set "
+            "(see llm.api_key_env)"
+        )
     return ChatOpenAI(
         model=config.model,
         base_url=config.base_url,

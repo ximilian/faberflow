@@ -45,7 +45,10 @@ def test_connect_resolves_symlinks(tmp_path: Path) -> None:
 def test_dangling_symlink_means_wrong_side_of_boundary(tmp_path: Path) -> None:
     link = tmp_path / "state.db"
     link.symlink_to(tmp_path / "missing-dir" / "state.db")
-    with pytest.raises(SharedStateError, match="inside the workshop sandbox"), open_checkpointer(link):
+    with (
+        pytest.raises(SharedStateError, match="inside the workshop sandbox"),
+        open_checkpointer(link),
+    ):
         pass
 
 
@@ -60,7 +63,11 @@ def test_dangling_symlink_means_wrong_side_of_boundary(tmp_path: Path) -> None:
     ],
 )
 def test_sandbox_mount_guard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, containerized: bool, rejected: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    containerized: bool,
+    rejected: bool,
 ) -> None:
     monkeypatch.delenv("FABERFLOW_ALLOW_SHARED_STATE", raising=False)
     info = tmp_path / "mountinfo"
@@ -76,9 +83,17 @@ def test_list_thread_ids_escapes_like(tmp_path: Path) -> None:
     with open_checkpointer(tmp_path / "state.db") as saver:
         saver.conn.executemany(
             "INSERT INTO checkpoints(thread_id, checkpoint_ns, checkpoint_id) VALUES (?, '', ?)",
-            [("s_1:task:a", "1"), ("s_1:task:b", "1"), ("sX1:task:c", "1"), ("s_1", "1")],
+            [
+                ("s_1:task:a", "1"),
+                ("s_1:task:b", "1"),
+                ("sX1:task:c", "1"),
+                ("s_1", "1"),
+            ],
         )
-        assert list_thread_ids(saver, "s_1:task:") == ["s_1:task:a", "s_1:task:b"]
+        assert list_thread_ids(saver, "s_1:task:") == [
+            "s_1:task:a",
+            "s_1:task:b",
+        ]
 
 
 def test_audit_log_files_and_concurrency(tmp_path: Path) -> None:
@@ -96,6 +111,10 @@ def test_audit_log_files_and_concurrency(tmp_path: Path) -> None:
         t.join()
     assert (tmp_path / "logs" / "s1" / "master.jsonl").is_file()
     for task in ("t0", "t1"):
-        lines = (tmp_path / "logs" / "s1" / f"phase_green_{task}.jsonl").read_text().splitlines()
+        lines = (
+            (tmp_path / "logs" / "s1" / f"phase_green_{task}.jsonl")
+            .read_text()
+            .splitlines()
+        )
         assert len(lines) == 100
         assert all(json.loads(line)["task_id"] == task for line in lines)

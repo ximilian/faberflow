@@ -1,4 +1,4 @@
-"""Worktree-scoped agent tools. Paths resolve against `configurable.worktree_path`."""
+"""Worktree-scoped agent tools; paths resolve against the worktree path."""
 
 from __future__ import annotations
 
@@ -19,7 +19,16 @@ FORMATTER_KEY = "formatter"
 
 MAX_READ_BYTES = 256_000
 MAX_SEARCH_LINES = 200
-_FREE_WRITE_SUFFIXES = {".md", ".yaml", ".yml", ".toml", ".json", ".ini", ".cfg", ".txt"}
+_FREE_WRITE_SUFFIXES = {
+    ".md",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".json",
+    ".ini",
+    ".cfg",
+    ".txt",
+}
 
 
 class PathSecurityError(PermissionError):
@@ -40,7 +49,9 @@ class ToolRuntime:
             raise PathSecurityError("empty or invalid path")
         candidate = (self.root / filepath).resolve()
         if candidate != self.root and not candidate.is_relative_to(self.root):
-            raise PathSecurityError(f"path {filepath!r} escapes the active worktree boundary")
+            raise PathSecurityError(
+                f"path {filepath!r} escapes the active worktree boundary"
+            )
         if ".git" in candidate.relative_to(self.root).parts:
             raise PathSecurityError("access to git metadata is not permitted")
         return candidate
@@ -53,9 +64,14 @@ def runtime_from_config(config: RunnableConfig | None) -> ToolRuntime:
     configurable = (config or {}).get("configurable", {})
     worktree = configurable.get(WORKTREE_KEY)
     if not worktree:
-        raise PathSecurityError("no worktree_path configured for this tool invocation")
+        raise PathSecurityError(
+            "no worktree_path configured for this tool invocation"
+        )
     root = Path(worktree).resolve(strict=True)
-    driver = get_driver(configurable.get(LANGUAGE_KEY, "python"), configurable.get(FORMATTER_KEY))
+    driver = get_driver(
+        configurable.get(LANGUAGE_KEY, "python"),
+        configurable.get(FORMATTER_KEY),
+    )
     return ToolRuntime(root, driver)
 
 
@@ -64,7 +80,10 @@ def _read(rt: ToolRuntime, filepath: str) -> tuple[Path, str]:
     if not path.is_file():
         raise FileNotFoundError(f"{filepath} does not exist")
     if path.stat().st_size > MAX_READ_BYTES:
-        raise ValueError(f"{filepath} is larger than {MAX_READ_BYTES} bytes; use inspect_ast_exports")
+        raise ValueError(
+            f"{filepath} is larger than {MAX_READ_BYTES} bytes; "
+            "use inspect_ast_exports"
+        )
     return path, path.read_text(encoding="utf-8")
 
 
@@ -74,19 +93,25 @@ def _commit_source(rt: ToolRuntime, path: Path, source: str) -> None:
     path.write_text(rt.driver.format(source, rel, rt.root), encoding="utf-8")
 
 
-# --------------------------------------------------------------------------- tools
+# ------------------------------------------------------------------- tools
 
 
 @tool
 def read_file(filepath: str, config: RunnableConfig) -> str:
-    """Read the raw content of a file inside the task worktree (path relative to the worktree root)."""
+    """Read the raw content of a file inside the task worktree.
+
+    The path is relative to the worktree root.
+    """
     _, content = _read(runtime_from_config(config), filepath)
     return content
 
 
 @tool
 def search_codebase(query: str, config: RunnableConfig) -> str:
-    """Search the task worktree with ripgrep (regex). Returns `path:line:text` matches."""
+    """Search the task worktree with ripgrep (regex).
+
+    Returns `path:line:text` matches.
+    """
     rt = runtime_from_config(config)
     rg = shutil.which("rg")
     if rg is None:
@@ -116,13 +141,19 @@ def search_codebase(query: str, config: RunnableConfig) -> str:
         raise RuntimeError(proc.stderr.strip() or "ripgrep failed")
     lines = [line.removeprefix("./") for line in proc.stdout.splitlines()]
     if len(lines) > MAX_SEARCH_LINES:
-        lines = [*lines[:MAX_SEARCH_LINES], f"[truncated: {len(lines) - MAX_SEARCH_LINES} more matches]"]
+        lines = [
+            *lines[:MAX_SEARCH_LINES],
+            f"[truncated: {len(lines) - MAX_SEARCH_LINES} more matches]",
+        ]
     return "\n".join(lines)
 
 
 @tool
 def inspect_ast_exports(filepath: str, config: RunnableConfig) -> str:
-    """List top-level declarations, signatures, docstrings/comments and globals of a source file (no bodies)."""
+    """List top-level declarations of a source file (no bodies).
+
+    Includes signatures, docstrings/comments and globals.
+    """
     rt = runtime_from_config(config)
     path, source = _read(rt, filepath)
     return rt.driver.inspect_exports(source, rt.rel(path))
@@ -130,19 +161,36 @@ def inspect_ast_exports(filepath: str, config: RunnableConfig) -> str:
 
 @tool
 def replace_ast_node(
-    filepath: str, target_identifier: str, new_code: str, config: RunnableConfig, parent_class: str | None = None
+    filepath: str,
+    target_identifier: str,
+    new_code: str,
+    config: RunnableConfig,
+    parent_class: str | None = None,
 ) -> str:
-    """Replace a function, method, struct or class node. Use parent_class for methods (Go: receiver type)."""
+    """Replace a function, method, struct or class node.
+
+    Use parent_class for methods (Go: receiver type).
+    """
     rt = runtime_from_config(config)
     path, source = _read(rt, filepath)
-    _commit_source(rt, path, rt.driver.replace_node(source, target_identifier, new_code, parent_class))
+    _commit_source(
+        rt,
+        path,
+        rt.driver.replace_node(
+            source, target_identifier, new_code, parent_class
+        ),
+    )
     scope = f"{parent_class}." if parent_class else ""
     return f"Replaced {scope}{target_identifier} in {rt.rel(path)}"
 
 
 @tool
 def insert_ast_node(
-    filepath: str, new_code: str, config: RunnableConfig, target_class: str | None = None, position: str = "append"
+    filepath: str,
+    new_code: str,
+    config: RunnableConfig,
+    target_class: str | None = None,
+    position: str = "append",
 ) -> str:
     """Insert a class/struct method (target_class set) or top-level function.
 
@@ -150,24 +198,47 @@ def insert_ast_node(
     """
     rt = runtime_from_config(config)
     path, source = _read(rt, filepath)
-    _commit_source(rt, path, rt.driver.insert_node(source, target_class, new_code, position))
-    return f"Inserted code into {target_class or 'module'} of {rt.rel(path)} ({position})"
+    _commit_source(
+        rt,
+        path,
+        rt.driver.insert_node(source, target_class, new_code, position),
+    )
+    where = target_class or "module"
+    return f"Inserted code into {where} of {rt.rel(path)} ({position})"
 
 
 @tool
 def upsert_module_statement(
-    filepath: str, statement_type: str, variable_name: str, statement_code: str, config: RunnableConfig
+    filepath: str,
+    statement_type: str,
+    variable_name: str,
+    statement_code: str,
+    config: RunnableConfig,
 ) -> str:
-    """Insert or update a top-level constant, variable, type alias or export (e.g. __all__)."""
+    """Insert or update a top-level constant, variable, type alias or export.
+
+    Example export: __all__.
+    """
     rt = runtime_from_config(config)
     path, source = _read(rt, filepath)
-    _commit_source(rt, path, rt.driver.upsert_module_statement(source, statement_type, variable_name, statement_code))
+    _commit_source(
+        rt,
+        path,
+        rt.driver.upsert_module_statement(
+            source, statement_type, variable_name, statement_code
+        ),
+    )
     return f"Upserted {statement_type} {variable_name} in {rt.rel(path)}"
 
 
 @tool
-def add_import(filepath: str, import_statement: str, config: RunnableConfig) -> str:
-    """Add a top-level import/package, keeping import groups sorted. No-op if already imported."""
+def add_import(
+    filepath: str, import_statement: str, config: RunnableConfig
+) -> str:
+    """Add a top-level import/package, keeping import groups sorted.
+
+    No-op if already imported.
+    """
     rt = runtime_from_config(config)
     path, source = _read(rt, filepath)
     updated = rt.driver.add_import(source, import_statement)
@@ -178,8 +249,14 @@ def add_import(filepath: str, import_statement: str, config: RunnableConfig) -> 
 
 
 @tool
-def write_whole_file(filepath: str, content: str, config: RunnableConfig) -> str:
-    """Write a whole file. Allowed only for new files, tests, configs and Markdown (incl. Mermaid docs)."""
+def write_whole_file(
+    filepath: str, content: str, config: RunnableConfig
+) -> str:
+    """Write a whole file.
+
+    Allowed only for new files, tests, configs and Markdown (incl. Mermaid
+    docs).
+    """
     rt = runtime_from_config(config)
     path = rt.resolve(filepath)
     rel = rt.rel(path)
@@ -188,7 +265,8 @@ def write_whole_file(filepath: str, content: str, config: RunnableConfig) -> str
     free = path.suffix in _FREE_WRITE_SUFFIXES or rt.driver.is_test_file(rel)
     if path.exists() and not free:
         raise WriteRestrictedError(
-            f"{rel} is an existing source file; use replace_ast_node/insert_ast_node/upsert_module_statement"
+            f"{rel} is an existing source file; use "
+            "replace_ast_node/insert_ast_node/upsert_module_statement"
         )
     if rt.driver.handles(rel):
         rt.driver.check_syntax(content, rel)
@@ -222,14 +300,28 @@ class Role(StrEnum):
     TECH_WRITER = "tech_writer"
 
 
-_MUTATORS = ("replace_ast_node", "insert_ast_node", "upsert_module_statement", "add_import")
+_MUTATORS = (
+    "replace_ast_node",
+    "insert_ast_node",
+    "upsert_module_statement",
+    "add_import",
+)
 
 TOOL_ACCESS: dict[Role, frozenset[str]] = {
     Role.ARCHITECT: frozenset(ALL_TOOLS),
-    Role.PHASE_RED: frozenset({"read_file", "search_codebase", "inspect_ast_exports", "write_whole_file"}),
+    Role.PHASE_RED: frozenset(
+        {
+            "read_file",
+            "search_codebase",
+            "inspect_ast_exports",
+            "write_whole_file",
+        }
+    ),
     Role.PHASE_GREEN: frozenset(ALL_TOOLS),
     Role.SYNTAX_RECOVERY: frozenset({"read_file", *_MUTATORS}),
-    Role.RECONCILIATION: frozenset({"read_file", "search_codebase", "inspect_ast_exports", *_MUTATORS}),
+    Role.RECONCILIATION: frozenset(
+        {"read_file", "search_codebase", "inspect_ast_exports", *_MUTATORS}
+    ),
     Role.TECH_WRITER: frozenset({"read_file", "write_whole_file"}),
 }
 

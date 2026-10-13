@@ -1,4 +1,4 @@
-"""JSONL audit logs: `master.jsonl` plus one `{agent_name}_{task_id}.jsonl` per task branch agent."""
+"""JSONL audit logs: `master.jsonl` and one `{agent_name}_{task_id}.jsonl`."""
 
 from __future__ import annotations
 
@@ -29,13 +29,22 @@ class AuditLog:
 
     def task_path(self, agent_name: str, task_id: str) -> Path:
         validate_identifier(agent_name, "agent name")
-        return self.session_dir / f"{agent_name}_{validate_identifier(task_id, 'task id')}.jsonl"
+        return (
+            self.session_dir
+            / f"{agent_name}_{validate_identifier(task_id, 'task id')}.jsonl"
+        )
 
     def master(self, event: str, **fields: Any) -> None:
         self._append(self.master_path, event, fields)
 
-    def task(self, agent_name: str, task_id: str, event: str, **fields: Any) -> None:
-        self._append(self.task_path(agent_name, task_id), event, {"task_id": task_id, **fields})
+    def task(
+        self, agent_name: str, task_id: str, event: str, **fields: Any
+    ) -> None:
+        self._append(
+            self.task_path(agent_name, task_id),
+            event,
+            {"task_id": task_id, **fields},
+        )
 
     def _append(self, path: Path, event: str, fields: dict[str, Any]) -> None:
         record = {"ts": utcnow(), "event": event, **fields}

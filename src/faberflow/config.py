@@ -6,15 +6,30 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+)
 
-from faberflow.drivers import DEFAULT_LANGUAGE, LANGUAGES, PythonDriver, driver_class
+from faberflow.drivers import (
+    DEFAULT_LANGUAGE,
+    LANGUAGES,
+    PythonDriver,
+    driver_class,
+)
 from faberflow.paths import ProjectPaths
 
 
 def _known_language(value: str) -> str:
     if value not in LANGUAGES:
-        raise ValueError(f"unsupported language {value!r}; expected one of {sorted(LANGUAGES)}")
+        raise ValueError(
+            f"unsupported language {value!r}; "
+            f"expected one of {sorted(LANGUAGES)}"
+        )
     return value
 
 
@@ -31,10 +46,12 @@ class _Strict(BaseModel):
 
 class LanguageConfig(_Strict):
     name: LanguageName = DEFAULT_LANGUAGE
-    # `{targets}` expands to the test files/packages under test; omit it to always run the full suite.
+    # `{targets}` expands to the test files/packages under test; omit it to
+    # always run the full suite.
     test_command: str = PythonDriver.default_test_command
     formatter: list[str] | None = Field(
-        default=None, description="Override formatter argv (reads stdin, writes stdout)."
+        default=None,
+        description="Override formatter argv (reads stdin, writes stdout).",
     )
     test_timeout_seconds: int = Field(default=600, ge=1)
 
@@ -74,9 +91,9 @@ class SandboxConfig(_Strict):
     name: str = Field(default="faberflow", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
     base: str = "ubuntu@26.04"
     sdks: list[str] = Field(default_factory=lambda: ["uv"])
-    apt_packages: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.+-]*$")]] = Field(
-        default_factory=lambda: ["git", "ripgrep"]
-    )
+    apt_packages: list[
+        Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.+-]*$")]
+    ] = Field(default_factory=lambda: ["git", "ripgrep"])
     mounts: list[MountSpec] = Field(default_factory=list)
 
 
@@ -90,11 +107,15 @@ class FaberflowConfig(_Strict):
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 
 
-def default_config(language: LanguageName, project_name: str) -> FaberflowConfig:
+def default_config(
+    language: LanguageName, project_name: str
+) -> FaberflowConfig:
     driver = driver_class(language)
     return FaberflowConfig(
         project_name=project_name,
-        language=LanguageConfig(name=language, test_command=driver.default_test_command),
+        language=LanguageConfig(
+            name=language, test_command=driver.default_test_command
+        ),
         sandbox=SandboxConfig(sdks=list(driver.default_sdks)),
     )
 

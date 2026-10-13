@@ -1,6 +1,6 @@
 # Faberflow
 
-Deterministic, local-first, config-driven SDLC pipeline. Faberflow plans a feature with LLM agents,
+Deterministic, config-driven SDLC pipeline. Faberflow plans a feature with LLM agents,
 pre-stubs shared interfaces, runs a strict TDD loop per task in isolated git worktrees (max 3 in
 parallel), reconciles the results through an AST-aware structural merge, and keeps docs in sync —
 all orchestrated by LangGraph with SQLite checkpoints inside a Canonical Workshop sandbox.

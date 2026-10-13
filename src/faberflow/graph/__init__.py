@@ -24,7 +24,9 @@ class Graphs:
     task: CompiledStateGraph
 
 
-def build_graphs(rt: Runtime, checkpointer: BaseCheckpointSaver | None) -> Graphs:
+def build_graphs(
+    rt: Runtime, checkpointer: BaseCheckpointSaver | None
+) -> Graphs:
     task = build_task_graph(rt, checkpointer)
     return Graphs(master=build_master_graph(rt, task, checkpointer), task=task)
 

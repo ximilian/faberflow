@@ -27,22 +27,34 @@ MAX_CACHED_FILE_CHARS = 12_000
 
 
 def task_brief(task: TechnicalTask, contracts: list[InterfaceContract]) -> str:
-    relevant = [c for c in contracts if c.module_path in task.mutates_modules] or contracts
+    relevant = [
+        c for c in contracts if c.module_path in task.mutates_modules
+    ] or contracts
     return (
         f"## Task `{task.task_id}`: {task.title}\n\n{task.description}\n\n"
         f"Owned modules (mutates_modules): {', '.join(task.mutates_modules)}\n"
         f"Test files: {', '.join(task.test_files)}\n\n"
-        "### Acceptance criteria\n" + "\n".join(f"- {c}" for c in task.acceptance_criteria) + "\n\n"
-        "### Signatures\n" + "\n".join(f"- `{s}`" for s in task.signatures) + "\n\n"
-        "### Mock behaviours\n" + "\n".join(f"- {m}" for m in task.mock_behaviors) + "\n\n"
+        "### Acceptance criteria\n"
+        + "\n".join(f"- {c}" for c in task.acceptance_criteria)
+        + "\n\n"
+        "### Signatures\n"
+        + "\n".join(f"- `{s}`" for s in task.signatures)
+        + "\n\n"
+        "### Mock behaviours\n"
+        + "\n".join(f"- {m}" for m in task.mock_behaviors)
+        + "\n\n"
         "### Interface contracts (pre-stubbed)\n"
-        + "\n".join(f"- `{c.module_path}` :: `{c.symbol}` — {c.description}" for c in relevant)
+        + "\n".join(
+            f"- `{c.module_path}` :: `{c.symbol}` — {c.description}"
+            for c in relevant
+        )
     )
 
 
 def context_brief(context: ProjectContext) -> str:
     return (
-        f"Language: {context.language}\n\n## README\n{context.readme[:4000]}\n\n"
+        f"Language: {context.language}\n\n"
+        f"## README\n{context.readme[:4000]}\n\n"
         f"## Architecture\n{context.architecture_doc[:6000]}\n\n"
         "## Files\n" + "\n".join(context.file_tree[:300])
     )
@@ -50,7 +62,10 @@ def context_brief(context: ProjectContext) -> str:
 
 class AgentSuite(Protocol):
     def business_analyst(
-        self, objective: str, context: ProjectContext, audit: AuditHook | None = None
+        self,
+        objective: str,
+        context: ProjectContext,
+        audit: AuditHook | None = None,
     ) -> Requirements: ...
 
     def software_architect(
@@ -93,11 +108,18 @@ class AgentSuite(Protocol):
     ) -> AgentRun[AgentReport]: ...
 
     def phase_refactor(
-        self, task: TechnicalTask, config: RunnableConfig, audit: AuditHook | None = None
+        self,
+        task: TechnicalTask,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
     ) -> AgentRun[AgentReport]: ...
 
     def reconciliation(
-        self, tasks: list[TechnicalTask], test_output: str, config: RunnableConfig, audit: AuditHook | None = None
+        self,
+        tasks: list[TechnicalTask],
+        test_output: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
     ) -> AgentRun[AgentReport]: ...
 
     def technical_writer(
@@ -110,13 +132,21 @@ class AgentSuite(Protocol):
 
 
 class LLMAgentSuite:
-    def __init__(self, llm: BaseChatModel, prompts: PromptLibrary, llm_config: LLMConfig, limits: LimitsConfig) -> None:
+    def __init__(
+        self,
+        llm: BaseChatModel,
+        prompts: PromptLibrary,
+        llm_config: LLMConfig,
+        limits: LimitsConfig,
+    ) -> None:
         self.llm = llm
         self.prompts = prompts
         self.llm_config = llm_config
         self.limits = limits
 
-    def _agent(self, prompt: str, role: Role | None, audit: AuditHook | None) -> ToolCallingAgent:
+    def _agent(
+        self, prompt: str, role: Role | None, audit: AuditHook | None
+    ) -> ToolCallingAgent:
         return ToolCallingAgent(
             self.llm,
             name=prompt,
@@ -133,9 +163,19 @@ class LLMAgentSuite:
             raise RuntimeError(f"{agent} returned no structured output")
         return run.output
 
-    def business_analyst(self, objective: str, context: ProjectContext, audit: AuditHook | None = None) -> Requirements:
+    def business_analyst(
+        self,
+        objective: str,
+        context: ProjectContext,
+        audit: AuditHook | None = None,
+    ) -> Requirements:
         agent = self._agent("business_analyst", None, audit)
-        run = agent.run(f"# Objective\n{objective}\n\n# Project context\n{context_brief(context)}", {}, Requirements)
+        run = agent.run(
+            f"# Objective\n{objective}\n\n"
+            f"# Project context\n{context_brief(context)}",
+            {},
+            Requirements,
+        )
         return self._require(run, "business_analyst")
 
     def software_architect(
@@ -148,12 +188,18 @@ class LLMAgentSuite:
         audit: AuditHook | None = None,
     ) -> ArchitecturePlan:
         instruction = (
-            f"# Objective\n{objective}\n\n# Requirements\n{requirements.model_dump_json(indent=2)}\n\n"
+            f"# Objective\n{objective}\n\n"
+            f"# Requirements\n{requirements.model_dump_json(indent=2)}\n\n"
             f"# Project context\n{context_brief(context)}"
         )
         if feedback:
-            instruction += f"\n\n# Reviewer feedback on the previous plan (address all points)\n{feedback}"
-        run = self._agent("software_architect", Role.ARCHITECT, audit).run(instruction, config, ArchitecturePlan)
+            instruction += (
+                "\n\n# Reviewer feedback on the previous plan "
+                f"(address all points)\n{feedback}"
+            )
+        run = self._agent("software_architect", Role.ARCHITECT, audit).run(
+            instruction, config, ArchitecturePlan
+        )
         return self._require(run, "software_architect")
 
     def phase_red(
@@ -167,7 +213,9 @@ class LLMAgentSuite:
         instruction = task_brief(task, contracts)
         if feedback:
             instruction += f"\n\n## Previous attempt was REJECTED\n{feedback}"
-        return self._agent("phase_red", Role.PHASE_RED, audit).run(instruction, config, AgentReport)
+        return self._agent("phase_red", Role.PHASE_RED, audit).run(
+            instruction, config, AgentReport
+        )
 
     def phase_green(
         self,
@@ -180,10 +228,16 @@ class LLMAgentSuite:
     ) -> AgentRun[AgentReport]:
         instruction = task_brief(task, contracts)
         for path, content in file_cache.items():
-            instruction += f"\n\n### `{path}`\n```\n{content[:MAX_CACHED_FILE_CHARS]}\n```"
+            instruction += (
+                f"\n\n### `{path}`\n```\n{content[:MAX_CACHED_FILE_CHARS]}\n```"
+            )
         if feedback:
-            instruction += f"\n\n## Latest test failure (filtered)\n```\n{feedback}\n```"
-        return self._agent("phase_green", Role.PHASE_GREEN, audit).run(instruction, config, AgentReport)
+            instruction += (
+                f"\n\n## Latest test failure (filtered)\n```\n{feedback}\n```"
+            )
+        return self._agent("phase_green", Role.PHASE_GREEN, audit).run(
+            instruction, config, AgentReport
+        )
 
     def syntax_recovery(
         self,
@@ -195,25 +249,42 @@ class LLMAgentSuite:
         audit: AuditHook | None = None,
     ) -> AgentRun[AgentReport]:
         instruction = (
-            f"{task_brief(task, [])}\n\n## Parser error (attempt {attempt}/{max_attempts})\n"
+            f"{task_brief(task, [])}\n\n"
+            f"## Parser error (attempt {attempt}/{max_attempts})\n"
             f"File: `{issue.filepath}`\n```\n{issue.message}\n```"
         )
-        return self._agent("syntax_recovery", Role.SYNTAX_RECOVERY, audit).run(instruction, config, AgentReport)
+        return self._agent("syntax_recovery", Role.SYNTAX_RECOVERY, audit).run(
+            instruction, config, AgentReport
+        )
 
     def phase_refactor(
-        self, task: TechnicalTask, config: RunnableConfig, audit: AuditHook | None = None
+        self,
+        task: TechnicalTask,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
     ) -> AgentRun[AgentReport]:
-        return self._agent("phase_refactor", Role.PHASE_GREEN, audit).run(task_brief(task, []), config, AgentReport)
+        return self._agent("phase_refactor", Role.PHASE_GREEN, audit).run(
+            task_brief(task, []), config, AgentReport
+        )
 
     def reconciliation(
-        self, tasks: list[TechnicalTask], test_output: str, config: RunnableConfig, audit: AuditHook | None = None
+        self,
+        tasks: list[TechnicalTask],
+        test_output: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
     ) -> AgentRun[AgentReport]:
         instruction = (
             "## Merged tasks\n"
-            + "\n".join(f"- `{t.task_id}`: {t.title} ({', '.join(t.mutates_modules)})" for t in tasks)
+            + "\n".join(
+                f"- `{t.task_id}`: {t.title} ({', '.join(t.mutates_modules)})"
+                for t in tasks
+            )
             + f"\n\n## Failing unit tests (filtered)\n```\n{test_output}\n```"
         )
-        return self._agent("reconciliation", Role.RECONCILIATION, audit).run(instruction, config, AgentReport)
+        return self._agent("reconciliation", Role.RECONCILIATION, audit).run(
+            instruction, config, AgentReport
+        )
 
     def technical_writer(
         self,
@@ -224,11 +295,26 @@ class LLMAgentSuite:
     ) -> AgentRun[AgentReport]:
         summary = {
             "overview": plan.overview,
-            "tasks": [{"id": t.task_id, "title": t.title, "modules": t.mutates_modules} for t in plan.tasks],
+            "tasks": [
+                {
+                    "id": t.task_id,
+                    "title": t.title,
+                    "modules": t.mutates_modules,
+                }
+                for t in plan.tasks
+            ],
             "contracts": [
-                {"module": c.module_path, "symbol": c.symbol, "description": c.description} for c in plan.contracts
+                {
+                    "module": c.module_path,
+                    "symbol": c.symbol,
+                    "description": c.description,
+                }
+                for c in plan.contracts
             ],
             "requirements": requirements.model_dump() if requirements else None,
         }
-        instruction = f"## Integrated change\n```json\n{json.dumps(summary, indent=2)}\n```"
-        return self._agent("technical_writer", Role.TECH_WRITER, audit).run(instruction, config, AgentReport)
+        payload = json.dumps(summary, indent=2)
+        instruction = f"## Integrated change\n```json\n{payload}\n```"
+        return self._agent("technical_writer", Role.TECH_WRITER, audit).run(
+            instruction, config, AgentReport
+        )

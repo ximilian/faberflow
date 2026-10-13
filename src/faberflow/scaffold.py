@@ -1,4 +1,4 @@
-"""`faberflow init`: scaffold project configuration, docs and prompt templates."""
+"""`faberflow init`: scaffold project configuration, docs and prompts."""
 
 from __future__ import annotations
 
@@ -24,7 +24,9 @@ class ScaffoldReport:
     skipped: list[Path] = field(default_factory=list)
 
 
-def _write(path: Path, content: str, force: bool, report: ScaffoldReport) -> None:
+def _write(
+    path: Path, content: str, force: bool, report: ScaffoldReport
+) -> None:
     if path.exists() and not force:
         report.skipped.append(path)
         return
@@ -35,7 +37,9 @@ def _write(path: Path, content: str, force: bool, report: ScaffoldReport) -> Non
 
 def _ensure_gitignore(root: Path, report: ScaffoldReport) -> None:
     path = root / ".gitignore"
-    existing = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    existing = (
+        path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    )
     missing = [entry for entry in GITIGNORE_ENTRIES if entry not in existing]
     if not missing:
         return
@@ -49,19 +53,35 @@ def _ensure_gitignore(root: Path, report: ScaffoldReport) -> None:
 
 
 def scaffold(
-    paths: ProjectPaths, language: LanguageName, *, project_name: str | None = None, force: bool = False
+    paths: ProjectPaths,
+    language: LanguageName,
+    *,
+    project_name: str | None = None,
+    force: bool = False,
 ) -> ScaffoldReport:
     report = ScaffoldReport()
     name = project_name or paths.root.name
     config = default_config(language, name)
     _write(paths.config_file, dump_config(config), force, report)
-    _write(paths.style_file, packaged_template("project_style.md"), force, report)
-    _write(paths.architecture_doc, packaged_template("architecture.md"), force, report)
+    _write(
+        paths.style_file, packaged_template("project_style.md"), force, report
+    )
+    _write(
+        paths.architecture_doc,
+        packaged_template("architecture.md"),
+        force,
+        report,
+    )
     readme = Template(packaged_template("README.md")).safe_substitute(
         project_name=name, sandbox_name=config.sandbox.name
     )
     _write(paths.readme, readme, force, report)
     for prompt in PROMPT_NAMES:
-        _write(paths.prompts_dir / f"{prompt}.md", packaged_template(f"prompts/{prompt}.md"), force, report)
+        _write(
+            paths.prompts_dir / f"{prompt}.md",
+            packaged_template(f"prompts/{prompt}.md"),
+            force,
+            report,
+        )
     _ensure_gitignore(paths.root, report)
     return report

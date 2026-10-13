@@ -20,7 +20,13 @@ from faberflow.drivers.base import (
 )
 from faberflow.drivers.test_profiles import PythonTestProfile
 
-_STATEMENT_TYPES = {"constant", "variable", "assignment", "type_alias", "export"}
+_STATEMENT_TYPES = {
+    "constant",
+    "variable",
+    "assignment",
+    "type_alias",
+    "export",
+}
 _LONG_STATEMENT = 400
 
 
@@ -53,7 +59,9 @@ def _assigned_names(stmt: cst.CSTNode) -> set[str]:
             for target in small.targets:
                 if isinstance(target.target, cst.Name):
                     names.add(target.target.value)
-        elif isinstance(small, (cst.AnnAssign, cst.AugAssign)) and isinstance(small.target, cst.Name):
+        elif isinstance(small, (cst.AnnAssign, cst.AugAssign)) and isinstance(
+            small.target, cst.Name
+        ):
             names.add(small.target.value)
         elif type(small).__name__ == "TypeAlias":
             names.add(small.name.value)  # type: ignore[attr-defined]
@@ -71,7 +79,9 @@ def _is_docstring(stmt: cst.CSTNode) -> bool:
         isinstance(stmt, cst.SimpleStatementLine)
         and len(stmt.body) == 1
         and isinstance(stmt.body[0], cst.Expr)
-        and isinstance(stmt.body[0].value, (cst.SimpleString, cst.ConcatenatedString))
+        and isinstance(
+            stmt.body[0].value, (cst.SimpleString, cst.ConcatenatedString)
+        )
     )
 
 
@@ -79,7 +89,9 @@ def _is_placeholder(stmt: cst.CSTNode) -> bool:
     if not isinstance(stmt, cst.SimpleStatementLine) or len(stmt.body) != 1:
         return False
     small = stmt.body[0]
-    return isinstance(small, cst.Pass) or (isinstance(small, cst.Expr) and isinstance(small.value, cst.Ellipsis))
+    return isinstance(small, cst.Pass) or (
+        isinstance(small, cst.Expr) and isinstance(small.value, cst.Ellipsis)
+    )
 
 
 def _index_of(body: list[cst.BaseStatement], name: str) -> int:
@@ -90,9 +102,11 @@ def _index_of(body: list[cst.BaseStatement], name: str) -> int:
 
 
 def _header_end(body: list[cst.BaseStatement]) -> int:
-    """Index after the module docstring, imports and leading simple statements."""
+    """Index after the module docstring, imports and leading simple stmts."""
     index = 0
-    while index < len(body) and isinstance(body[index], cst.SimpleStatementLine):
+    while index < len(body) and isinstance(
+        body[index], cst.SimpleStatementLine
+    ):
         index += 1
     return index
 
@@ -107,8 +121,12 @@ def _import_insert_index(body: list[cst.BaseStatement]) -> int:
     return 1 if body and _is_docstring(body[0]) else 0
 
 
-def _same_from_module(module: cst.Module, a: cst.ImportFrom, b: cst.ImportFrom) -> bool:
-    if isinstance(a.names, cst.ImportStar) or isinstance(b.names, cst.ImportStar):
+def _same_from_module(
+    module: cst.Module, a: cst.ImportFrom, b: cst.ImportFrom
+) -> bool:
+    if isinstance(a.names, cst.ImportStar) or isinstance(
+        b.names, cst.ImportStar
+    ):
         return False
     if len(a.relative) != len(b.relative):
         return False
@@ -121,12 +139,18 @@ def _with_blank_lines(stmt: cst.BaseStatement, count: int) -> cst.BaseStatement:
     if not isinstance(stmt, (cst.FunctionDef, cst.ClassDef)):
         return stmt
     comments = [line for line in stmt.leading_lines if line.comment is not None]
-    return stmt.with_changes(leading_lines=[cst.EmptyLine(indent=False)] * count + comments)
+    return stmt.with_changes(
+        leading_lines=[cst.EmptyLine(indent=False)] * count + comments
+    )
 
 
 def _stub_body(body: cst.BaseSuite) -> cst.IndentedBlock:
     statements: list[cst.BaseStatement] = []
-    if isinstance(body, cst.IndentedBlock) and body.body and _is_docstring(body.body[0]):
+    if (
+        isinstance(body, cst.IndentedBlock)
+        and body.body
+        and _is_docstring(body.body[0])
+    ):
         statements.append(body.body[0])
     statements.append(cst.SimpleStatementLine([cst.Expr(cst.Ellipsis())]))
     return cst.IndentedBlock(body=statements)
@@ -147,17 +171,28 @@ class PythonDriver(LanguageDriver):
         if not name.endswith(".py"):
             return False
         in_test_dir = any(part in ("tests", "test") for part in path.parts[:-1])
-        return in_test_dir or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+        return (
+            in_test_dir
+            or name.startswith("test_")
+            or name.endswith("_test.py")
+            or name == "conftest.py"
+        )
 
     def check_syntax(self, source: str, filepath: str) -> None:
         try:
             ast.parse(source, filename=filepath)
         except SyntaxError as exc:
-            location = f"line {exc.lineno}, column {exc.offset}" if exc.lineno else "unknown location"
-            raise ASTParseError(filepath, f"{exc.msg} ({location}): {(exc.text or '').strip()}") from exc
+            location = (
+                f"line {exc.lineno}, column {exc.offset}"
+                if exc.lineno
+                else "unknown location"
+            )
+            raise ASTParseError(
+                filepath, f"{exc.msg} ({location}): {(exc.text or '').strip()}"
+            ) from exc
         _parse(source, filepath)
 
-    # ------------------------------------------------------------------ inspection
+    # ------------------------------------------------------------- inspection
 
     def inspect_exports(self, source: str, filepath: str) -> str:
         module = _parse(source, filepath)
@@ -175,7 +210,9 @@ class PythonDriver(LanguageDriver):
 
     def _class_outline(self, node: cst.ClassDef) -> cst.ClassDef:
         members: list[cst.BaseStatement] = []
-        inner = node.body.body if isinstance(node.body, cst.IndentedBlock) else []
+        inner = (
+            node.body.body if isinstance(node.body, cst.IndentedBlock) else []
+        )
         for index, stmt in enumerate(inner):
             if (index == 0 and _is_docstring(stmt)) or _assigned_names(stmt):
                 members.append(stmt)
@@ -188,11 +225,16 @@ class PythonDriver(LanguageDriver):
         return node.with_changes(body=cst.IndentedBlock(body=members))
 
     @staticmethod
-    def _shorten(module: cst.Module, stmt: cst.BaseStatement) -> cst.BaseStatement:
+    def _shorten(
+        module: cst.Module, stmt: cst.BaseStatement
+    ) -> cst.BaseStatement:
         if len(module.code_for_node(stmt)) <= _LONG_STATEMENT:
             return stmt
         name = sorted(_assigned_names(stmt))[0]
-        return cst.parse_statement(f"{name} = ...  # value elided ({len(module.code_for_node(stmt))} chars)\n")
+        size = len(module.code_for_node(stmt))
+        return cst.parse_statement(
+            f"{name} = ...  # value elided ({size} chars)\n"
+        )
 
     def has_symbol(self, source: str, symbol: str) -> bool:
         module = _parse(source, "<source>")
@@ -202,43 +244,77 @@ class PythonDriver(LanguageDriver):
             if index < 0:
                 return False
             cls = module.body[index]
-            inner = list(cls.body.body) if isinstance(cls.body, cst.IndentedBlock) else []
-            return _index_of(inner, name) >= 0 or any(name in _assigned_names(s) for s in inner)
-        return _index_of(list(module.body), name) >= 0 or any(name in _assigned_names(s) for s in module.body)
+            inner = (
+                list(cls.body.body)
+                if isinstance(cls.body, cst.IndentedBlock)
+                else []
+            )
+            return _index_of(inner, name) >= 0 or any(
+                name in _assigned_names(s) for s in inner
+            )
+        return _index_of(list(module.body), name) >= 0 or any(
+            name in _assigned_names(s) for s in module.body
+        )
 
-    # ------------------------------------------------------------------ mutation
+    # -------------------------------------------------------------- mutation
 
-    def _locate_class(self, module: cst.Module, name: str) -> tuple[int, cst.ClassDef]:
+    def _locate_class(
+        self, module: cst.Module, name: str
+    ) -> tuple[int, cst.ClassDef]:
         index = _index_of(list(module.body), name)
         if index < 0 or not isinstance(module.body[index], cst.ClassDef):
-            raise SymbolNotFoundError(f"class {name!r} not found at module level")
+            raise SymbolNotFoundError(
+                f"class {name!r} not found at module level"
+            )
         return index, module.body[index]  # type: ignore[return-value]
 
-    def replace_node(self, source: str, target: str, new_code: str, parent_class: str | None) -> str:
+    def replace_node(
+        self, source: str, target: str, new_code: str, parent_class: str | None
+    ) -> str:
         if parent_class is None and "." in target:
             parent_class, target = target.rsplit(".", 1)
         module = _parse(source, "<source>")
         replacement = _parse_snippet(new_code, "new_code")
         if len(replacement) != 1 or _def_name(replacement[0]) is None:
-            raise ValueError("new_code must contain exactly one function or class definition")
+            raise ValueError(
+                "new_code must contain exactly one function or class definition"
+            )
         new_node = replacement[0]
         body = list(module.body)
         if parent_class:
             cls_index, cls = self._locate_class(module, parent_class)
-            inner = list(cls.body.body) if isinstance(cls.body, cst.IndentedBlock) else []
+            inner = (
+                list(cls.body.body)
+                if isinstance(cls.body, cst.IndentedBlock)
+                else []
+            )
             index = _index_of(inner, target)
             if index < 0:
                 raise SymbolNotFoundError(f"{parent_class}.{target} not found")
-            inner[index] = new_node.with_changes(leading_lines=inner[index].leading_lines)
-            body[cls_index] = cls.with_changes(body=cst.IndentedBlock(body=inner))
+            inner[index] = new_node.with_changes(
+                leading_lines=inner[index].leading_lines
+            )
+            body[cls_index] = cls.with_changes(
+                body=cst.IndentedBlock(body=inner)
+            )
         else:
             index = _index_of(body, target)
             if index < 0:
-                raise SymbolNotFoundError(f"{target!r} not found at module level")
-            body[index] = new_node.with_changes(leading_lines=body[index].leading_lines)
+                raise SymbolNotFoundError(
+                    f"{target!r} not found at module level"
+                )
+            body[index] = new_node.with_changes(
+                leading_lines=body[index].leading_lines
+            )
         return module.with_changes(body=body).code
 
-    def insert_node(self, source: str, target_class: str | None, new_code: str, position: str = "append") -> str:
+    def insert_node(
+        self,
+        source: str,
+        target_class: str | None,
+        new_code: str,
+        position: str = "append",
+    ) -> str:
         kind, anchor = parse_position(position)
         module = _parse(source, "<source>")
         new_nodes = _parse_snippet(new_code, "new_code")
@@ -246,32 +322,58 @@ class PythonDriver(LanguageDriver):
 
         if target_class:
             cls_index, cls = self._locate_class(module, target_class)
-            inner = list(cls.body.body) if isinstance(cls.body, cst.IndentedBlock) else []
+            inner = (
+                list(cls.body.body)
+                if isinstance(cls.body, cst.IndentedBlock)
+                else []
+            )
             if len(inner) == 1 and _is_placeholder(inner[0]):
                 inner = []
             self._reject_duplicates(inner, new_nodes, target_class)
             start = 1 if inner and _is_docstring(inner[0]) else 0
             index = self._insertion_index(inner, kind, anchor, prepend_at=start)
-            prepared = [_with_blank_lines(n, 1 if index + i > 0 else 0) for i, n in enumerate(new_nodes)]
+            prepared = [
+                _with_blank_lines(n, 1 if index + i > 0 else 0)
+                for i, n in enumerate(new_nodes)
+            ]
             inner[index:index] = prepared
-            body[cls_index] = cls.with_changes(body=cst.IndentedBlock(body=inner))
+            body[cls_index] = cls.with_changes(
+                body=cst.IndentedBlock(body=inner)
+            )
         else:
             self._reject_duplicates(body, new_nodes, "module")
-            index = self._insertion_index(body, kind, anchor, prepend_at=_header_end(body))
-            prepared = [_with_blank_lines(n, 2 if index + i > 0 else 0) for i, n in enumerate(new_nodes)]
+            index = self._insertion_index(
+                body, kind, anchor, prepend_at=_header_end(body)
+            )
+            prepared = [
+                _with_blank_lines(n, 2 if index + i > 0 else 0)
+                for i, n in enumerate(new_nodes)
+            ]
             body[index:index] = prepared
         return module.with_changes(body=body).code
 
     @staticmethod
-    def _reject_duplicates(scope: list[cst.BaseStatement], new_nodes: list[cst.BaseStatement], where: str) -> None:
+    def _reject_duplicates(
+        scope: list[cst.BaseStatement],
+        new_nodes: list[cst.BaseStatement],
+        where: str,
+    ) -> None:
         existing = {_def_name(s) for s in scope} - {None}
         for node in new_nodes:
             name = _def_name(node)
             if name in existing:
-                raise DuplicateSymbolError(f"{name!r} already exists in {where}; use replace_ast_node instead")
+                raise DuplicateSymbolError(
+                    f"{name!r} already exists in {where}; "
+                    "use replace_ast_node instead"
+                )
 
     @staticmethod
-    def _insertion_index(scope: list[cst.BaseStatement], kind: str, anchor: str | None, prepend_at: int) -> int:
+    def _insertion_index(
+        scope: list[cst.BaseStatement],
+        kind: str,
+        anchor: str | None,
+        prepend_at: int,
+    ) -> int:
         if kind == "append":
             return len(scope)
         if kind == "prepend":
@@ -281,18 +383,33 @@ class PythonDriver(LanguageDriver):
             raise SymbolNotFoundError(f"anchor {anchor!r} not found")
         return index if kind == "before" else index + 1
 
-    def upsert_module_statement(self, source: str, statement_type: str, variable_name: str, statement_code: str) -> str:
+    def upsert_module_statement(
+        self,
+        source: str,
+        statement_type: str,
+        variable_name: str,
+        statement_code: str,
+    ) -> str:
         if statement_type not in _STATEMENT_TYPES:
-            raise ValueError(f"statement_type must be one of {sorted(_STATEMENT_TYPES)}")
+            raise ValueError(
+                f"statement_type must be one of {sorted(_STATEMENT_TYPES)}"
+            )
         module = _parse(source, "<source>")
         new_nodes = _parse_snippet(statement_code, "statement_code")
-        if len(new_nodes) != 1 or variable_name not in _assigned_names(new_nodes[0]):
-            raise ValueError(f"statement_code must be a single statement assigning {variable_name!r}")
+        if len(new_nodes) != 1 or variable_name not in _assigned_names(
+            new_nodes[0]
+        ):
+            raise ValueError(
+                f"statement_code must be a single statement "
+                f"assigning {variable_name!r}"
+            )
         new_node = new_nodes[0]
         body = list(module.body)
         for index, stmt in enumerate(body):
             if variable_name in _assigned_names(stmt):
-                body[index] = new_node.with_changes(leading_lines=stmt.leading_lines)
+                body[index] = new_node.with_changes(
+                    leading_lines=stmt.leading_lines
+                )
                 return module.with_changes(body=body).code
         body.insert(_header_end(body), new_node)
         return module.with_changes(body=body).code
@@ -300,44 +417,77 @@ class PythonDriver(LanguageDriver):
     def add_import(self, source: str, import_statement: str) -> str:
         module = _parse(source, "<source>")
         nodes = _parse_snippet(import_statement, "import_statement")
-        if len(nodes) != 1 or not _is_import(nodes[0]) or len(nodes[0].body) != 1:  # type: ignore[attr-defined]
-            raise ValueError("import_statement must be a single `import x` or `from x import y` statement")
+        if (
+            len(nodes) != 1
+            or not _is_import(nodes[0])
+            or len(nodes[0].body) != 1
+        ):  # type: ignore[attr-defined]
+            raise ValueError(
+                "import_statement must be a single `import x` or "
+                "`from x import y` statement"
+            )
         new_stmt: cst.SimpleStatementLine = nodes[0]  # type: ignore[assignment]
         new_import = new_stmt.body[0]
         body = list(module.body)
         header = _header_end(body)
 
-        if isinstance(new_import, cst.ImportFrom) and not isinstance(new_import.names, cst.ImportStar):
+        if isinstance(new_import, cst.ImportFrom) and not isinstance(
+            new_import.names, cst.ImportStar
+        ):
             wanted = list(new_import.names)
             for index, stmt in enumerate(body[:header]):
                 if not _is_import(stmt) or len(stmt.body) != 1:  # type: ignore[attr-defined]
                     continue
                 existing = stmt.body[0]  # type: ignore[attr-defined]
-                if not isinstance(existing, cst.ImportFrom) or not _same_from_module(module, existing, new_import):
+                if not isinstance(
+                    existing, cst.ImportFrom
+                ) or not _same_from_module(module, existing, new_import):
                     continue
-                present = {module.code_for_node(a).strip(" ,") for a in existing.names}
-                missing = [a for a in wanted if module.code_for_node(a).strip(" ,") not in present]
+                present = {
+                    module.code_for_node(a).strip(" ,") for a in existing.names
+                }
+                missing = [
+                    a
+                    for a in wanted
+                    if module.code_for_node(a).strip(" ,") not in present
+                ]
                 if not missing:
                     return source
-                names = [a.with_changes(comma=cst.MaybeSentinel.DEFAULT) for a in (*existing.names, *missing)]
-                merged = existing.with_changes(names=names, lpar=None, rpar=None)
+                names = [
+                    a.with_changes(comma=cst.MaybeSentinel.DEFAULT)
+                    for a in (*existing.names, *missing)
+                ]
+                merged = existing.with_changes(
+                    names=names, lpar=None, rpar=None
+                )
                 body[index] = stmt.with_changes(body=[merged])
                 return module.with_changes(body=body).code
         else:
             normalized = module.code_for_node(new_stmt).strip()
-            if any(module.code_for_node(s).strip() == normalized for s in body[:header] if _is_import(s)):
+            if any(
+                module.code_for_node(s).strip() == normalized
+                for s in body[:header]
+                if _is_import(s)
+            ):
                 return source
 
         body.insert(_import_insert_index(body), new_stmt)
         return module.with_changes(body=body).code
 
-    # ------------------------------------------------------------------ structural merge
+    # ----------------------------------------------------- structural merge
 
     def units(self, source: str, filepath: str) -> list[Unit]:
         module = _parse(source, filepath)
         units: list[Unit] = []
         if module.header:
-            units.append(Unit("header", "".join(module.code_for_node(line) for line in module.header)))
+            units.append(
+                Unit(
+                    "header",
+                    "".join(
+                        module.code_for_node(line) for line in module.header
+                    ),
+                )
+            )
         seen: dict[str, int] = {}
         for index, stmt in enumerate(module.body):
             code = module.code_for_node(stmt)
@@ -350,27 +500,58 @@ class PythonDriver(LanguageDriver):
             elif names := _assigned_names(stmt):
                 key = "assign:" + ",".join(sorted(names))
             else:
-                key = "stmt:" + hashlib.sha1(code.strip().encode()).hexdigest()[:12]
+                key = (
+                    "stmt:"
+                    + hashlib.sha1(code.strip().encode()).hexdigest()[:12]
+                )
             seen[key] = seen.get(key, 0) + 1
-            units.append(Unit(key if seen[key] == 1 else f"{key}#{seen[key]}", code))
+            units.append(
+                Unit(key if seen[key] == 1 else f"{key}#{seen[key]}", code)
+            )
         if module.footer:
-            units.append(Unit("footer", "".join(module.code_for_node(line) for line in module.footer)))
+            units.append(
+                Unit(
+                    "footer",
+                    "".join(
+                        module.code_for_node(line) for line in module.footer
+                    ),
+                )
+            )
         return units
 
     def render_units(self, units: list[Unit]) -> str:
-        return "".join(u.code if u.code.endswith("\n") else u.code + "\n" for u in units)
+        return "".join(
+            u.code if u.code.endswith("\n") else u.code + "\n" for u in units
+        )
 
-    # ------------------------------------------------------------------ tooling
+    # ---------------------------------------------------------------- tooling
 
-    def format(self, source: str, filepath: str, cwd: Path | None = None) -> str:
+    def format(
+        self, source: str, filepath: str, cwd: Path | None = None
+    ) -> str:
         if self.formatter_override:
             return run_formatter(self.formatter_override, source, cwd)
         sorted_source = run_formatter(
-            ["ruff", "check", "--select", "I", "--fix", "--exit-zero", "--quiet", "--stdin-filename", filepath, "-"],
+            [
+                "ruff",
+                "check",
+                "--select",
+                "I",
+                "--fix",
+                "--exit-zero",
+                "--quiet",
+                "--stdin-filename",
+                filepath,
+                "-",
+            ],
             source,
             cwd,
         )
-        return run_formatter(["ruff", "format", "--quiet", "--stdin-filename", filepath, "-"], sorted_source, cwd)
+        return run_formatter(
+            ["ruff", "format", "--quiet", "--stdin-filename", filepath, "-"],
+            sorted_source,
+            cwd,
+        )
 
     def test_targets(self, files: list[str]) -> list[str]:
         return sorted({f for f in files if f.endswith(".py")})

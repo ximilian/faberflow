@@ -12,9 +12,16 @@ from faberflow.drivers.base import (
 )
 from faberflow.drivers.go_driver import GoDriver
 from faberflow.drivers.python_driver import PythonDriver
-from faberflow.drivers.test_profiles import GoTestProfile, PythonTestProfile, TestProfile
+from faberflow.drivers.test_profiles import (
+    GoTestProfile,
+    PythonTestProfile,
+    TestProfile,
+)
 
-_DRIVERS: dict[str, type[LanguageDriver]] = {"python": PythonDriver, "go": GoDriver}
+_DRIVERS: dict[str, type[LanguageDriver]] = {
+    "python": PythonDriver,
+    "go": GoDriver,
+}
 LANGUAGES: tuple[str, ...] = tuple(_DRIVERS)
 DEFAULT_LANGUAGE = "python"
 
@@ -23,10 +30,15 @@ def driver_class(language: str) -> type[LanguageDriver]:
     try:
         return _DRIVERS[language]
     except KeyError:
-        raise ValueError(f"unsupported language {language!r}; expected one of {sorted(_DRIVERS)}") from None
+        raise ValueError(
+            f"unsupported language {language!r}; "
+            f"expected one of {sorted(_DRIVERS)}"
+        ) from None
 
 
-def get_driver(language: str, formatter: list[str] | None = None) -> LanguageDriver:
+def get_driver(
+    language: str, formatter: list[str] | None = None
+) -> LanguageDriver:
     return driver_class(language)(formatter)
 
 

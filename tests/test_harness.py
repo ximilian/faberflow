@@ -8,7 +8,11 @@ import pytest
 from faberflow.drivers import GoTestProfile, PythonTestProfile
 from faberflow.harness import TestRunner, build_command, evaluate_red
 from faberflow.state import TestOutcome, TestResult
-from faberflow.traceback_filter import estimate_tokens, filter_test_output, truncate_to_budget
+from faberflow.traceback_filter import (
+    estimate_tokens,
+    filter_test_output,
+    truncate_to_budget,
+)
 
 PY = PythonTestProfile()
 GO = GoTestProfile()
@@ -28,7 +32,9 @@ FAILED tests/test_add.py::test_add - assert 0 == 5
 """
 
 PY_NOT_IMPL = "FAILED tests/test_add.py::test_add - NotImplementedError\n1 failed in 0.01s\n"
-PY_MIXED = "FAILED t.py::a - assert 1 == 2\nFAILED t.py::b - TypeError: bad operand\n"
+PY_MIXED = (
+    "FAILED t.py::a - assert 1 == 2\nFAILED t.py::b - TypeError: bad operand\n"
+)
 PY_COLLECT = "ERROR collecting tests/test_add.py\nE   ModuleNotFoundError: No module named 'calc.add'\n"
 PY_NAME = "FAILED t.py::a - NameError: name 'add' is not defined\n"
 
@@ -61,7 +67,9 @@ GO_BUILD = """# example.com/calc [example.com/calc.test]
 ./add_test.go:8:9: undefined: Add
 FAIL\texample.com/calc [build failed]
 """
-GO_PANIC_STUB = "--- FAIL: TestAdd (0.00s)\npanic: not implemented [recovered]\n"
+GO_PANIC_STUB = (
+    "--- FAIL: TestAdd (0.00s)\npanic: not implemented [recovered]\n"
+)
 GO_PANIC = "--- FAIL: TestAdd (0.00s)\npanic: runtime error: index out of range [recovered]\n"
 
 
@@ -93,19 +101,34 @@ def test_classify_go(code: int, output: str, expected: TestOutcome) -> None:
     ],
 )
 def test_red_protocol(outcome: TestOutcome, accepted: bool) -> None:
-    result = TestResult(command=["x"], exit_code=0 if outcome is TestOutcome.PASSED else 1, outcome=outcome, output="")
+    result = TestResult(
+        command=["x"],
+        exit_code=0 if outcome is TestOutcome.PASSED else 1,
+        outcome=outcome,
+        output="",
+    )
     assert evaluate_red(result).accepted is accepted
 
 
 def test_build_command_expands_targets_without_shell() -> None:
-    assert build_command("pytest -q {targets}", ["a b.py", "c.py"]) == ["pytest", "-q", "a b.py", "c.py"]
+    assert build_command("pytest -q {targets}", ["a b.py", "c.py"]) == [
+        "pytest",
+        "-q",
+        "a b.py",
+        "c.py",
+    ]
     assert build_command("go test {targets}", []) == ["go", "test"]
     assert build_command("make test", ["ignored"]) == ["make", "test"]
 
 
 def test_runner_executes_real_pytest(tmp_path: Path) -> None:
     (tmp_path / "test_x.py").write_text("def test_x():\n    assert 1 == 2\n")
-    runner = TestRunner(PY, f"{sys.executable} -m pytest -q -p no:cacheprovider {{targets}}", 120, 1500)
+    runner = TestRunner(
+        PY,
+        f"{sys.executable} -m pytest -q -p no:cacheprovider {{targets}}",
+        120,
+        1500,
+    )
     result = runner.run(tmp_path, ["test_x.py"])
     assert result.outcome is TestOutcome.ASSERTION_FAILURE
     assert "assert 1 == 2" in result.output
@@ -113,7 +136,9 @@ def test_runner_executes_real_pytest(tmp_path: Path) -> None:
 
 
 def test_runner_timeout_and_missing_binary(tmp_path: Path) -> None:
-    slow = TestRunner(PY, f"{sys.executable} -c 'import time; time.sleep(5)'", 1, 1500)
+    slow = TestRunner(
+        PY, f"{sys.executable} -c 'import time; time.sleep(5)'", 1, 1500
+    )
     assert slow.run(tmp_path, []).outcome is TestOutcome.TIMEOUT
     missing = TestRunner(PY, "definitely-not-a-binary-xyz", 5, 1500)
     assert missing.run(tmp_path, []).exit_code == 127
@@ -137,9 +162,16 @@ def test_traceback_filter_strips_library_frames() -> None:
 
 
 def test_go_filter_strips_runtime_frames() -> None:
-    raw = GO_ASSERT + "\t/usr/local/go/src/testing/testing.go:1595 +0x10\nunrelated line\n"
+    raw = (
+        GO_ASSERT
+        + "\t/usr/local/go/src/testing/testing.go:1595 +0x10\nunrelated line\n"
+    )
     out = filter_test_output(raw, GO)
-    assert "add_test.go:8" in out and "/usr/local/go" not in out and "unrelated" not in out
+    assert (
+        "add_test.go:8" in out
+        and "/usr/local/go" not in out
+        and "unrelated" not in out
+    )
 
 
 def test_budget_is_enforced() -> None:

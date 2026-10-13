@@ -19,7 +19,9 @@ PROMPT_NAMES = (
 
 
 def packaged_template(relative: str) -> str:
-    return (resources.files("faberflow") / "templates" / relative).read_text(encoding="utf-8")
+    return (resources.files("faberflow") / "templates" / relative).read_text(
+        encoding="utf-8"
+    )
 
 
 class PromptLibrary:

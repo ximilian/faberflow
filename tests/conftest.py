@@ -29,11 +29,15 @@ PYTEST_COMMAND = f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovide
 
 
 def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout
 
 
 @pytest.fixture(autouse=True)
-def _allow_state_anywhere(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _allow_state_anywhere(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("FABERFLOW_ALLOW_SHARED_STATE", "1")
     monkeypatch.setenv("XDG_CACHE_HOME", str(Path.home() / ".cache"))
 
@@ -112,11 +116,15 @@ class FakeSuite:
         self.fix_syntax = True
         self.register_in_registry = True
 
-    def business_analyst(self, objective: str, context: ProjectContext, audit=None) -> Requirements:
+    def business_analyst(
+        self, objective: str, context: ProjectContext, audit=None
+    ) -> Requirements:
         self.calls.append(("business_analyst", ""))
         return Requirements(summary=objective, acceptance_criteria=["ops work"])
 
-    def software_architect(self, objective, context, requirements, feedback, config, audit=None) -> ArchitecturePlan:
+    def software_architect(
+        self, objective, context, requirements, feedback, config, audit=None
+    ) -> ArchitecturePlan:
         self.calls.append(("software_architect", feedback))
         return ArchitecturePlan(
             overview="Split into one task per operation.",
@@ -128,20 +136,35 @@ class FakeSuite:
         self.calls.append(("phase_red", task.task_id))
         op = task.task_id.removeprefix("t-")
         mode = self.red_mode.get(task.task_id, "valid")
-        body = "assert True" if mode == "passing" else f"assert {op}(2, 3) == {EXPECTED[op]}"
-        content = f"from calc.{op} import {op}\n\n\ndef test_{op}():\n    {body}\n"
-        invoke_tool("write_whole_file", config, filepath=task.test_files[0], content=content)
+        body = (
+            "assert True"
+            if mode == "passing"
+            else f"assert {op}(2, 3) == {EXPECTED[op]}"
+        )
+        content = (
+            f"from calc.{op} import {op}\n\n\ndef test_{op}():\n    {body}\n"
+        )
+        invoke_tool(
+            "write_whole_file",
+            config,
+            filepath=task.test_files[0],
+            content=content,
+        )
         if audit:
             audit("tool_call", {"tool": "write_whole_file"})
         return report("tests written")
 
-    def phase_green(self, task, contracts, file_cache, feedback, config, audit=None):
+    def phase_green(
+        self, task, contracts, file_cache, feedback, config, audit=None
+    ):
         self.calls.append(("phase_green", task.task_id))
         op = task.task_id.removeprefix("t-")
         worktree = Path(config["configurable"]["worktree_path"])
         if self.break_syntax.get(task.task_id, 0) > 0:
             self.break_syntax[task.task_id] -= 1
-            (worktree / f"calc/{op}.py").write_text(f"def {op}(a, b) -> int:\n    return (a\n")
+            (worktree / f"calc/{op}.py").write_text(
+                f"def {op}(a, b) -> int:\n    return (a\n"
+            )
             return report("broke syntax")
         if self.green_failures.get(task.task_id, 0) > 0:
             self.green_failures[task.task_id] -= 1
@@ -166,8 +189,18 @@ class FakeSuite:
                 )
         return report("implemented")
 
-    def syntax_recovery(self, task, issue: SyntaxIssue, attempt, max_attempts, config, audit=None):
-        self.calls.append(("syntax_recovery", f"{task.task_id}:{attempt}:{issue.filepath}"))
+    def syntax_recovery(
+        self,
+        task,
+        issue: SyntaxIssue,
+        attempt,
+        max_attempts,
+        config,
+        audit=None,
+    ):
+        self.calls.append(
+            ("syntax_recovery", f"{task.task_id}:{attempt}:{issue.filepath}")
+        )
         if self.fix_syntax:
             op = task.task_id.removeprefix("t-")
             worktree = Path(config["configurable"]["worktree_path"])
@@ -181,7 +214,9 @@ class FakeSuite:
         return report("nothing to refactor")
 
     def reconciliation(self, tasks, test_output, config, audit=None):
-        self.calls.append(("reconciliation", ",".join(t.task_id for t in tasks)))
+        self.calls.append(
+            ("reconciliation", ",".join(t.task_id for t in tasks))
+        )
         return report("reconciled")
 
     def technical_writer(self, plan, requirements, config, audit=None):
@@ -203,7 +238,9 @@ def fake_suite() -> FakeSuite:
 @pytest.fixture
 def tool_config_for() -> Callable[[Path], RunnableConfig]:
     def build(root: Path, language: str = "python") -> RunnableConfig:
-        return {"configurable": {"worktree_path": str(root), "language": language}}
+        return {
+            "configurable": {"worktree_path": str(root), "language": language}
+        }
 
     return build
 

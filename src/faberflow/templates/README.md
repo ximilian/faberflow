@@ -8,7 +8,7 @@ Describe how to run the project.
 
 ## Development
 
-This project is developed with Faberflow, a local-first TDD agent pipeline.
+This project is developed with Faberflow, a config-driven TDD agent pipeline.
 
 ```bash
 faberflow bootstrap          # on the host

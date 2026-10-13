@@ -8,29 +8,43 @@ from faberflow.drivers.test_profiles.base import TestProfile
 from faberflow.state import TestOutcome
 
 _GO_COMPILE = re.compile(
-    r"\[build failed\]|\[setup failed\]|^#\s|cannot find package|no required module provides|undefined: |"
-    r"syntax error|expected declaration|imported and not used|declared and not used|cannot use ",
+    r"\[build failed\]|\[setup failed\]|^#\s|cannot find package|"
+    r"no required module provides|undefined: |"
+    r"syntax error|expected declaration|imported and not used|"
+    r"declared and not used|cannot use ",
     re.MULTILINE,
 )
 
 
 class GoTestProfile(TestProfile):
     keep = re.compile(
-        r"^(?:\s*--- FAIL|FAIL\b|panic:|# |\s*[\w./-]+_test\.go:\d+|\s*[\w./-]+\.go:\d+:\d+:|\s+Error Trace:|"
-        r"\s+Error:|\s+Test:|\s+Messages:|\s+expected|\s+actual|\s+[\w./-]+\.go:\d+ \+0x|goroutine \d+ \[)"
+        r"^(?:\s*--- FAIL|FAIL\b|panic:|# |\s*[\w./-]+_test\.go:\d+|"
+        r"\s*[\w./-]+\.go:\d+:\d+:|\s+Error Trace:|"
+        r"\s+Error:|\s+Test:|\s+Messages:|\s+expected|\s+actual|"
+        r"\s+[\w./-]+\.go:\d+ \+0x|goroutine \d+ \[)"
     )
-    noise = re.compile(r"/usr/local/go/|/usr/lib/go|/go/pkg/mod/|runtime/|testing/testing\.go")
+    noise = re.compile(
+        r"/usr/local/go/|/usr/lib/go|/go/pkg/mod/|runtime/|testing/testing\.go"
+    )
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:
             has_ok = re.search(r"^ok\s", output, re.MULTILINE)
-            return TestOutcome.PASSED if has_ok or "no test files" not in output else TestOutcome.NO_TESTS
+            return (
+                TestOutcome.PASSED
+                if has_ok or "no test files" not in output
+                else TestOutcome.NO_TESTS
+            )
         if _GO_COMPILE.search(output):
             return TestOutcome.COMPILATION_ERROR
         panic = re.search(r"^panic: (.*)$", output, re.MULTILINE)
         if panic:
             not_impl = "not implemented" in panic.group(1).lower()
-            return TestOutcome.NOT_IMPLEMENTED if not_impl else TestOutcome.RUNTIME_ERROR
+            return (
+                TestOutcome.NOT_IMPLEMENTED
+                if not_impl
+                else TestOutcome.RUNTIME_ERROR
+            )
         if "--- FAIL" in output:
             return TestOutcome.ASSERTION_FAILURE
         return TestOutcome.RUNTIME_ERROR

@@ -11,13 +11,20 @@ from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.docs import extract_mermaid, render_document
 from faberflow.paths import ProjectPaths
-from faberflow.workshop import WorkshopClient, WorkshopError, bootstrap, preflight_orphan_check
+from faberflow.workshop import (
+    WorkshopClient,
+    WorkshopError,
+    bootstrap,
+    preflight_orphan_check,
+)
 from tests.conftest import git
 
 runner = CliRunner()
 
 
-def test_init_scaffolds_everything(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_init_scaffolds_everything(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(git_repo)
     result = runner.invoke(app, ["init", "--name", "demo"])
     assert result.exit_code == 0, result.output
@@ -28,23 +35,33 @@ def test_init_scaffolds_everything(git_repo: Path, monkeypatch: pytest.MonkeyPat
     assert "# demo" in paths.readme.read_text()
     assert len(list(paths.prompts_dir.glob("*.md"))) == 8
     gitignore = (git_repo / ".gitignore").read_text()
-    assert ".faberflow/state.db*" in gitignore and ".faberflow/worktrees/" in gitignore
+    assert (
+        ".faberflow/state.db*" in gitignore
+        and ".faberflow/worktrees/" in gitignore
+    )
 
     again = runner.invoke(app, ["init"])
     assert "exists" in again.output
     assert (git_repo / ".gitignore").read_text() == gitignore
 
 
-def test_init_detects_go(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_init_detects_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "go.mod").write_text("module x\n")
     monkeypatch.chdir(tmp_path)
     assert runner.invoke(app, ["init"]).exit_code == 0
     config = load_config(ProjectPaths(tmp_path))
-    assert config.language.name == "go" and "go test" in config.language.test_command
+    assert (
+        config.language.name == "go"
+        and "go test" in config.language.test_command
+    )
     assert "go" in config.sandbox.sdks
 
 
-def test_status_without_session_fails_cleanly(project: ProjectPaths, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_status_without_session_fails_cleanly(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(project.root)
     result = runner.invoke(app, ["status"])
     assert result.exit_code == 1 and "no session" in result.output
@@ -54,7 +71,9 @@ def test_status_without_session_fails_cleanly(project: ProjectPaths, monkeypatch
     assert result.exit_code == 1 and "Invalid session id" in result.output
 
 
-def test_docs_command_renders_mermaid(project: ProjectPaths, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_docs_command_renders_mermaid(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(project.root)
     result = runner.invoke(app, ["docs"])
     assert result.exit_code == 0, result.output
@@ -80,7 +99,9 @@ class FakeWorkshop(WorkshopClient):
     def available(self) -> bool:
         return True
 
-    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, *args: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
         self.commands.append(args)
         stdout = ""
         if args[0] == "info":
@@ -88,7 +109,9 @@ class FakeWorkshop(WorkshopClient):
                 return subprocess.CompletedProcess(args, 1, "", "not found")
             stdout = f"name: faberflow\nstatus: {self._status}\n"
         if args[0] == "exec" and "printf" in args[-1]:
-            target = self.sandbox_home / ".local/state/faberflow" / self.project.name
+            target = (
+                self.sandbox_home / ".local/state/faberflow" / self.project.name
+            )
             stdout = str(target)
         return subprocess.CompletedProcess(args, 0, stdout, "")
 
@@ -99,14 +122,21 @@ def test_bootstrap_launches_and_links_state(project: ProjectPaths) -> None:
     bootstrap(project, load_config(project), messages.append, client)
     verbs = [c[0] for c in client.commands]
     assert verbs == ["init", "info", "launch", "exec", "exec"]
-    assert client.commands[0][:4] == ("init", "faberflow", "--base", "ubuntu@26.04")
+    assert client.commands[0][:4] == (
+        "init",
+        "faberflow",
+        "--base",
+        "ubuntu@26.04",
+    )
     assert "--uid" in client.commands[3] and "apt-get" in client.commands[3][-1]
     assert project.state_db.is_symlink()
     assert str(project.state_db.readlink()).startswith(str(client.sandbox_home))
     assert any("no orphaned worktrees" in m for m in messages)
 
     (project.root / ".workshop").mkdir(exist_ok=True)
-    (project.root / ".workshop" / "faberflow.yaml").write_text("name: faberflow\n")
+    (project.root / ".workshop" / "faberflow.yaml").write_text(
+        "name: faberflow\n"
+    )
     client2 = FakeWorkshop(project.root, status="Stopped")
     bootstrap(project, load_config(project), messages.append, client2)
     assert [c[0] for c in client2.commands] == ["info", "start", "exec", "exec"]
@@ -125,7 +155,15 @@ def test_bootstrap_requires_workshop(project: ProjectPaths) -> None:
 def test_preflight_orphan_check_is_read_only(project: ProjectPaths) -> None:
     stray = project.worktrees_dir / "s1" / "t1"
     stray.mkdir(parents=True)
-    git(project.root, "worktree", "add", "-q", "-b", "ff/x", str(project.worktrees_dir / "s1" / "t2"))
+    git(
+        project.root,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "ff/x",
+        str(project.worktrees_dir / "s1" / "t2"),
+    )
     meta = project.root / ".git" / "worktrees" / "ghost"
     meta.mkdir()
     (meta / "gitdir").write_text("/project/.faberflow/worktrees/s9/gone/.git\n")
@@ -135,10 +173,16 @@ def test_preflight_orphan_check_is_read_only(project: ProjectPaths) -> None:
     assert meta.exists()
 
 
-def test_status_gc_and_reset_commands(project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_status_gc_and_reset_commands(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from faberflow.graph import Runtime, build_graphs
     from faberflow.persistence import open_checkpointer
-    from faberflow.session import apply_gate_decision, continue_master, start_master
+    from faberflow.session import (
+        apply_gate_decision,
+        continue_master,
+        start_master,
+    )
     from faberflow.state import HumanDecision
 
     fake_suite.green_failures["t-mul"] = 10
@@ -147,14 +191,20 @@ def test_status_gc_and_reset_commands(project: ProjectPaths, fake_suite, monkeyp
     with open_checkpointer(project.state_db) as saver:
         graphs = build_graphs(Runtime(project, config, fake_suite), saver)
         start_master(graphs, "cli-s", "objective")
-        apply_gate_decision(graphs, "cli-s", "task_approval", HumanDecision(action="approve"))
+        apply_gate_decision(
+            graphs, "cli-s", "task_approval", HumanDecision(action="approve")
+        )
         continue_master(graphs, "cli-s")
     project.write_current_session("cli-s")
     monkeypatch.chdir(project.root)
 
     result = runner.invoke(app, ["status"])
     assert result.exit_code == 0, result.output
-    assert "gate_blocked_tasks" in result.output and "blocked" in result.output and "completed" in result.output
+    assert (
+        "gate_blocked_tasks" in result.output
+        and "blocked" in result.output
+        and "completed" in result.output
+    )
 
     result = runner.invoke(app, ["gc", "--yes"])
     assert result.exit_code == 0, result.output
@@ -175,7 +225,9 @@ class _Answer:
         return self.value
 
 
-def _scripted_questionary(monkeypatch: pytest.MonkeyPatch, picks: dict[str, object]) -> list[str]:
+def _scripted_questionary(
+    monkeypatch: pytest.MonkeyPatch, picks: dict[str, object]
+) -> list[str]:
     asked: list[str] = []
 
     def select(message: str, choices: list, **_: object) -> _Answer:
@@ -186,14 +238,21 @@ def _scripted_questionary(monkeypatch: pytest.MonkeyPatch, picks: dict[str, obje
         raise AssertionError(f"unexpected prompt {message!r}")
 
     monkeypatch.setattr("faberflow.cli.questionary.select", select)
-    monkeypatch.setattr("faberflow.cli.questionary.text", lambda message, **_: _Answer("be precise"))
+    monkeypatch.setattr(
+        "faberflow.cli.questionary.text",
+        lambda message, **_: _Answer("be precise"),
+    )
     return asked
 
 
-def test_run_command_end_to_end(project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_command_end_to_end(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(project.root)
     monkeypatch.setattr("faberflow.cli.build_llm", lambda cfg: None)
-    monkeypatch.setattr("faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite)
+    monkeypatch.setattr(
+        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
     fake_suite.green_failures["t-mul"] = 10
     asked = _scripted_questionary(
         monkeypatch,
@@ -205,7 +264,9 @@ def test_run_command_end_to_end(project: ProjectPaths, fake_suite, monkeypatch: 
         },
     )
 
-    result = runner.invoke(app, ["run", "-s", "cli-run", "-o", "Add operations"])
+    result = runner.invoke(
+        app, ["run", "-s", "cli-run", "-o", "Add operations"]
+    )
     assert result.exit_code == 0, result.output
     assert "faberflow run --resume" in result.output
     assert project.read_current_session() == "cli-run"

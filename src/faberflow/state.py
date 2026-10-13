@@ -8,13 +8,21 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from langchain_core.messages import AnyMessage
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from faberflow.paths import validate_identifier
 from faberflow.sanitize import compact_messages
 
 
-def merge_dicts[K, V](left: dict[K, V] | None, right: dict[K, V] | None) -> dict[K, V]:
+def merge_dicts[K, V](
+    left: dict[K, V] | None, right: dict[K, V] | None
+) -> dict[K, V]:
     return {**(left or {}), **(right or {})}
 
 
@@ -24,8 +32,15 @@ def utcnow() -> str:
 
 def normalize_repo_path(value: str) -> str:
     path = PurePosixPath(value.replace("\\", "/"))
-    if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] == ".git":
-        raise ValueError(f"path must be relative to the repository root: {value!r}")
+    if (
+        path.is_absolute()
+        or ".." in path.parts
+        or not path.parts
+        or path.parts[0] == ".git"
+    ):
+        raise ValueError(
+            f"path must be relative to the repository root: {value!r}"
+        )
     return path.as_posix().removeprefix("./")
 
 
@@ -33,7 +48,7 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-# --------------------------------------------------------------------------- agent outputs
+# ---------------------------------------------------------- agent outputs
 
 
 class Requirements(_Model):
@@ -44,9 +59,17 @@ class Requirements(_Model):
 
 
 class InterfaceContract(_Model):
-    module_path: str = Field(description="Repository-relative source file owning the symbol.")
-    symbol: str = Field(description="Function/class/struct name; `Type.method` for methods.")
-    stub_code: str = Field(description="Compilable stub source; bodies raise NotImplementedError / panic.")
+    module_path: str = Field(
+        description="Repository-relative source file owning the symbol."
+    )
+    symbol: str = Field(
+        description="Function/class/struct name; `Type.method` for methods."
+    )
+    stub_code: str = Field(
+        description=(
+            "Compilable stub source; bodies raise NotImplementedError / panic."
+        )
+    )
     description: str = ""
     mock_behavior: str = ""
 
@@ -60,7 +83,9 @@ class TechnicalTask(_Model):
     task_id: str
     title: str
     description: str
-    mutates_modules: list[str] = Field(min_length=1, description="Module ownership lock.")
+    mutates_modules: list[str] = Field(
+        min_length=1, description="Module ownership lock."
+    )
     test_files: list[str] = Field(min_length=1)
     acceptance_criteria: list[str] = Field(default_factory=list)
     signatures: list[str] = Field(default_factory=list)
@@ -114,7 +139,7 @@ class ProjectContext(_Model):
     file_tree: list[str] = Field(default_factory=list)
 
 
-# --------------------------------------------------------------------------- execution artifacts
+# ----------------------------------------------------- execution artifacts
 
 
 class TestOutcome(StrEnum):
@@ -135,7 +160,9 @@ class TestResult(_Model):
     command: list[str]
     exit_code: int
     outcome: TestOutcome
-    output: str = Field(description="Traceback-filtered output, capped to the token budget.")
+    output: str = Field(
+        description="Traceback-filtered output, capped to the token budget."
+    )
     duration_seconds: float = 0.0
 
     @property
@@ -177,7 +204,7 @@ class MergeConflict(_Model):
     details: str = ""
 
 
-# --------------------------------------------------------------------------- graph states
+# ---------------------------------------------------------- graph states
 
 
 class TDDPhase(StrEnum):
@@ -197,8 +224,12 @@ class TDDTaskState(_Model):
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""
 
-    messages: Annotated[list[AnyMessage], compact_messages] = Field(default_factory=list)
-    file_cache: Annotated[dict[str, str], merge_dicts] = Field(default_factory=dict)
+    messages: Annotated[list[AnyMessage], compact_messages] = Field(
+        default_factory=list
+    )
+    file_cache: Annotated[dict[str, str], merge_dicts] = Field(
+        default_factory=dict
+    )
     latest_test_result: TestResult | None = None
     feedback: str = ""
 
@@ -246,7 +277,9 @@ class MasterState(_Model):
     setup_commit: str = ""
 
     task_approval: HumanDecision | None = None
-    tasks: Annotated[dict[str, TaskRecord], merge_dicts] = Field(default_factory=dict)
+    tasks: Annotated[dict[str, TaskRecord], merge_dicts] = Field(
+        default_factory=dict
+    )
 
     integration_branch: str = ""
     integration_path: str = ""
@@ -279,4 +312,9 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     TaskDispatch,
     MasterState,
 )
-ENUM_TYPES: tuple[type[StrEnum], ...] = (TestOutcome, TaskStatus, TDDPhase, MasterPhase)
+ENUM_TYPES: tuple[type[StrEnum], ...] = (
+    TestOutcome,
+    TaskStatus,
+    TDDPhase,
+    MasterPhase,
+)

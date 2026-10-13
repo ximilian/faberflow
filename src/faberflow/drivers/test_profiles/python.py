@@ -13,13 +13,18 @@ _PY_COMPILE = re.compile(
     r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|NameError)\b|"
     r"has no attribute|cannot import name"
 )
-_PY_COLLECTION = re.compile(r"ERROR collecting|ImportError while importing|errors? during collection")
+_PY_COLLECTION = re.compile(
+    r"ERROR collecting|ImportError while importing|errors? during collection"
+)
 
 
 def _classify_python_message(message: str) -> TestOutcome:
     if _PY_COMPILE.search(message):
         return TestOutcome.COMPILATION_ERROR
-    if message.startswith(("assert", "AssertionError", "Failed:")) or "AssertionError" in message:
+    if (
+        message.startswith(("assert", "AssertionError", "Failed:"))
+        or "AssertionError" in message
+    ):
         return TestOutcome.ASSERTION_FAILURE
     if "NotImplementedError" in message:
         return TestOutcome.NOT_IMPLEMENTED
@@ -40,10 +45,14 @@ def _aggregate(outcomes: list[TestOutcome]) -> TestOutcome:
 
 class PythonTestProfile(TestProfile):
     keep = re.compile(
-        r"^(?:E\s{2,}|>\s|_{3,}|={3,}|FAILED |ERROR |[\w./-]+\.py:\d+:|ImportError|ModuleNotFoundError|"
-        r"SyntaxError|IndentationError|\s+File \"|\w+Error:|\w+Exception:|Traceback|.*short test summary)"
+        r"^(?:E\s{2,}|>\s|_{3,}|={3,}|FAILED |ERROR |[\w./-]+\.py:\d+:|"
+        r"ImportError|ModuleNotFoundError|"
+        r"SyntaxError|IndentationError|\s+File \"|\w+Error:|\w+Exception:|"
+        r"Traceback|.*short test summary)"
     )
-    noise = re.compile(r"site-packages|dist-packages|/lib/python\d|<frozen |_pytest/|pluggy/")
+    noise = re.compile(
+        r"site-packages|dist-packages|/lib/python\d|<frozen |_pytest/|pluggy/"
+    )
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:
@@ -53,7 +62,11 @@ class PythonTestProfile(TestProfile):
         if exit_code in (2, 3, 4) or _PY_COLLECTION.search(output):
             return TestOutcome.COMPILATION_ERROR
         summaries = _PY_SUMMARY.findall(output)
-        messages = [msg for _, _, msg in summaries if msg] or _PY_E_LINE.findall(output)
+        messages = [
+            msg for _, _, msg in summaries if msg
+        ] or _PY_E_LINE.findall(output)
         if not messages:
             return TestOutcome.RUNTIME_ERROR
-        return _aggregate([_classify_python_message(m.strip()) for m in messages])
+        return _aggregate(
+            [_classify_python_message(m.strip()) for m in messages]
+        )
