@@ -520,3 +520,87 @@ def test_final_verification_rejects_test_side_effects(
     assert git(integration, "rev-parse", "HEAD") == head
     assert _calls(fake_suite, "technical_writer") == 1
     assert _state(graphs).verified_commit == head.strip()
+
+
+def test_interrupted_writer_requires_explicit_retry(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    original = fake_suite.technical_writer
+
+    def flaky_writer(plan, requirements, config, audit=None):
+        run = original(plan, requirements, config, audit)
+        if _calls(fake_suite, "technical_writer") == 1:
+            raise TimeoutError("provider timed out")
+        return run
+
+    fake_suite.technical_writer = flaky_writer  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    assert tuple(master_snapshot(graphs, SESSION).next) == (
+        GATE_MERGE_CONFLICT,
+    )
+    paused = _state(graphs)
+    assert paused.recovery is not None
+    assert paused.recovery.kind is RecoveryKind.UNCERTAIN_OPERATION
+    assert paused.recovery.resume_node == "technical_writer"
+    assert paused.merge_conflict is not None
+    assert "TimeoutError" in paused.merge_conflict.details
+    integration = Path(paused.integration_path)
+    assert (integration / "docs/architecture.md").is_file()  # edits kept
+
+    assert _resume_conflict(graphs) == (GATE_MERGE_CONFLICT,)
+    assert _calls(fake_suite, "technical_writer") == 1
+    apply_gate_decision(
+        graphs, SESSION, "conflict_decision", HumanDecision(action="retry")
+    )
+    assert tuple(continue_master(graphs, SESSION).next) == (GATE_INTEGRATION,)
+    assert _calls(fake_suite, "technical_writer") == 2
+
+
+@pytest.mark.parametrize("node", ["business_analyst", "software_architect"])
+def test_completed_planning_calls_are_not_repeated_on_replay(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+    node: str,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    original = AuditLog.master
+
+    def crash_after(self, event, **fields):
+        if event == "node_end" and fields.get("node") == node:
+            raise OSError("crash before the checkpoint")
+        return original(self, event, **fields)
+
+    monkeypatch.setattr(AuditLog, "master", crash_after)
+    with pytest.raises(OSError):
+        start_master(graphs, SESSION, "objective")
+    monkeypatch.setattr(AuditLog, "master", original)
+    snapshot = continue_master(graphs, SESSION)
+    assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
+    assert _calls(fake_suite, node) == 1
+    assert _state(graphs).plan is not None
+
+
+def test_failed_read_only_planning_call_reruns_on_continue(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    original = fake_suite.business_analyst
+
+    def flaky_analyst(objective, context, audit=None):
+        requirements = original(objective, context, audit)
+        if _calls(fake_suite, "business_analyst") == 1:
+            raise TimeoutError("provider timed out")
+        return requirements
+
+    fake_suite.business_analyst = flaky_analyst  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError):
+        start_master(graphs, SESSION, "objective")
+    snapshot = continue_master(graphs, SESSION)
+    assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
+    assert _calls(fake_suite, "business_analyst") == 2

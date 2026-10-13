@@ -33,12 +33,16 @@ from faberflow.paths import (
 from faberflow.policy import AccessPolicy, plan_errors
 from faberflow.scheduler import select_wave
 from faberflow.state import (
+    ArchitecturePlan,
+    MasterAgentNode,
     MasterPhase,
     MasterRecovery,
     MasterState,
     MasterVerifyNode,
     MergeConflict,
     ProjectContext,
+    RecoveryKind,
+    Requirements,
     TaskDispatch,
     TaskRecord,
     TaskStatus,
@@ -89,6 +93,25 @@ def integration_pause(
             task_id=task_id, files=list(guarded.changes.paths), details=reason
         ),
         "recovery": MasterRecovery(kind=kind, resume_node=node),
+        "route": GATE_MERGE_CONFLICT,
+    }
+
+
+def uncertain_pause(
+    state: MasterState,
+    node: MasterAgentNode,
+    exc: operations.UncertainOperation,
+) -> dict[str, Any]:
+    return {
+        "merge_conflict": MergeConflict(
+            task_id=state.current_merge, details=str(exc)
+        ),
+        "recovery": MasterRecovery(
+            kind=RecoveryKind.UNCERTAIN_OPERATION,
+            resume_node=node,
+            operation=exc.operation,
+            attempt=exc.attempt,
+        ),
         "route": GATE_MERGE_CONFLICT,
     }
 
@@ -201,42 +224,64 @@ def build_master_graph(
         }
 
     def business_analyst(state: MasterState) -> dict[str, Any]:
-        assert state.context is not None
+        context = state.context
+        assert context is not None
+        _requirements, done = operations.run_once(
+            root,
+            master_operation(state, "business_analyst"),
+            lambda: rt.suite.business_analyst(
+                state.objective, context, hook(state, "business_analyst")
+            ),
+            lambda requirements: requirements.model_dump(mode="json"),
+            read_only=True,
+        )
         return {
-            "requirements": rt.suite.business_analyst(
-                state.objective, state.context, hook(state, "business_analyst")
-            )
+            "requirements": Requirements.model_validate(done),
+            "agent_runs": state.agent_runs + 1,
         }
 
     def software_architect(state: MasterState) -> dict[str, Any]:
-        assert state.context is not None and state.requirements is not None
-        feedback = state.plan_feedback
-        errors: list[str] = []
-        for _ in range(MAX_PLAN_ATTEMPTS):
-            plan = rt.suite.software_architect(
-                state.objective,
-                state.context,
-                state.requirements,
-                feedback,
-                rt.tool_config(root, AccessPolicy.read_only("architect")),
-                hook(state, "software_architect"),
+        context, requirements = state.context, state.requirements
+        assert context is not None and requirements is not None
+
+        def design() -> ArchitecturePlan:
+            feedback = state.plan_feedback
+            errors: list[str] = []
+            for _ in range(MAX_PLAN_ATTEMPTS):
+                plan = rt.suite.software_architect(
+                    state.objective,
+                    context,
+                    requirements,
+                    feedback,
+                    rt.tool_config(root, AccessPolicy.read_only("architect")),
+                    hook(state, "software_architect"),
+                )
+                errors = plan_errors(plan, rt.driver)
+                if not errors:
+                    return plan
+                listed = "\n".join(f"- {e}" for e in errors)
+                feedback = (
+                    f"{state.plan_feedback}\n\nThe previous plan was invalid:\n"
+                    f"{listed}"
+                ).strip()
+            raise PlanValidationError(
+                f"architect produced invalid plans {MAX_PLAN_ATTEMPTS} times:\n"
+                + "\n".join(errors)
             )
-            errors = plan_errors(plan, rt.driver)
-            if not errors:
-                return {
-                    "plan": plan,
-                    "task_approval": None,
-                    "phase": MasterPhase.AWAITING_APPROVAL,
-                }
-            listed = "\n".join(f"- {e}" for e in errors)
-            feedback = (
-                f"{state.plan_feedback}\n\nThe previous plan was invalid:\n"
-                f"{listed}"
-            ).strip()
-        raise PlanValidationError(
-            f"architect produced invalid plans {MAX_PLAN_ATTEMPTS} times:\n"
-            + "\n".join(errors)
+
+        _plan, done = operations.run_once(
+            root,
+            master_operation(state, "software_architect"),
+            design,
+            lambda plan: plan.model_dump(mode="json"),
+            read_only=True,
         )
+        return {
+            "plan": ArchitecturePlan.model_validate(done),
+            "task_approval": None,
+            "phase": MasterPhase.AWAITING_APPROVAL,
+            "agent_runs": state.agent_runs + 1,
+        }
 
     def phase_setup(state: MasterState) -> dict[str, Any]:
         """Commit approved stubs on the session's setup branch, exactly once.
@@ -538,21 +583,24 @@ def build_master_graph(
             {m for t in merged_tasks for m in t.mutates_modules},
         )
         operation = master_operation(state, "reconciliation")
-        operations.run_once(
-            wt,
-            operation,
-            lambda: rt.suite.reconciliation(
-                merged_tasks,
-                test_output,
-                rt.tool_config(wt, policy),
-                hook(
-                    state,
-                    "reconciliation",
-                    state.current_merge or "integration",
+        try:
+            operations.run_once(
+                wt,
+                operation,
+                lambda: rt.suite.reconciliation(
+                    merged_tasks,
+                    test_output,
+                    rt.tool_config(wt, policy),
+                    hook(
+                        state,
+                        "reconciliation",
+                        state.current_merge or "integration",
+                    ),
                 ),
-            ),
-            lambda _run: {},
-        )
+                lambda _run: {},
+            )
+        except operations.UncertainOperation as exc:
+            return uncertain_pause(state, "reconciliation_agent", exc)
         progress = {"agent_runs": state.agent_runs + 1}
         changed = git.changed_paths(wt)
         unexpected = policy.unexpected(changed)
@@ -594,14 +642,27 @@ def build_master_graph(
                 "route": END,
             }
         wt = Path(state.integration_path)
-        if state.recovery is not None:
+        recovery = state.recovery
+        if recovery is not None and (
+            recovery.kind is RecoveryKind.UNCERTAIN_OPERATION
+        ):
+            if decision.action != "retry":
+                return {"conflict_decision": None, "route": GATE_MERGE_CONFLICT}
+            operations.authorize_retry(wt, recovery.operation, recovery.attempt)
+            return {
+                "conflict_decision": None,
+                "merge_conflict": None,
+                "recovery": None,
+                "route": recovery.resume_node,
+            }
+        if recovery is not None:
             dirty = git.changed_paths(wt)
             if not dirty and not git.merge_in_progress(wt):
                 return {
                     "conflict_decision": None,
                     "merge_conflict": None,
                     "recovery": None,
-                    "route": state.recovery.resume_node,
+                    "route": recovery.resume_node,
                 }
             base = state.merge_conflict or MergeConflict(
                 task_id=state.current_merge
@@ -662,17 +723,20 @@ def build_master_graph(
         wt = Path(state.integration_path)
         policy = AccessPolicy.for_docs("technical_writer")
         operation = master_operation(state, "technical_writer")
-        _run, done = operations.run_once(
-            wt,
-            operation,
-            lambda: rt.suite.technical_writer(
-                plan,
-                state.requirements,
-                rt.tool_config(wt, policy),
-                hook(state, "technical_writer"),
-            ),
-            lambda r: {"summary": r.output.summary if r.output else ""},
-        )
+        try:
+            _run, done = operations.run_once(
+                wt,
+                operation,
+                lambda: rt.suite.technical_writer(
+                    plan,
+                    state.requirements,
+                    rt.tool_config(wt, policy),
+                    hook(state, "technical_writer"),
+                ),
+                lambda r: {"summary": r.output.summary if r.output else ""},
+            )
+        except operations.UncertainOperation as exc:
+            return uncertain_pause(state, "technical_writer", exc)
         progress = {"agent_runs": state.agent_runs + 1}
         changed = git.changed_paths(wt)
         unexpected = policy.unexpected(changed)
@@ -838,6 +902,8 @@ def build_master_graph(
         [
             "run_unit_tests",
             "final_verification",
+            "reconciliation_agent",
+            "technical_writer",
             GATE_MERGE_CONFLICT,
             END,
         ],

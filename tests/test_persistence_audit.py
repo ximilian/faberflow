@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import subprocess
 import sys
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from faberflow import operations
 from faberflow.audit import AuditLog
 from faberflow.persistence import (
     ProjectBusyError,
@@ -174,3 +176,127 @@ def test_audit_log_files_and_concurrency(tmp_path: Path) -> None:
         )
         assert len(lines) == 100
         assert all(json.loads(line)["task_id"] == task for line in lines)
+
+
+OP = "s1:t-add:phase_green:0"
+
+
+def _summary(result: str) -> dict:
+    return {"summary": result}
+
+
+def _entry(root: Path) -> dict:
+    journal = root / ".git" / operations.JOURNAL_NAME
+    return json.loads(journal.read_text())[OP]
+
+
+class EditingAgent:
+    """Writes to the worktree, then fails its first `failures` calls."""
+
+    def __init__(self, root: Path, failures: int = 0) -> None:
+        self.root = root
+        self.failures = failures
+        self.calls = 0
+
+    def __call__(self) -> str:
+        self.calls += 1
+        (self.root / "partial.py").write_text(f"attempt {self.calls}\n")
+        if self.calls <= self.failures:
+            raise TimeoutError("provider timed out")
+        return "done"
+
+
+def test_interrupted_agent_needs_explicit_retry(git_repo: Path) -> None:
+    agent = EditingAgent(git_repo, failures=1)
+    with pytest.raises(operations.UncertainOperation) as first:
+        operations.run_once(git_repo, OP, agent, _summary)
+    assert (first.value.operation, first.value.attempt) == (OP, 1)
+    assert "TimeoutError" in str(first.value)
+    with pytest.raises(operations.UncertainOperation):
+        operations.run_once(git_repo, OP, agent, _summary)
+    assert agent.calls == 1
+    assert (git_repo / "partial.py").read_text() == "attempt 1\n"
+
+    assert operations.authorize_retry(git_repo, OP, 1)
+    assert not operations.authorize_retry(git_repo, OP, 1)  # replayed gate
+    assert operations.run_once(git_repo, OP, agent, _summary) == (
+        "done",
+        {"summary": "done"},
+    )
+    entry = _entry(git_repo)
+    assert (entry["state"], entry["attempt"]) == ("completed", 2)
+    assert "TimeoutError" in entry["history"][0]
+    assert operations.run_once(git_repo, OP, agent, _summary) == (
+        None,
+        {"summary": "done"},
+    )
+    assert agent.calls == 2
+
+
+def test_stale_authorization_cannot_start_extra_attempts(
+    git_repo: Path,
+) -> None:
+    agent = EditingAgent(git_repo, failures=2)
+    with pytest.raises(operations.UncertainOperation):
+        operations.run_once(git_repo, OP, agent, _summary)
+    operations.authorize_retry(git_repo, OP, 1)
+    with pytest.raises(operations.UncertainOperation):
+        operations.run_once(git_repo, OP, agent, _summary)
+    assert not operations.authorize_retry(git_repo, OP, 1)
+    with pytest.raises(operations.UncertainOperation):
+        operations.run_once(git_repo, OP, agent, _summary)
+    assert agent.calls == 2
+
+
+@pytest.mark.parametrize(
+    ("failing_save", "invoked"), [(1, 0), (2, 1)], ids=["start", "completion"]
+)
+def test_journal_write_failures_never_repeat_the_agent(
+    git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_save: int,
+    invoked: int,
+) -> None:
+    agent = EditingAgent(git_repo)
+    original = operations._save
+    saves: list[Path] = []
+
+    def save(path: Path, entries: dict) -> None:
+        saves.append(path)
+        if len(saves) == failing_save:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        original(path, entries)
+
+    monkeypatch.setattr(operations, "_save", save)
+    with pytest.raises(OSError):
+        operations.run_once(git_repo, OP, agent, _summary)
+    assert agent.calls == invoked
+    monkeypatch.setattr(operations, "_save", original)
+    if invoked:
+        with pytest.raises(operations.UncertainOperation):
+            operations.run_once(git_repo, OP, agent, _summary)
+    else:
+        operations.run_once(git_repo, OP, agent, _summary)
+    assert agent.calls == 1
+
+
+@pytest.mark.parametrize(
+    "content", ["{not json", '{"op": {"summary": "legacy"}}', "[]"]
+)
+def test_unreadable_journal_fails_closed(git_repo: Path, content: str) -> None:
+    (git_repo / ".git" / operations.JOURNAL_NAME).write_text(content)
+    agent = EditingAgent(git_repo)
+    with pytest.raises(operations.JournalError):
+        operations.run_once(git_repo, OP, agent, _summary)
+    assert agent.calls == 0
+
+
+def test_read_only_attempts_rerun_after_failure(git_repo: Path) -> None:
+    agent = EditingAgent(git_repo, failures=1)
+    with pytest.raises(TimeoutError):
+        operations.run_once(git_repo, OP, agent, _summary, read_only=True)
+    _, summary = operations.run_once(
+        git_repo, OP, agent, _summary, read_only=True
+    )
+    assert summary == {"summary": "done"} and agent.calls == 2
+    assert _entry(git_repo)["attempt"] == 2

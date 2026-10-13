@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import errno
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from faberflow import operations
 from faberflow.audit import AuditLog
 from faberflow.config import load_config
 from faberflow.graph import (
@@ -450,3 +452,73 @@ def test_failing_refactor_is_rolled_back_to_green(
     assert final.summary.startswith("Refactor reverted")
     assert git(worktree, "rev-parse", "HEAD").strip() == final.green_commit
     assert "return a + b" in (worktree / "calc/add.py").read_text()
+
+
+def _green_calls(fake_suite: FakeSuite) -> int:
+    return sum(c[0] == "phase_green" for c in fake_suite.calls)
+
+
+def _assert_uncertain_green(graph, config, fake_suite: FakeSuite) -> None:
+    assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    recovery = _state_of(graph, config).recovery
+    assert recovery is not None
+    assert recovery.kind is RecoveryKind.UNCERTAIN_OPERATION
+    assert (recovery.resume_node, recovery.attempt) == ("phase_green", 1)
+    # Skipping the interrupted agent is never offered as "resume".
+    _decide(graph, config, "resume")
+    assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    assert _green_calls(fake_suite) == 1
+
+    _decide(graph, config, "retry")
+    assert _state_of(graph, config).status is TaskStatus.COMPLETED
+    assert _green_calls(fake_suite) == 2
+
+
+def test_interrupted_agent_requires_explicit_retry(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    original = fake_suite.phase_green
+
+    def flaky_green(*args, **kwargs):
+        run = original(*args, **kwargs)
+        if _green_calls(fake_suite) == 1:
+            raise TimeoutError("provider timed out")
+        return run
+
+    fake_suite.phase_green = flaky_green  # type: ignore[method-assign]
+    _run(graph, state, config)
+    assert "TimeoutError" in _state_of(graph, config).blocker_reason
+    worktree = Path(state.worktree_path)
+    assert "return a + b" in (worktree / "calc/add.py").read_text()
+    _assert_uncertain_green(graph, config, fake_suite)
+
+
+def test_lost_completion_record_pauses_instead_of_rerunning(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    original = operations._save
+    failed: list[str] = []
+
+    def save(path: Path, entries: dict) -> None:
+        done = [
+            op
+            for op, entry in entries.items()
+            if ":phase_green:" in op and entry.state == "completed"
+        ]
+        if done and not failed:
+            failed.append(done[0])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        original(path, entries)
+
+    monkeypatch.setattr(operations, "_save", save)
+    with pytest.raises(OSError):
+        _run(graph, state, config)
+    _run(graph, None, config)
+    _assert_uncertain_green(graph, config, fake_suite)

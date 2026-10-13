@@ -22,6 +22,7 @@ from faberflow.state import (
     AgentReport,
     RecoveryKind,
     SyntaxIssue,
+    TaskAgentNode,
     TaskRecovery,
     TaskStatus,
     TaskVerifyNode,
@@ -33,7 +34,7 @@ from faberflow.state import (
 
 HUMAN_BLOCKER_GATE = "human_blocker_gate"
 MAX_CACHED_FILE_CHARS = 20_000
-AGENT_FOR: dict[TaskVerifyNode, str] = {
+AGENT_FOR: dict[str, TaskAgentNode] = {
     "verify_red": "phase_red",
     "verify_green": "phase_green",
     "verify_refactor": "phase_refactor",
@@ -128,16 +129,26 @@ def build_task_graph(
 
     def run_agent(
         state: TDDTaskState,
-        node: str,
+        node: TaskAgentNode,
         invoke: Callable[[], AgentRun[AgentReport]],
+        route: TaskVerifyNode,
     ) -> dict[str, Any]:
         """Run the phase agent once per operation; replays reuse its result."""
-        run, done = operations.run_once(
-            Path(state.worktree_path),
-            operation_id(state, node),
-            invoke,
-            lambda r: {"summary": r.output.summary if r.output else ""},
-        )
+        try:
+            run, done = operations.run_once(
+                Path(state.worktree_path),
+                operation_id(state, node),
+                invoke,
+                lambda r: {"summary": r.output.summary if r.output else ""},
+            )
+        except operations.UncertainOperation as exc:
+            recovery = TaskRecovery(
+                kind=RecoveryKind.UNCERTAIN_OPERATION,
+                resume_node=node,
+                operation=exc.operation,
+                attempt=exc.attempt,
+            )
+            return {"recovery": recovery, **_blocked(str(exc))}
         new = _persistable(run.messages) if run else []
         return {
             "agent_runs": state.agent_runs + 1,
@@ -145,6 +156,7 @@ def build_task_graph(
                 state.messages, new, limits.message_window
             ),
             "summary": done["summary"],
+            "route": route,
         }
 
     def phase_red(state: TDDTaskState) -> dict[str, Any]:
@@ -158,6 +170,7 @@ def build_task_graph(
                 rt.tool_config(state.worktree_path, red_policy(state.task)),
                 hook(state, "phase_red"),
             ),
+            "verify_red",
         )
         return {**update, "phase": TDDPhase.RED}
 
@@ -233,6 +246,7 @@ def build_task_graph(
                 ),
                 hook(state, "phase_green"),
             ),
+            "verify_green",
         )
 
     def verify_green(state: TDDTaskState) -> dict[str, Any]:
@@ -316,8 +330,11 @@ def build_task_graph(
                 rt.tool_config(state.worktree_path, policy),
                 hook(state, "syntax_recovery"),
             ),
+            "verify_green",
         )
-        return {**update, "syntax_retries": attempt, "route": "verify_green"}
+        if update["route"] == HUMAN_BLOCKER_GATE:
+            return update
+        return {**update, "syntax_retries": attempt}
 
     def human_blocker_gate(state: TDDTaskState) -> dict[str, Any]:
         decision = state.human_decision
@@ -327,6 +344,7 @@ def build_task_graph(
             "status": TaskStatus.RUNNING,
             "recovery": None,
         }
+        stay = {"human_decision": None, "route": HUMAN_BLOCKER_GATE}
         if decision is None:
             return {"route": HUMAN_BLOCKER_GATE}
         if decision.action == "abort":
@@ -336,25 +354,35 @@ def build_task_graph(
                 "route": END,
                 "summary": f"Aborted: {decision.feedback}",
             }
+        guidance = (
+            f"Human guidance: {decision.feedback}\n\n{state.feedback}"
+            if decision.feedback
+            else state.feedback
+        )
         recovery = state.recovery
-        if recovery is not None and decision.action == "resume":
-            # Re-verify the same candidate; retry budgets are untouched.
-            return {**cleared, "route": recovery.resume_node}
-        if (
-            recovery is not None
-            and recovery.kind is RecoveryKind.INFRA
-            and decision.action == "retry"
-        ):
-            # An agent cannot repair the environment.
-            return {"human_decision": None, "route": HUMAN_BLOCKER_GATE}
+        if recovery is not None:
+            if recovery.kind is RecoveryKind.UNCERTAIN_OPERATION:
+                if decision.action != "retry":
+                    return stay
+                operations.authorize_retry(
+                    Path(state.worktree_path),
+                    recovery.operation,
+                    recovery.attempt,
+                )
+                return {
+                    **cleared,
+                    "feedback": guidance,
+                    "route": recovery.resume_node,
+                }
+            if decision.action == "resume":
+                # Re-verify the same candidate; retry budgets are untouched.
+                return {**cleared, "route": recovery.resume_node}
+            if recovery.kind is RecoveryKind.INFRA:
+                # An agent cannot repair the environment.
+                return stay
         counters = {"red_retries": 0, "green_retries": 0, "syntax_retries": 0}
         red = state.phase is TDDPhase.RED
         if decision.action == "retry":
-            guidance = (
-                f"Human guidance: {decision.feedback}\n\n{state.feedback}"
-                if decision.feedback
-                else state.feedback
-            )
             agent = (
                 AGENT_FOR[recovery.resume_node]
                 if recovery is not None
@@ -385,6 +413,7 @@ def build_task_graph(
                 rt.tool_config(state.worktree_path, policy),
                 hook(state, "phase_refactor"),
             ),
+            "verify_refactor",
         )
 
     def verify_refactor(state: TDDTaskState) -> dict[str, Any]:
@@ -449,11 +478,18 @@ def build_task_graph(
         return state.route
 
     graph.add_edge(START, "phase_red")
-    graph.add_edge("phase_red", "verify_red")
+    for agent, verify in (
+        ("phase_red", "verify_red"),
+        ("phase_green", "verify_green"),
+        ("syntax_recovery", "verify_green"),
+        ("phase_refactor", "verify_refactor"),
+    ):
+        graph.add_conditional_edges(
+            agent, by_route, [verify, HUMAN_BLOCKER_GATE]
+        )
     graph.add_conditional_edges(
         "verify_red", by_route, ["phase_green", "phase_red", HUMAN_BLOCKER_GATE]
     )
-    graph.add_edge("phase_green", "verify_green")
     graph.add_conditional_edges(
         "verify_green",
         by_route,
@@ -464,13 +500,13 @@ def build_task_graph(
             HUMAN_BLOCKER_GATE,
         ],
     )
-    graph.add_edge("syntax_recovery", "verify_green")
     graph.add_conditional_edges(
         HUMAN_BLOCKER_GATE,
         by_route,
         [
             "phase_red",
             "phase_green",
+            "syntax_recovery",
             "phase_refactor",
             "verify_red",
             "verify_green",
@@ -479,7 +515,6 @@ def build_task_graph(
             END,
         ],
     )
-    graph.add_edge("phase_refactor", "verify_refactor")
     graph.add_conditional_edges(
         "verify_refactor", by_route, ["finalize", HUMAN_BLOCKER_GATE]
     )

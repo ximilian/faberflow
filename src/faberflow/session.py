@@ -56,6 +56,8 @@ class BlockedTask:
             return ["retry", "abort"]
         if self.recovery is RecoveryKind.INFRA:
             return ["resume", "abort"]
+        if self.recovery is RecoveryKind.UNCERTAIN_OPERATION:
+            return ["retry", "abort"]
         return ["resume", "retry", "abort"]
 
 

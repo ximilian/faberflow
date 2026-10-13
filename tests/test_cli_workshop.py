@@ -11,6 +11,8 @@ from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.docs import extract_mermaid, render_document
 from faberflow.paths import ProjectPaths
+from faberflow.session import BlockedTask
+from faberflow.state import RecoveryKind
 from faberflow.workshop import (
     WorkshopClient,
     WorkshopError,
@@ -392,3 +394,20 @@ def test_integration_infra_pause_is_presented_as_verification(
     assert "could not start" in result.output
     assert "merge the task branch" not in result.output
     assert "Session cli-int finished" in result.output
+
+
+@pytest.mark.parametrize(
+    ("interrupt", "recovery", "actions"),
+    [
+        (False, None, ["retry", "abort"]),
+        (True, None, ["resume", "retry", "abort"]),
+        (True, RecoveryKind.INFRA, ["resume", "abort"]),
+        (True, RecoveryKind.TEST_MUTATION, ["resume", "retry", "abort"]),
+        (True, RecoveryKind.UNCERTAIN_OPERATION, ["retry", "abort"]),
+    ],
+)
+def test_blocked_task_actions(
+    interrupt: bool, recovery: RecoveryKind | None, actions: list[str]
+) -> None:
+    blocked = BlockedTask("t", "s:task:t", "n", interrupt, "", "", "", recovery)
+    assert blocked.actions == actions

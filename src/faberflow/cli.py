@@ -61,7 +61,13 @@ from faberflow.session import (
     resume_task,
     start_master,
 )
-from faberflow.state import HumanDecision, MasterState, TaskStatus, TDDTaskState
+from faberflow.state import (
+    HumanDecision,
+    MasterState,
+    RecoveryKind,
+    TaskStatus,
+    TDDTaskState,
+)
 from faberflow.workshop import WorkshopError
 from faberflow.workshop import bootstrap as run_bootstrap
 from faberflow.worktree import WorktreeSafetyError
@@ -257,13 +263,26 @@ def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
         files = (
             ", ".join(conflict.files) if conflict and conflict.files else "-"
         )
-        if state.recovery is not None:
+        choices = ["resume", "abort"]
+        recovery = state.recovery
+        if recovery is not None and (
+            recovery.kind is RecoveryKind.UNCERTAIN_OPERATION
+        ):
             body = (
-                f"Step: {state.recovery.resume_node}\n"
+                f"Agent: {recovery.resume_node} (attempt {recovery.attempt})\n"
+                f"Worktree: {state.integration_path}\n"
+                f"{conflict.details if conflict else ''}\n\n"
+                "Retry runs the agent again on the current worktree."
+            )
+            title = "Agent run interrupted"
+            choices = ["retry", "abort"]
+        elif recovery is not None:
+            body = (
+                f"Step: {recovery.resume_node}\n"
                 f"Worktree: {state.integration_path}\n"
                 f"Files: {files}\n"
                 f"{conflict.details if conflict else ''}\n\n"
-                f"Resume re-runs {state.recovery.resume_node}; nothing is "
+                f"Resume re-runs {recovery.resume_node}; nothing is "
                 "committed for you."
             )
             title = "Verification paused"
@@ -288,9 +307,7 @@ def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
                     title="Latest unit test output",
                 )
             )
-        action = questionary.select(
-            "Action:", choices=["resume", "abort"]
-        ).ask()
+        action = questionary.select("Action:", choices=choices).ask()
         return HumanDecision(action=action) if action else None
     if node == GATE_INTEGRATION:
         console.print(

@@ -1,22 +1,54 @@
-"""Replay journal for agent runs, stored in each worktree's private git dir.
+"""Durable journal of agent attempts, in each worktree's private git dir.
 
-LangGraph re-runs a node whose checkpoint was not written (crash, kill). Agent
-edits survive in the worktree, so a recorded run is not repeated: its summary
-is returned instead. The journal disappears with the worktree.
+A node replayed after a crash reuses a completed attempt's result. An attempt
+that started but never completed may have left edits in the worktree, so it is
+not run again until a human authorizes a retry. This bounds repeats; it cannot
+make external side effects (provider calls) exactly-once.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from faberflow import git
 
 JOURNAL_NAME = "faberflow-ops.json"
+
+
+class JournalError(RuntimeError):
+    pass
+
+
+class UncertainOperation(RuntimeError):
+    def __init__(self, operation: str, attempt: int, cause: str) -> None:
+        super().__init__(
+            f"Agent operation {operation} (attempt {attempt}) did not "
+            f"complete: {cause or 'interrupted'}. Any edits it made are still "
+            "in the worktree: inspect them, then retry the agent or abort."
+        )
+        self.operation = operation
+        self.attempt = attempt
+
+
+class Entry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["started", "completed", "retry_authorized"]
+    attempt: int = Field(ge=1)
+    result: dict[str, Any] | None = None
+    error: str = ""
+    history: list[str] = Field(default_factory=list)
+
+
+_ENTRIES = TypeAdapter(dict[str, Entry])
 
 
 def _journal(worktree: Path) -> Path:
@@ -24,28 +56,70 @@ def _journal(worktree: Path) -> Path:
     return Path(git_dir) / JOURNAL_NAME
 
 
-def _load(path: Path) -> dict[str, dict[str, Any]]:
+def _load(path: Path) -> dict[str, Entry]:
     if not path.is_file():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return _ENTRIES.validate_json(path.read_bytes())
+    except ValueError as exc:
+        raise JournalError(
+            f"operation journal {path} is unreadable; inspect it, or reset "
+            f"the worktree to start over: {exc}"
+        ) from exc
 
 
-def completed(worktree: Path, operation: str) -> dict[str, Any] | None:
-    return _load(_journal(worktree)).get(operation)
-
-
-def record(worktree: Path, operation: str, result: dict[str, Any]) -> None:
-    path = _journal(worktree)
-    entries = _load(path)
-    entries[operation] = result
+def _save(path: Path, entries: dict[str, Entry]) -> None:
+    payload = json.dumps(
+        {k: v.model_dump(mode="json") for k, v in entries.items()}
+    )
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(entries, handle)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _put(worktree: Path, operation: str, entry: Entry) -> None:
+    path = _journal(worktree)
+    entries = _load(path)
+    entries[operation] = entry
+    _save(path, entries)
+
+
+def completed(worktree: Path, operation: str) -> dict[str, Any] | None:
+    entry = _load(_journal(worktree)).get(operation)
+    return entry.result if entry and entry.state == "completed" else None
+
+
+def record(worktree: Path, operation: str, result: dict[str, Any]) -> None:
+    _put(
+        worktree, operation, Entry(state="completed", attempt=1, result=result)
+    )
+
+
+def authorize_retry(worktree: Path, operation: str, attempt: int) -> bool:
+    """Allow one new attempt after `attempt` was left unfinished.
+
+    Idempotent: a replayed or stale authorization changes nothing.
+    """
+    path = _journal(worktree)
+    entries = _load(path)
+    entry = entries.get(operation)
+    if entry is None or entry.state != "started" or entry.attempt != attempt:
+        return False
+    entries[operation] = entry.model_copy(update={"state": "retry_authorized"})
+    _save(path, entries)
+    return True
 
 
 def run_once[T](
@@ -53,15 +127,50 @@ def run_once[T](
     operation: str,
     invoke: Callable[[], T],
     summarize: Callable[[T], dict[str, Any]],
+    *,
+    read_only: bool = False,
 ) -> tuple[T | None, dict[str, Any]]:
     """Run `invoke` unless `operation` already completed in this worktree.
 
     Returns (result, summary); result is None when replayed from the journal.
+    Raises UncertainOperation instead of re-running an unfinished attempt,
+    unless the agent is `read_only` (nothing to inspect).
     """
-    done = completed(worktree, operation)
-    if done is not None:
-        return None, done
-    result = invoke()
-    summary = summarize(result)
-    record(worktree, operation, summary)
+    previous = _load(_journal(worktree)).get(operation)
+    if previous is not None and previous.state == "completed":
+        assert previous.result is not None
+        return None, previous.result
+    if previous is not None and previous.state == "started" and not read_only:
+        raise UncertainOperation(operation, previous.attempt, previous.error)
+    history = (
+        [
+            *previous.history,
+            f"attempt {previous.attempt}: {previous.error or 'interrupted'}",
+        ]
+        if previous
+        else []
+    )
+    started = Entry(
+        state="started",
+        attempt=previous.attempt + 1 if previous else 1,
+        history=history,
+    )
+    _put(worktree, operation, started)
+    try:
+        result = invoke()
+        summary = summarize(result)
+    except Exception as exc:
+        cause = f"{type(exc).__name__}: {exc}"
+        with contextlib.suppress(OSError, JournalError):
+            _put(
+                worktree, operation, started.model_copy(update={"error": cause})
+            )
+        if read_only:
+            raise
+        raise UncertainOperation(operation, started.attempt, cause) from exc
+    _put(
+        worktree,
+        operation,
+        started.model_copy(update={"state": "completed", "result": summary}),
+    )
     return result, summary

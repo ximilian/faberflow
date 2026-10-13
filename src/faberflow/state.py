@@ -19,7 +19,11 @@ from pydantic import (
 from faberflow.paths import validate_identifier
 
 TaskVerifyNode = Literal["verify_red", "verify_green", "verify_refactor"]
+TaskAgentNode = Literal[
+    "phase_red", "phase_green", "syntax_recovery", "phase_refactor"
+]
 MasterVerifyNode = Literal["run_unit_tests", "final_verification"]
+MasterAgentNode = Literal["reconciliation_agent", "technical_writer"]
 
 
 def merge_dicts[K, V](
@@ -214,16 +218,22 @@ class RecoveryKind(StrEnum):
     INFRA = "infra"
     # The test run changed the repository it was verifying.
     TEST_MUTATION = "test_mutation"
+    # An agent run started but never completed; it may have left edits.
+    UNCERTAIN_OPERATION = "uncertain_operation"
 
 
 class TaskRecovery(_Model):
     kind: RecoveryKind
-    resume_node: TaskVerifyNode
+    resume_node: TaskVerifyNode | TaskAgentNode
+    operation: str = ""
+    attempt: int = 0
 
 
 class MasterRecovery(_Model):
     kind: RecoveryKind
-    resume_node: MasterVerifyNode
+    resume_node: MasterVerifyNode | MasterAgentNode
+    operation: str = ""
+    attempt: int = 0
 
 
 # ---------------------------------------------------------- graph states
