@@ -29,7 +29,9 @@ flowchart TB
     subgraph Planning
         CR[context_resolver] --> BA[business_analyst] --> SA[software_architect<br/>read-only, plan validated] --> G1{{gate_human_task_approval}}
     end
-    G1 -- reject --> SA
+    SA -- invalid, attempts < 3 --> SA
+    SA -- 3 invalid: no plan --> G1
+    G1 -- reject / retry --> SA
     G1 -- approve --> PS[phase_setup<br/>stubs on setup branch]
     PS -- Send ≤3 --> RT[run_task ×N]
     RT --> TB[task_barrier] -- next wave --> RT
@@ -40,8 +42,13 @@ flowchart TB
     SM --> UT[run_unit_tests]
     UT -- fail, retries < 3 --> RA[reconciliation_agent] --> UT
     UT -- fail, retries ≥ 3 --> GM
+    UT -- infra error / tests changed the tree --> GM
+    RA & TW -- interrupted --> GM
+    GM -- resume: re-run the paused step --> FV
+    GM -- retry interrupted agent --> RA & TW
     UT -- queue not empty --> FI
     UT -- queue empty --> TW[technical_writer] --> FV[final_verification] --> GI{{gate_human_integration}}
+    FV -- fail / infra error / tests changed the tree --> GM
     GI -- approve verified commit --> F[finalize]
     GI -- tree changed --> FV
 ```
@@ -57,14 +64,24 @@ flowchart LR
     VG -- parse error, count < 3 --> S[syntax_recovery] --> VG
     VG -- tests fail, retries < 5 --> G
     VG -- syntax ≥ 3 / tests ≥ 5 / red ≥ max --> B{{human_blocker_gate}}
-    B -- resume --> VG
-    B -- retry --> G
-    VG -- pass --> RF[phase_refactor] --> FN[finalize]
+    VR & VG & VRF -- infra error / tests changed the tree --> B
+    R & G & S & RF -- agent interrupted --> B
+    B -- resume: re-verify the paused step --> VG
+    B -- retry: run the agent again --> G
+    VG -- pass --> RF[phase_refactor] --> VRF[verify_refactor] --> FN[finalize]
+    VRF -- fails: reset to green commit --> FN
 ```
 
 Human gates are `interrupt_before` breakpoints. Decisions are written with `graph.update_state`
 to the exact target thread, and every routing decision is stored in a `route` field so updating
-state never re-routes a paused graph.
+state never re-routes a paused graph. A pause records its cause and the exact node to return to
+(`recovery`), so resuming re-runs that step only:
+
+| Pause | Resume | Retry |
+| --- | --- | --- |
+| Test command could not start (missing binary, cwd, permissions, resources) | re-runs the same verification; retry budgets untouched | refused: an agent cannot fix the environment |
+| The test run changed the repository it was verifying | re-runs the same verification once the tree is restored | runs the phase's agent again |
+| An agent run started but never completed | refused | authorizes one new attempt on the current worktree |
 
 ### Key modules
 
@@ -76,9 +93,9 @@ state never re-routes a paused graph.
 | `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
 | `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
-| `operations.py` | Replay journal for agent runs so a re-run node never repeats an agent |
+| `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
 | `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt) |
-| `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol |
+| `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol, guarded runs that detect repository changes |
 | `traceback_filter.py` | Language-aware traceback extraction capped at 1,500 tokens |
 | `merge.py` | Conservative three-way structural merge on top-level declarations |
 | `scheduler.py` | Module-lock overlap validation and wave selection (fan-out ≤ 3) |
@@ -132,8 +149,12 @@ sandbox and its user. Inside it:
   its `mutates_modules`, reconciliation only the merged tasks' modules, the technical writer only
   `README.md` and `docs/**/*.md`. Build/dependency/CI configuration and hidden paths are human-owned.
   Missing policies deny writes.
-- **Actual changes** are checked with `git status` before every commit, so out-of-band edits (for
-  example a test run rewriting a test file) block the task instead of being committed.
+- **Actual changes** are checked with `git status` before every commit, so out-of-band edits block
+  the task instead of being committed. Every verification run also snapshots HEAD, the index and
+  every tracked or non-ignored file before and after the tests: any persistent change (even to a
+  task-owned file) pauses the step and is kept for inspection. Ignored artifacts such as caches are
+  allowed. This observes command boundaries; it does not stop tests from touching files and
+  restoring them, or from reaching outside the repository.
 - **Executed code is not sandboxed from Faberflow.** Tests and formatters run with an allow-listed
   environment (the LLM key is never forwarded), bounded output and runtime, and process-group
   cleanup, but they can still read anything the sandbox user can. Keep Workshop mounts minimal, don't
@@ -156,7 +177,12 @@ There is no backward compatibility while Faberflow is in development: regenerate
 - **Syntax ceiling.** `syntax_retries` counts consecutive parser failures and resets once the worktree
   parses; the exact parser error is injected into each recovery prompt.
 - **Blocker resume** re-runs verification before refactoring, so a manual fix that still fails is not
-  promoted. Failed refactors are hard-reset to the green commit.
+  promoted. Refactors are verified in their own step: failing ones are hard-reset to the green
+  commit, while an infrastructure pause keeps the candidate for re-verification.
+- **Infrastructure failures** (the test command could not start) never reach a coding or
+  reconciliation agent and never consume their retry budgets; the step pauses for the human to fix
+  the environment or `language.test_command`. Malformed test commands are rejected when the config
+  loads.
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
 - **Base branch safety.** Planning is read-only and the base branch is never written: after
   approval, stubs are committed on `<prefix>/<session>/setup` (task branches are
@@ -164,9 +190,18 @@ There is no backward compatibility while Faberflow is in development: regenerate
   commit carries a `Faberflow-Operation` trailer, so a replay after a crash reuses it instead of
   committing twice.
 - **Crash-safe replay.** LangGraph re-runs a node whose checkpoint was never written. Every agent
-  run gets an operation id from a checkpointed counter and is recorded in a journal inside the
-  worktree's private git dir (`operations.py`), so a replayed node reuses the recorded result
-  instead of calling the agent again; phase commits carry the same id as a trailer.
+  run gets an operation id from a checkpointed counter and a durable journal entry inside the
+  worktree's private git dir (`operations.py`), written *before* the agent starts. A completed run
+  is reused instead of calling the agent again; phase commits carry the same id as a trailer. A run
+  that started but never completed (crash, provider timeout, lost journal write) may have left
+  edits, so it is never repeated automatically: the step pauses until a human inspects the worktree
+  and authorizes one retry. A corrupt journal stops the step rather than being treated as empty.
+  Planning agents are read-only, so their completed results are reused and interrupted calls simply
+  run again. Provider-side effects are not exactly-once.
+- **Bounded planning.** Each architect attempt is one journaled node run. Schema-invalid output
+  (field errors only, never the model's input) and plans that break ownership rules are fed back to
+  the next attempt; after three invalid attempts the session pauses with no approvable plan until
+  the human retries with guidance or aborts.
 - **Commit-bound approval.** Documentation is written before the final full-suite run; the human
   approves that exact verified commit, and any later change sends the session back to verification.
   `NO_TESTS` never counts as a pass, and a failed or aborted task aborts the session.

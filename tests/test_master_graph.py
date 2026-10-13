@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -358,6 +359,60 @@ def test_blocked_task_does_not_stop_siblings_and_resumes(
     assert _state(graphs).merged == ["t-add", "t-mul"]
 
 
+def test_disjoint_tasks_run_in_parallel_and_a_blocked_one_recovers(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add", "mul", "sub", "pow")
+    fake_suite.disjoint = True
+    fake_suite.register_in_registry = False
+    fake_suite.green_failures["t-sub"] = 10
+    # The first wave can only pass this barrier if it really runs at once.
+    first_wave = threading.Barrier(3, timeout=30)
+    lock = threading.Lock()
+    flight = {"now": 0, "peak": 0}
+    original_red = fake_suite.phase_red
+
+    def red(task, *args, **kwargs):
+        with lock:
+            flight["now"] += 1
+            flight["peak"] = max(flight["peak"], flight["now"])
+        try:
+            if task.task_id != "t-pow":
+                first_wave.wait()
+            return original_red(task, *args, **kwargs)
+        finally:
+            with lock:
+                flight["now"] -= 1
+
+    fake_suite.phase_red = red  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_BLOCKED_TASKS,)
+    assert flight["peak"] == 3  # four ready tasks, capped fan-out of three
+    statuses = {t: r.status for t, r in _state(graphs).tasks.items()}
+    assert statuses == {
+        "t-add": TaskStatus.COMPLETED,
+        "t-mul": TaskStatus.COMPLETED,
+        "t-sub": TaskStatus.BLOCKED,
+        "t-pow": TaskStatus.COMPLETED,
+    }
+    assert list_thread_ids(saver, f"{SESSION}:task:") == [
+        f"{SESSION}:task:t-add",
+        f"{SESSION}:task:t-mul",
+        f"{SESSION}:task:t-pow",
+        f"{SESSION}:task:t-sub",
+    ]
+
+    blocked = list_blocked_tasks(graphs, saver, SESSION)
+    assert [b.task_id for b in blocked] == ["t-sub"]
+    fake_suite.green_failures["t-sub"] = 0
+    resume_task(graphs, blocked[0], HumanDecision(action="retry"))
+    assert tuple(continue_master(graphs, SESSION).next) == (GATE_INTEGRATION,)
+    assert sorted(_state(graphs).merged) == ["t-add", "t-mul", "t-pow", "t-sub"]
+
+
 def test_reset_worktree_redispatches_task(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
@@ -445,6 +500,10 @@ def _calls(fake_suite: FakeSuite, agent: str) -> int:
 def _resume_conflict(graphs) -> tuple[str, ...]:
     apply_gate_decision(
         graphs, SESSION, "conflict_decision", HumanDecision(action="resume")
+    )
+    # Recording a decision must not move the paused session by itself.
+    assert tuple(master_snapshot(graphs, SESSION).next) == (
+        GATE_MERGE_CONFLICT,
     )
     return tuple(continue_master(graphs, SESSION).next)
 

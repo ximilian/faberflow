@@ -84,14 +84,17 @@ def report(summary: str = "ok") -> AgentRun[AgentReport]:
     return AgentRun(output=AgentReport(summary=summary))
 
 
-def add_task(task_id: str, op: str) -> TechnicalTask:
-    # Every op also registers itself, so tasks share (and serialise on) the
-    # registry and integration exercises the structural merge.
+def add_task(task_id: str, op: str, *, registry: bool = True) -> TechnicalTask:
+    # By default every op also registers itself, so tasks share (and
+    # serialise on) the registry and integration exercises the structural merge.
     return TechnicalTask(
         task_id=task_id,
         title=f"Implement {op}",
         description=f"Implement calc.{op}.{op}",
-        mutates_modules=[f"calc/{op}.py", "calc/registry.py"],
+        mutates_modules=[
+            f"calc/{op}.py",
+            *(["calc/registry.py"] if registry else []),
+        ],
         test_files=[f"tests/test_{op}.py"],
         acceptance_criteria=[f"{op} works"],
         signatures=[f"def {op}(a: int, b: int) -> int"],
@@ -107,21 +110,29 @@ def contract(op: str) -> InterfaceContract:
     )
 
 
-IMPLEMENTATIONS = {"add": "a + b", "mul": "a * b"}
-EXPECTED = {"add": "5", "mul": "6"}
+IMPLEMENTATIONS = {
+    "add": "a + b",
+    "mul": "a * b",
+    "sub": "a - b",
+    "pow": "a**b",
+}
+EXPECTED = {"add": "5", "mul": "6", "sub": "-1", "pow": "8"}
 
 
 class FakeSuite:
     """Deterministic agents that act through the real worktree-scoped tools."""
 
-    def __init__(self, ops: tuple[str, ...] = ("add", "mul")) -> None:
+    def __init__(
+        self, ops: tuple[str, ...] = ("add", "mul"), *, disjoint: bool = False
+    ) -> None:
         self.ops = ops
+        self.disjoint = disjoint
         self.calls: list[tuple[str, str]] = []
         self.red_mode: dict[str, str] = {}  # task_id -> "passing" | "valid"
         self.green_failures: dict[str, int] = {}
         self.break_syntax: dict[str, int] = {}
         self.fix_syntax = True
-        self.register_in_registry = True
+        self.register_in_registry = not disjoint
 
     def business_analyst(
         self, objective: str, context: ProjectContext, audit=None
@@ -136,7 +147,10 @@ class FakeSuite:
         return ArchitecturePlan(
             overview="Split into one task per operation.",
             contracts=[contract(op) for op in self.ops],
-            tasks=[add_task(f"t-{op}", op) for op in self.ops],
+            tasks=[
+                add_task(f"t-{op}", op, registry=not self.disjoint)
+                for op in self.ops
+            ],
         )
 
     def phase_red(self, task, contracts, feedback, config, audit=None):
