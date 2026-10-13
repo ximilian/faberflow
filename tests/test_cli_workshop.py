@@ -21,7 +21,7 @@ from faberflow.workshop import (
     project_state_slug,
 )
 from faberflow.worktree import WorktreeManager, WorktreeSafetyError
-from tests.conftest import git
+from tests.conftest import git, script_architect
 
 runner = CliRunner()
 
@@ -394,6 +394,31 @@ def test_integration_infra_pause_is_presented_as_verification(
     assert "could not start" in result.output
     assert "merge the task branch" not in result.output
     assert "Session cli-int finished" in result.output
+
+
+def test_planning_failure_gate_offers_retry(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cli_suite(monkeypatch, project, fake_suite)
+    script_architect(fake_suite, ["schema"] * 3)
+    offered: list[str] = []
+    asked = _scripted_questionary(
+        monkeypatch,
+        {
+            "Retry planning?": lambda choices: (
+                offered.extend(choices),
+                "retry",
+            )[1],
+            "Approve the task plan?": "approve",
+            "Approve integration?": "approve",
+        },
+    )
+    result = runner.invoke(app, ["run", "-s", "cli-plan", "-o", "Add"])
+    assert result.exit_code == 0, result.output
+    assert "Planning failed" in result.output
+    assert "Session cli-plan finished" in result.output
+    assert offered == ["retry", "abort"]
+    assert asked[:2] == ["Retry planning?", "Approve the task plan?"]
 
 
 @pytest.mark.parametrize(

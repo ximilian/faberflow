@@ -307,6 +307,9 @@ class MasterState(_Model):
     requirements: Requirements | None = None
     plan: ArchitecturePlan | None = None
     plan_feedback: str = ""
+    # Invalid attempts in the current planning cycle and why they failed.
+    plan_attempts: int = 0
+    plan_diagnostics: str = ""
     # Base-branch commit the plan was made against; setup branches from it.
     planning_base: str = ""
     base_commit: str = ""

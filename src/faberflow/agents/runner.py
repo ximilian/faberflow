@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -17,7 +18,7 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from faberflow.sanitize import (
     RECEIPT_KEY,
@@ -28,6 +29,25 @@ from faberflow.sanitize import (
 
 AuditHook = Callable[[str, dict[str, Any]], None]
 MAX_TOOL_OUTPUT_CHARS = 60_000
+MAX_ERROR_CHARS = 300
+
+
+class StructuredOutputError(ValueError):
+    """The model's final answer did not match the requested schema."""
+
+    def __init__(self, schema: str, errors: list[str]) -> None:
+        super().__init__(f"{schema} output was rejected: {'; '.join(errors)}")
+        self.schema = schema
+        self.errors = errors
+
+
+def _schema_errors(exc: Exception) -> list[str]:
+    if isinstance(exc, ValidationError):
+        return [
+            f"{'.'.join(map(str, e['loc'])) or '<root>'}: {e['msg']}"
+            for e in exc.errors(include_input=False)
+        ]
+    return [str(exc)[:MAX_ERROR_CHARS]]
 
 
 @dataclass
@@ -143,14 +163,20 @@ class ToolCallingAgent:
             context = window_messages(
                 sanitize_tool_history([*messages, final_prompt]), self.window
             )
-            result = structured.invoke(
-                _drop_dangling_tool_calls(context), config=_llm_config(config)
-            )
-            output = (
-                result
-                if isinstance(result, output_schema)
-                else output_schema.model_validate(result)
-            )
+            try:
+                result = structured.invoke(
+                    _drop_dangling_tool_calls(context),
+                    config=_llm_config(config),
+                )
+                output = (
+                    result
+                    if isinstance(result, output_schema)
+                    else output_schema.model_validate(result)
+                )
+            except (ValidationError, OutputParserException) as exc:
+                raise StructuredOutputError(
+                    output_schema.__name__, _schema_errors(exc)
+                ) from exc
         self.audit(
             "agent_end", {"agent": self.name, "tool_errors": len(tool_errors)}
         )

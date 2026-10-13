@@ -14,7 +14,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 
 from faberflow import git, operations
-from faberflow.agents import AuditHook
+from faberflow.agents import AuditHook, StructuredOutputError
 from faberflow.graph.runtime import (
     Runtime,
     logged_master_node,
@@ -69,10 +69,6 @@ GATE_DECISION_FIELD = {
 }
 _ACTIVE = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.BLOCKED)
 MAX_PLAN_ATTEMPTS = 3
-
-
-class PlanValidationError(RuntimeError):
-    pass
 
 
 def master_operation(state: MasterState, node: str) -> str:
@@ -241,13 +237,18 @@ def build_master_graph(
         }
 
     def software_architect(state: MasterState) -> dict[str, Any]:
+        """One bounded, journaled planning attempt per node run."""
         context, requirements = state.context, state.requirements
         assert context is not None and requirements is not None
+        feedback = state.plan_feedback
+        if state.plan_diagnostics:
+            feedback = (
+                f"{feedback}\n\nThe previous plan was invalid:\n"
+                f"{state.plan_diagnostics}"
+            ).strip()
 
-        def design() -> ArchitecturePlan:
-            feedback = state.plan_feedback
-            errors: list[str] = []
-            for _ in range(MAX_PLAN_ATTEMPTS):
+        def design() -> dict[str, Any]:
+            try:
                 plan = rt.suite.software_architect(
                     state.objective,
                     context,
@@ -256,31 +257,45 @@ def build_master_graph(
                     rt.tool_config(root, AccessPolicy.read_only("architect")),
                     hook(state, "software_architect"),
                 )
-                errors = plan_errors(plan, rt.driver)
-                if not errors:
-                    return plan
-                listed = "\n".join(f"- {e}" for e in errors)
-                feedback = (
-                    f"{state.plan_feedback}\n\nThe previous plan was invalid:\n"
-                    f"{listed}"
-                ).strip()
-            raise PlanValidationError(
-                f"architect produced invalid plans {MAX_PLAN_ATTEMPTS} times:\n"
-                + "\n".join(errors)
-            )
+            except StructuredOutputError as exc:
+                return {"errors": exc.errors}
+            errors = plan_errors(plan, rt.driver)
+            if errors:
+                return {"errors": errors}
+            return {"plan": plan.model_dump(mode="json")}
 
-        _plan, done = operations.run_once(
+        _attempt, done = operations.run_once(
             root,
             master_operation(state, "software_architect"),
             design,
-            lambda plan: plan.model_dump(mode="json"),
+            lambda attempt: attempt,
             read_only=True,
         )
+        progress: dict[str, Any] = {"agent_runs": state.agent_runs + 1}
+        if "plan" in done:
+            return {
+                **progress,
+                "plan": ArchitecturePlan.model_validate(done["plan"]),
+                "plan_attempts": 0,
+                "plan_diagnostics": "",
+                "task_approval": None,
+                "phase": MasterPhase.AWAITING_APPROVAL,
+                "route": GATE_TASK_APPROVAL,
+            }
+        attempts = state.plan_attempts + 1
+        update = {
+            **progress,
+            "plan_attempts": attempts,
+            "plan_diagnostics": "\n".join(f"- {e}" for e in done["errors"]),
+        }
+        if attempts < MAX_PLAN_ATTEMPTS:
+            return {**update, "route": "software_architect"}
         return {
-            "plan": ArchitecturePlan.model_validate(done),
+            **update,
+            "plan": None,
             "task_approval": None,
             "phase": MasterPhase.AWAITING_APPROVAL,
-            "agent_runs": state.agent_runs + 1,
+            "route": GATE_TASK_APPROVAL,
         }
 
     def phase_setup(state: MasterState) -> dict[str, Any]:
@@ -332,7 +347,8 @@ def build_master_graph(
         if decision is None:
             return {"route": GATE_TASK_APPROVAL}
         if decision.action == "approve":
-            assert state.plan is not None
+            if state.plan is None:
+                return {"task_approval": None, "route": GATE_TASK_APPROVAL}
             records = {
                 t.task_id: TaskRecord(
                     task_id=t.task_id,
@@ -350,8 +366,12 @@ def build_master_graph(
             }
         if decision.action == "abort":
             return {"phase": MasterPhase.ABORTED, "route": END}
+        # Reject or retry: a fresh, bounded planning cycle with this feedback.
         return {
+            "plan": None,
             "plan_feedback": decision.feedback,
+            "plan_attempts": 0,
+            "plan_diagnostics": "",
             "task_approval": None,
             "route": "software_architect",
         }
@@ -858,7 +878,11 @@ def build_master_graph(
     graph.add_edge(START, "context_resolver")
     graph.add_edge("context_resolver", "business_analyst")
     graph.add_edge("business_analyst", "software_architect")
-    graph.add_edge("software_architect", GATE_TASK_APPROVAL)
+    graph.add_conditional_edges(
+        "software_architect",
+        by_route,
+        [GATE_TASK_APPROVAL, "software_architect"],
+    )
     graph.add_conditional_edges(
         GATE_TASK_APPROVAL,
         by_route,

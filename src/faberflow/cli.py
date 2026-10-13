@@ -246,6 +246,26 @@ def _ask_feedback(prompt: str) -> str:
 
 def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
     if node == GATE_TASK_APPROVAL:
+        if state.plan is None:
+            console.print(
+                Panel(
+                    f"The architect produced {state.plan_attempts} invalid "
+                    f"plans:\n{state.plan_diagnostics}",
+                    title="Planning failed",
+                    border_style="red",
+                )
+            )
+            action = questionary.select(
+                "Retry planning?", choices=["retry", "abort"]
+            ).ask()
+            if action is None:
+                return None
+            feedback = (
+                _ask_feedback("Guidance for the architect:")
+                if action == "retry"
+                else ""
+            )
+            return HumanDecision(action=action, feedback=feedback)
         _render_plan(state)
         action = questionary.select(
             "Approve the task plan?", choices=["approve", "reject", "abort"]

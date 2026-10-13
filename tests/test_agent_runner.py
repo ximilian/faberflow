@@ -3,13 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, Field
 
-from faberflow.agents import ToolCallingAgent
+from faberflow.agents import StructuredOutputError, ToolCallingAgent
 from faberflow.agents.runner import _drop_dangling_tool_calls
 from faberflow.agents.suite import task_brief
 from faberflow.paths import ProjectPaths
@@ -49,6 +51,8 @@ class ScriptedChatModel(BaseChatModel):
     ) -> RunnableLambda:  # type: ignore[override]
         def produce(messages: Any) -> Any:
             self.seen.append(list(messages))
+            if isinstance(self.structured, BaseException):
+                raise self.structured
             if isinstance(self.structured, dict) and schema in self.structured:
                 return self.structured[schema]
             return self.structured
@@ -152,6 +156,49 @@ def test_agent_without_tools_goes_straight_to_structured_output() -> None:
         window=4,
     ).run("q", {}, Out)
     assert run.output == Out(value=3)
+
+
+def _structured_agent(structured: Any) -> ToolCallingAgent:
+    model = ScriptedChatModel(responses=[], structured=structured)
+    return ToolCallingAgent(
+        model,
+        name="architect",
+        system_prompt="s",
+        tools=[],
+        max_iterations=3,
+        window=4,
+    )
+
+
+@pytest.mark.parametrize(
+    ("structured", "expected"),
+    [
+        ({"summary": 3, "extra": "x" * 5000}, "summary"),
+        ({}, "summary"),
+        (OutputParserException("invalid json"), "invalid json"),
+    ],
+    ids=["wrong-type", "missing-field", "unparseable"],
+)
+def test_rejected_structured_output_is_a_typed_error(
+    structured: Any, expected: str
+) -> None:
+    with pytest.raises(StructuredOutputError) as caught:
+        _structured_agent(structured).run("q", {}, AgentReport)
+    error = caught.value
+    assert error.schema == "AgentReport"
+    assert any(expected in e for e in error.errors)
+    assert "x" * 100 not in str(error)  # model input is not echoed back
+    assert error.__cause__ is not None
+
+
+@pytest.mark.parametrize(
+    "failure", [ConnectionError("down"), TimeoutError("slow"), KeyError("x")]
+)
+def test_provider_and_programming_errors_are_not_schema_errors(
+    failure: Exception,
+) -> None:
+    with pytest.raises(type(failure)):
+        _structured_agent(failure).run("q", {}, AgentReport)
 
 
 def test_prompt_library_injects_style_and_prefers_overrides(

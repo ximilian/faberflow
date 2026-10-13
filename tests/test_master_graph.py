@@ -40,7 +40,14 @@ from faberflow.state import (
     TaskStatus,
 )
 from faberflow.tools import WriteRestrictedError
-from tests.conftest import FakeSuite, RunnerFaults, git, invoke_tool, report
+from tests.conftest import (
+    FakeSuite,
+    RunnerFaults,
+    git,
+    invoke_tool,
+    report,
+    script_architect,
+)
 
 SESSION = "proj-alpha-001"
 
@@ -604,3 +611,94 @@ def test_failed_read_only_planning_call_reruns_on_continue(
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
     assert _calls(fake_suite, "business_analyst") == 2
+
+
+def _architect_feedback(fake_suite: FakeSuite) -> list[str]:
+    return [c[1] for c in fake_suite.calls if c[0] == "software_architect"]
+
+
+def test_invalid_plans_get_bounded_feedback(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    script_architect(fake_suite, ["schema", "ownership"])
+    start_master(graphs, SESSION, "objective")
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+    feedback = _architect_feedback(fake_suite)
+    assert len(feedback) == 3
+    assert "at least 1 item" in feedback[1]
+    assert "human-owned" in feedback[2] and "at least 1 item" not in feedback[2]
+    state = _state(graphs)
+    assert state.plan is not None and state.plan_attempts == 0
+
+
+@pytest.mark.parametrize("mode", ["schema", "ownership"])
+def test_exhausted_planning_pauses_without_an_approvable_plan(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite, mode: str
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    root = runtime.paths.root
+    start_master(graphs, SESSION, "objective")
+    script_architect(fake_suite, [mode] * 3)
+    apply_gate_decision(
+        graphs,
+        SESSION,
+        "task_approval",
+        HumanDecision(action="reject", feedback="smaller tasks"),
+    )
+    snapshot = continue_master(graphs, SESSION)
+    assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
+    exhausted = _state(graphs)
+    assert exhausted.plan is None and exhausted.plan_attempts == 3
+    assert exhausted.plan_diagnostics
+    assert len(_architect_feedback(fake_suite)) == 4
+
+    # The previously rejected plan can no longer be approved.
+    apply_gate_decision(
+        graphs, SESSION, "task_approval", HumanDecision(action="approve")
+    )
+    assert tuple(continue_master(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+    assert "setup" not in git(root, "branch", "--list")
+    assert len(_architect_feedback(fake_suite)) == 4
+
+    apply_gate_decision(
+        graphs,
+        SESSION,
+        "task_approval",
+        HumanDecision(action="retry", feedback="one task per op"),
+    )
+    assert tuple(continue_master(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+    feedback = _architect_feedback(fake_suite)
+    assert len(feedback) == 5 and "one task per op" in feedback[-1]
+    assert _state(graphs).plan is not None
+    _approve_plan(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_INTEGRATION,)
+
+
+def test_rejected_plan_attempt_is_not_requested_again_on_replay(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    script_architect(fake_suite, ["schema"])
+    original = AuditLog.master
+    crashed: list[str] = []
+
+    def crash_once(self, event, **fields):
+        if (
+            event == "node_end"
+            and fields.get("node") == "software_architect"
+            and not crashed
+        ):
+            crashed.append("x")
+            raise OSError("crash before the checkpoint")
+        return original(self, event, **fields)
+
+    monkeypatch.setattr(AuditLog, "master", crash_once)
+    with pytest.raises(OSError):
+        start_master(graphs, SESSION, "objective")
+    snapshot = continue_master(graphs, SESSION)
+    assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
+    assert len(_architect_feedback(fake_suite)) == 2

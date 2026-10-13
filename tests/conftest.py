@@ -11,7 +11,7 @@ import pytest
 import yaml
 from langchain_core.runnables import RunnableConfig
 
-from faberflow.agents import AgentRun
+from faberflow.agents import AgentRun, StructuredOutputError
 from faberflow.config import default_config, dump_config
 from faberflow.harness import TestRunner
 from faberflow.paths import ProjectPaths
@@ -240,6 +240,31 @@ class FakeSuite:
 @pytest.fixture
 def fake_suite() -> FakeSuite:
     return FakeSuite()
+
+
+def script_architect(fake_suite: FakeSuite, modes: list[str]) -> None:
+    """Each architect call pops a mode: `schema`, `ownership` or valid."""
+    original = fake_suite.software_architect
+
+    def architect(
+        objective, context, requirements, feedback, config, audit=None
+    ):
+        plan = original(
+            objective, context, requirements, feedback, config, audit
+        )
+        mode = modes.pop(0) if modes else "valid"
+        if mode == "schema":
+            raise StructuredOutputError(
+                "ArchitecturePlan", ["tasks: List should have at least 1 item"]
+            )
+        if mode == "ownership":
+            bad = plan.tasks[0].model_copy(
+                update={"mutates_modules": ["pyproject.toml"]}
+            )
+            return plan.model_copy(update={"tasks": [bad, *plan.tasks[1:]]})
+        return plan
+
+    fake_suite.software_architect = architect  # type: ignore[method-assign]
 
 
 @pytest.fixture
