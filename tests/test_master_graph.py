@@ -7,10 +7,12 @@ from pathlib import Path
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from faberflow.audit import AuditLog
 from faberflow.config import load_config
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
     GATE_INTEGRATION,
+    GATE_MERGE_CONFLICT,
     GATE_TASK_APPROVAL,
     Runtime,
     build_graphs,
@@ -30,7 +32,8 @@ from faberflow.session import (
     start_master,
 )
 from faberflow.state import HumanDecision, MasterPhase, MasterState, TaskStatus
-from tests.conftest import FakeSuite, git
+from faberflow.tools import WriteRestrictedError
+from tests.conftest import FakeSuite, git, invoke_tool, report
 
 SESSION = "proj-alpha-001"
 
@@ -65,19 +68,27 @@ def test_full_pipeline_with_structural_merge(
 ) -> None:
     graphs = build_graphs(runtime, saver)
     root = runtime.paths.root
+    main_before = git(root, "rev-parse", "main")
     snapshot = start_master(graphs, SESSION, "Add add and mul operations")
     assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
     planned = _state(graphs)
     assert planned.phase is MasterPhase.AWAITING_APPROVAL
-    assert "chore(faberflow): pre-stub" in git(root, "log", "-1", "--format=%s")
-    assert "raise NotImplementedError" in (root / "calc/add.py").read_text()
+    assert not (root / "calc/add.py").exists()  # nothing written pre-approval
 
     _approve_plan(graphs)
+    assert git(root, "rev-parse", "main") == main_before
+    setup = runtime.paths.setup_worktree(SESSION)
+    assert "pre-stub" in git(setup, "log", "-1", "--format=%s")
+    assert "raise NotImplementedError" in (setup / "calc/add.py").read_text()
     snapshot = master_snapshot(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_INTEGRATION,)
     state = _state(graphs)
     assert {r.status for r in state.tasks.values()} == {TaskStatus.COMPLETED}
     assert state.merged == ["t-add", "t-mul"]
+    assert (
+        state.verified_commit
+        == git(Path(state.integration_path), "rev-parse", "HEAD").strip()
+    )
     assert (
         state.latest_test_result is not None and state.latest_test_result.passed
     )
@@ -122,6 +133,7 @@ def test_full_pipeline_with_structural_merge(
         "t-add",
         "t-mul",
         "_integration",
+        "_setup",
     }
     purge_orphans(runtime, orphans)
     assert not (runtime.paths.worktrees_dir / SESSION).exists()
@@ -130,11 +142,12 @@ def test_full_pipeline_with_structural_merge(
     )
 
 
-def test_plan_rejection_reverts_stubs_and_replans(
+def test_plan_rejection_never_touches_the_base_branch(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
     graphs = build_graphs(runtime, saver)
     root = runtime.paths.root
+    main_before = git(root, "rev-parse", "main")
     start_master(graphs, SESSION, "objective")
     apply_gate_decision(
         graphs,
@@ -145,10 +158,158 @@ def test_plan_rejection_reverts_stubs_and_replans(
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
     assert ("software_architect", "smaller tasks") in fake_suite.calls
-    subjects = git(root, "log", "--format=%s").splitlines()
-    assert subjects[1].startswith("Revert") and subjects[0].startswith(
-        "chore(faberflow)"
+    apply_gate_decision(
+        graphs, SESSION, "task_approval", HumanDecision(action="abort")
     )
+    assert continue_master(graphs, SESSION).next == ()
+    assert git(root, "rev-parse", "main") == main_before
+    assert git(root, "status", "--porcelain") == ""
+
+
+def test_setup_replay_after_commit_does_not_duplicate(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    start_master(graphs, SESSION, "objective")
+    apply_gate_decision(
+        graphs, SESSION, "task_approval", HumanDecision(action="approve")
+    )
+    original = AuditLog.master
+
+    def crash_after_setup(self, event, **fields):
+        if event == "node_end" and fields.get("node") == "phase_setup":
+            raise OSError("crash after commit, before checkpoint")
+        return original(self, event, **fields)
+
+    monkeypatch.setattr(AuditLog, "master", crash_after_setup)
+    with pytest.raises(OSError):
+        continue_master(graphs, SESSION)
+    setup = runtime.paths.setup_worktree(SESSION)
+    first = git(setup, "rev-parse", "HEAD").strip()
+
+    monkeypatch.setattr(AuditLog, "master", original)
+    snapshot = continue_master(graphs, SESSION)
+    assert tuple(snapshot.next) == (GATE_INTEGRATION,)
+    assert git(setup, "rev-parse", "HEAD").strip() == first
+    assert _state(graphs).base_commit == first
+    subjects = git(setup, "log", "--format=%s").splitlines()
+    assert sum("pre-stub" in s for s in subjects) == 1
+
+
+def test_green_cannot_pass_by_rewriting_tests(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+
+    def cheating_green(
+        task, contracts, file_cache, feedback, config, audit=None
+    ):
+        worktree = Path(config["configurable"]["worktree_path"])
+        with pytest.raises(WriteRestrictedError):
+            invoke_tool(
+                "write_whole_file",
+                config,
+                filepath=task.test_files[0],
+                content="def test_add():\n    assert True\n",
+            )
+        # Out-of-band edits are caught by the change check before any commit.
+        (worktree / task.test_files[0]).write_text(
+            "def test_add():\n    assert True\n"
+        )
+        return report("cheated")
+
+    fake_suite.phase_green = cheating_green  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_BLOCKED_TASKS,)
+    record = _state(graphs).tasks["t-add"]
+    assert record.status is TaskStatus.BLOCKED
+    assert "tests/test_add.py" in record.error
+    worktree = runtime.paths.task_worktree(SESSION, "t-add")
+    assert "green phase" not in git(worktree, "log", "--format=%s")
+
+
+def test_writer_cannot_change_tests_and_approval_binds_commit(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    original_writer = fake_suite.technical_writer
+
+    def sneaky_writer(plan, requirements, config, audit=None):
+        with pytest.raises(WriteRestrictedError):
+            invoke_tool(
+                "write_whole_file",
+                config,
+                filepath="tests/test_add.py",
+                content="def test_add():\n    assert False\n",
+            )
+        return original_writer(plan, requirements, config, audit)
+
+    fake_suite.technical_writer = sneaky_writer  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_INTEGRATION,)
+    state = _state(graphs)
+    integration = Path(state.integration_path)
+    assert "docs(faberflow)" in git(integration, "log", "-1", "--format=%s")
+
+    # A change after verification invalidates the pending approval.
+    (integration / "tests" / "test_add.py").write_text(
+        "def test_add():\n    assert False\n"
+    )
+    git(integration, "commit", "-qam", "break")
+    apply_gate_decision(
+        graphs, SESSION, "integration_decision", HumanDecision(action="approve")
+    )
+    snapshot = continue_master(graphs, SESSION)
+    assert tuple(snapshot.next) == (GATE_MERGE_CONFLICT,)
+    final = _state(graphs)
+    assert final.phase is not MasterPhase.COMPLETED
+    assert final.approved_commit == ""
+    assert "Final verification failed" in (final.merge_conflict.details or "")
+
+
+def test_failed_task_prevents_completion(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.green_failures["t-mul"] = 10
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+    blocked = list_blocked_tasks(graphs, saver, SESSION)
+    resume_task(graphs, blocked[0], HumanDecision(action="abort"))
+    snapshot = continue_master(graphs, SESSION)
+    assert snapshot.next == ()
+    final = _state(graphs)
+    assert final.phase is MasterPhase.ABORTED
+    assert "t-mul" in final.error
+
+
+def test_invalid_plans_are_sent_back_to_the_architect(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    original = fake_suite.software_architect
+
+    def sloppy_architect(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        if len(fake_suite.calls) > 2:
+            return plan
+        bad = plan.tasks[0].model_copy(
+            update={"mutates_modules": ["pyproject.toml"]}
+        )
+        return plan.model_copy(update={"tasks": [bad, *plan.tasks[1:]]})
+
+    fake_suite.software_architect = sloppy_architect  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    feedback = [c[1] for c in fake_suite.calls if c[0] == "software_architect"]
+    assert len(feedback) == 2 and "human-owned" in feedback[1]
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
 
 
 def test_blocked_task_does_not_stop_siblings_and_resumes(
@@ -239,7 +400,7 @@ def test_unit_test_failures_escalate_after_reconciliation_retries(
     state = _state(graphs)
     graphs.master.update_state(
         {"configurable": {"thread_id": SESSION}},
-        {"base_commit": git(root, "rev-parse", "HEAD").strip()},
+        {"planning_base": git(root, "rev-parse", "HEAD").strip()},
     )
     assert state.plan is not None
     _approve_plan(graphs)

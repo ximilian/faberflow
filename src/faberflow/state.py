@@ -276,6 +276,8 @@ class MasterState(_Model):
     requirements: Requirements | None = None
     plan: ArchitecturePlan | None = None
     plan_feedback: str = ""
+    # Base-branch commit the plan was made against; setup branches from it.
+    planning_base: str = ""
     base_commit: str = ""
     setup_commit: str = ""
 
@@ -295,6 +297,8 @@ class MasterState(_Model):
     latest_test_result: TestResult | None = None
 
     integration_decision: HumanDecision | None = None
+    verified_commit: str = ""
+    approved_commit: str = ""
     docs_summary: str = ""
     error: str = ""
 

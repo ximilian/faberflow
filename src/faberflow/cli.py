@@ -225,11 +225,12 @@ def _render_plan(state: MasterState) -> None:
         )
     console.print(table)
     if state.plan.contracts:
-        contracts = Table(title="Pre-stubbed interface contracts")
+        contracts = Table(title="Interface contracts (stubbed after approval)")
         contracts.add_column("Module")
         contracts.add_column("Symbol")
+        contracts.add_column("Stub")
         for c in state.plan.contracts:
-            contracts.add_row(c.module_path, c.symbol)
+            contracts.add_row(c.module_path, c.symbol, c.stub_code.strip())
         console.print(contracts)
 
 
@@ -284,9 +285,11 @@ def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
             Panel(
                 f"Integration branch: [bold]{state.integration_branch}[/]\n"
                 f"Worktree: {state.integration_path}\n"
+                f"Verified commit: [bold]{state.verified_commit[:12]}[/] "
+                "(docs updated, full suite passed)\n"
                 f"Merged tasks: {', '.join(state.merged) or '-'}\n\n"
                 "Run your manual end-to-end checks in the integration "
-                "worktree before approving.",
+                "worktree before approving. Any change re-runs verification.",
                 title="Human integration gate",
                 border_style="green",
             )
@@ -309,6 +312,12 @@ def _drive(graphs: Graphs, session_id: str) -> None:
                 f"[bold green]Session {session_id} finished[/] "
                 f"— phase: {state.phase}"
             )
+            if state.error:
+                console.print(f"[red]{state.error}[/]")
+            if state.approved_commit:
+                console.print(
+                    f"Approved commit: [bold]{state.approved_commit}[/]"
+                )
             if state.integration_branch:
                 console.print(
                     f"Integration branch: [bold]{state.integration_branch}[/]"
@@ -435,7 +444,7 @@ def run(
                         "an objective is required to start a session"
                     )
                 with console.status(
-                    "Planning (context → analyst → architect → setup)..."
+                    "Planning (context → analyst → architect)..."
                 ):
                     start_master(graphs, session_id, objective)
             _drive(graphs, session_id)

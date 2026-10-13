@@ -12,5 +12,6 @@ The tests are validated with a two-pass protocol:
 Rules:
 - Import only symbols that exist in the stubbed interfaces.
 - Cover every acceptance criterion with at least one focused test.
-- Do not modify production source files.
+- Do not modify any other file: only the declared test files are writable, and any other change
+  is reverted before the tests run.
 - When feedback from a rejected attempt is provided, fix exactly the reported problem.

@@ -8,6 +8,7 @@ from pathlib import Path
 
 FABERFLOW_DIRNAME = ".faberflow"
 INTEGRATION_WORKTREE = "_integration"
+SETUP_WORKTREE = "_setup"
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -109,6 +110,9 @@ class ProjectPaths:
     def integration_worktree(self, session_id: str) -> Path:
         return self.session_worktrees(session_id) / INTEGRATION_WORKTREE
 
+    def setup_worktree(self, session_id: str) -> Path:
+        return self.session_worktrees(session_id) / SETUP_WORKTREE
+
     def read_current_session(self) -> str | None:
         if not self.session_file.is_file():
             return None
@@ -126,8 +130,12 @@ class ProjectPaths:
 def task_branch(
     session_id: str, task_id: str, prefix: str = "faberflow"
 ) -> str:
-    return f"{prefix}/{session_id}/{task_id}"
+    return f"{prefix}/{session_id}/tasks/{task_id}"
 
 
 def integration_branch(session_id: str, prefix: str = "faberflow") -> str:
     return f"{prefix}/{session_id}/integration"
+
+
+def setup_branch(session_id: str, prefix: str = "faberflow") -> str:
+    return f"{prefix}/{session_id}/setup"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,13 @@ from faberflow.graph.runtime import (
 )
 from faberflow.graph.task_graph import HUMAN_BLOCKER_GATE
 from faberflow.merge import structural_merge
-from faberflow.paths import integration_branch, task_branch, task_thread_id
+from faberflow.paths import (
+    integration_branch,
+    setup_branch,
+    task_branch,
+    task_thread_id,
+)
+from faberflow.policy import AccessPolicy, plan_errors
 from faberflow.scheduler import select_wave
 from faberflow.state import (
     MasterPhase,
@@ -54,6 +61,11 @@ GATE_DECISION_FIELD = {
     GATE_INTEGRATION: "integration_decision",
 }
 _ACTIVE = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.BLOCKED)
+MAX_PLAN_ATTEMPTS = 3
+
+
+class PlanValidationError(RuntimeError):
+    pass
 
 
 def _read(path: Path, limit: int = 20_000) -> str:
@@ -73,7 +85,10 @@ def resolve_context(rt: Runtime) -> ProjectContext:
 def apply_contract_stubs(
     rt: Runtime, root: Path, state: MasterState
 ) -> list[str]:
-    """Pre-stub every shared interface contract; never overwrite symbols."""
+    """Pre-stub every shared interface contract; never overwrite symbols.
+
+    Idempotent, so a replay after a partial run converges.
+    """
     assert state.plan is not None
     tool_rt = ToolRuntime(root.resolve(), rt.driver)
     touched: list[str] = []
@@ -152,7 +167,13 @@ def build_master_graph(
     # ------------------------------------------------------------ planning
 
     def context_resolver(state: MasterState) -> dict[str, Any]:
-        return {"context": resolve_context(rt), "phase": MasterPhase.PLANNING}
+        return {
+            "context": resolve_context(rt),
+            "planning_base": git.resolve_commit(
+                root, rt.config.git.base_branch
+            ),
+            "phase": MasterPhase.PLANNING,
+        }
 
     def business_analyst(state: MasterState) -> dict[str, Any]:
         assert state.context is not None
@@ -164,41 +185,76 @@ def build_master_graph(
 
     def software_architect(state: MasterState) -> dict[str, Any]:
         assert state.context is not None and state.requirements is not None
-        plan = rt.suite.software_architect(
-            state.objective,
-            state.context,
-            state.requirements,
-            state.plan_feedback,
-            rt.tool_config(root),
-            hook(state, "software_architect"),
+        feedback = state.plan_feedback
+        for _ in range(MAX_PLAN_ATTEMPTS):
+            plan = rt.suite.software_architect(
+                state.objective,
+                state.context,
+                state.requirements,
+                feedback,
+                rt.tool_config(root, AccessPolicy.read_only("architect")),
+                hook(state, "software_architect"),
+            )
+            errors = plan_errors(plan, rt.driver)
+            if not errors:
+                return {
+                    "plan": plan,
+                    "task_approval": None,
+                    "phase": MasterPhase.AWAITING_APPROVAL,
+                }
+            listed = "\n".join(f"- {e}" for e in errors)
+            feedback = (
+                f"{state.plan_feedback}\n\nThe previous plan was invalid:\n"
+                f"{listed}"
+            ).strip()
+        raise PlanValidationError(
+            f"architect produced invalid plans {MAX_PLAN_ATTEMPTS} times:\n"
+            + "\n".join(errors)
         )
-        return {"plan": plan, "task_approval": None}
 
     def phase_setup(state: MasterState) -> dict[str, Any]:
-        base = rt.config.git.base_branch
-        if git.current_branch(root) != base:
-            raise RuntimeError(
-                f"PhaseSetup must run on {base!r}; "
-                "checkout it in the sandbox and resume."
-            )
-        if git.run_git(
-            root, "status", "--porcelain", "--untracked-files=no"
-        ).strip():
-            raise RuntimeError(
-                "the base branch has uncommitted changes; "
-                "commit or stash them and resume."
-            )
-        touched = apply_contract_stubs(rt, root, state)
-        message = (
-            "chore(faberflow): pre-stub interface contracts "
-            f"[{state.session_id}]"
+        """Commit approved stubs on the session's setup branch, exactly once.
+
+        The operation id derives from the checkpointed plan, so a replay after
+        a crash finds the earlier commit by its trailer instead of redoing it.
+        """
+        assert state.plan is not None and state.planning_base
+        digest = hashlib.sha256(state.plan.model_dump_json().encode())
+        operation = f"{state.session_id}:setup:{digest.hexdigest()[:16]}"
+        wt = rt.worktrees.ensure(
+            rt.paths.setup_worktree(state.session_id),
+            setup_branch(state.session_id, prefix),
+            state.planning_base,
         )
-        sha = git.commit_all(root, message, paths=touched) if touched else None
-        return {
-            "base_commit": sha or git.head_commit(root),
-            "setup_commit": sha or "",
-            "phase": MasterPhase.AWAITING_APPROVAL,
-        }
+        head = git.head_commit(wt)
+        if git.commit_operation(wt) == operation:
+            sha = head
+        elif head != state.planning_base:
+            raise RuntimeError(
+                f"setup branch in {wt} has unexpected commits; "
+                "inspect it before resuming"
+            )
+        else:
+            allowed = {c.module_path for c in state.plan.contracts}
+            stray = sorted(set(git.changed_paths(wt)) - allowed)
+            if stray:
+                raise RuntimeError(
+                    f"setup worktree {wt} has unexpected changes: "
+                    f"{', '.join(stray)}"
+                )
+            touched = apply_contract_stubs(rt, wt, state)
+            message = git.with_operation(
+                "chore(faberflow): pre-stub interface contracts "
+                f"[{state.session_id}]",
+                operation,
+            )
+            changed = git.changed_paths(wt)
+            sha = (
+                git.commit_all(wt, message, paths=changed)
+                if touched or changed
+                else None
+            ) or head
+        return {"base_commit": sha, "setup_commit": sha, "route": "dispatch"}
 
     def gate_human_task_approval(state: MasterState) -> dict[str, Any]:
         decision = state.task_approval
@@ -219,20 +275,13 @@ def build_master_graph(
             return {
                 "tasks": records,
                 "phase": MasterPhase.EXECUTING,
-                "route": "dispatch",
+                "route": "phase_setup",
             }
-        if state.setup_commit:
-            git.revert(root, state.setup_commit)
         if decision.action == "abort":
-            return {
-                "phase": MasterPhase.ABORTED,
-                "route": END,
-                "setup_commit": "",
-            }
+            return {"phase": MasterPhase.ABORTED, "route": END}
         return {
             "plan_feedback": decision.feedback,
             "task_approval": None,
-            "setup_commit": "",
             "route": "software_architect",
         }
 
@@ -258,12 +307,8 @@ def build_master_graph(
             return GATE_BLOCKED_TASKS
         return "prepare_reconciliation"
 
-    def after_approval(state: MasterState) -> list[Send] | str:
-        return (
-            dispatch_or_route(state)
-            if state.route == "dispatch"
-            else state.route
-        )
+    def after_setup(state: MasterState) -> list[Send] | str:
+        return dispatch_or_route(state)
 
     def run_task(dispatch: TaskDispatch) -> dict[str, Any]:
         task_id = dispatch.task.task_id
@@ -339,6 +384,15 @@ def build_master_graph(
 
     def prepare_reconciliation(state: MasterState) -> dict[str, Any]:
         assert state.plan is not None
+        failed = sorted(
+            t for t, r in state.tasks.items() if r.status is TaskStatus.FAILED
+        )
+        if failed:
+            return {
+                "phase": MasterPhase.ABORTED,
+                "error": f"tasks failed or were aborted: {', '.join(failed)}",
+                "route": END,
+            }
         branch = integration_branch(state.session_id, prefix)
         path = rt.worktrees.ensure(
             rt.paths.integration_worktree(state.session_id),
@@ -421,13 +475,13 @@ def build_master_graph(
         wt = Path(state.integration_path)
         result = rt.test_runner().run(wt, list(rt.driver.default_test_target))
         update: dict[str, Any] = {"latest_test_result": result}
-        if result.outcome in (TestOutcome.PASSED, TestOutcome.NO_TESTS):
+        if result.outcome is TestOutcome.PASSED:
             if state.merge_queue:
                 return {**update, "route": "task_fan_in"}
             return {
                 **update,
-                "route": GATE_INTEGRATION,
-                "phase": MasterPhase.AWAITING_INTEGRATION,
+                "route": "technical_writer",
+                "phase": MasterPhase.DOCUMENTING,
             }
         if state.reconcile_retries >= limits.max_reconcile_retries:
             conflict = MergeConflict(
@@ -448,16 +502,31 @@ def build_master_graph(
         assert state.plan is not None and state.latest_test_result is not None
         wt = Path(state.integration_path)
         merged_tasks = [state.plan.task(t) for t in state.merged]
+        policy = AccessPolicy.for_paths(
+            "reconciliation",
+            {m for t in merged_tasks for m in t.mutates_modules},
+        )
         rt.suite.reconciliation(
             merged_tasks,
             state.latest_test_result.output,
-            rt.tool_config(wt),
+            rt.tool_config(wt, policy),
             hook(state, "reconciliation", state.current_merge or "integration"),
         )
+        changed = git.changed_paths(wt)
+        unexpected = policy.unexpected(changed)
+        if unexpected:
+            conflict = MergeConflict(
+                task_id=state.current_merge,
+                files=unexpected,
+                details="Changes outside the merged tasks' owned modules; "
+                "revert them in the integration worktree and resume.",
+            )
+            return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
         git.commit_all(
             wt,
             f"fix(faberflow): reconcile integration seams "
             f"({state.current_merge})",
+            paths=changed,
         )
         return {
             "reconcile_retries": state.reconcile_retries + 1,
@@ -514,31 +583,79 @@ def build_master_graph(
             "route": "run_unit_tests",
         }
 
+    def technical_writer(state: MasterState) -> dict[str, Any]:
+        assert state.plan is not None
+        wt = Path(state.integration_path)
+        policy = AccessPolicy.for_docs("technical_writer")
+        run = rt.suite.technical_writer(
+            state.plan,
+            state.requirements,
+            rt.tool_config(wt, policy),
+            hook(state, "technical_writer"),
+        )
+        changed = git.changed_paths(wt)
+        unexpected = policy.unexpected(changed)
+        if unexpected:
+            conflict = MergeConflict(
+                task_id=state.current_merge,
+                files=unexpected,
+                details="The technical writer changed non-documentation "
+                "files; revert them in the integration worktree and resume.",
+            )
+            return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
+        git.commit_all(
+            wt,
+            f"docs(faberflow): synchronise documentation [{state.session_id}]",
+            paths=changed,
+        )
+        return {
+            "docs_summary": run.output.summary if run.output else "",
+            "route": "final_verification",
+        }
+
+    def final_verification(state: MasterState) -> dict[str, Any]:
+        wt = Path(state.integration_path)
+        dirty = git.changed_paths(wt)
+        if dirty:
+            conflict = MergeConflict(
+                task_id=state.current_merge,
+                files=dirty,
+                details="Uncommitted changes in the integration worktree; "
+                "commit or revert them and resume.",
+            )
+            return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
+        result = rt.test_runner().run(wt, list(rt.driver.default_test_target))
+        if result.outcome is not TestOutcome.PASSED:
+            conflict = MergeConflict(
+                task_id=state.current_merge,
+                details=f"Final verification failed ({result.outcome}).",
+            )
+            return {
+                "latest_test_result": result,
+                "merge_conflict": conflict,
+                "route": GATE_MERGE_CONFLICT,
+            }
+        return {
+            "latest_test_result": result,
+            "verified_commit": git.head_commit(wt),
+            "integration_decision": None,
+            "phase": MasterPhase.AWAITING_INTEGRATION,
+            "route": GATE_INTEGRATION,
+        }
+
     def gate_human_integration(state: MasterState) -> dict[str, Any]:
         decision = state.integration_decision
         if decision is None:
             return {"route": GATE_INTEGRATION}
-        if decision.action == "approve":
-            return {
-                "phase": MasterPhase.DOCUMENTING,
-                "route": "technical_writer",
-            }
-        return {"phase": MasterPhase.ABORTED, "route": END}
-
-    def technical_writer(state: MasterState) -> dict[str, Any]:
-        assert state.plan is not None
+        if decision.action != "approve":
+            return {"phase": MasterPhase.ABORTED, "route": END}
         wt = Path(state.integration_path)
-        run = rt.suite.technical_writer(
-            state.plan,
-            state.requirements,
-            rt.tool_config(wt),
-            hook(state, "technical_writer"),
-        )
-        git.commit_all(
-            wt,
-            f"docs(faberflow): synchronise documentation [{state.session_id}]",
-        )
-        return {"docs_summary": run.output.summary if run.output else ""}
+        if git.head_commit(wt) != state.verified_commit or git.changed_paths(
+            wt
+        ):
+            # The approved tree changed after verification: verify again.
+            return {"integration_decision": None, "route": "final_verification"}
+        return {"approved_commit": state.verified_commit, "route": "finalize"}
 
     def finalize(state: MasterState) -> dict[str, Any]:
         return {"phase": MasterPhase.COMPLETED}
@@ -560,6 +677,7 @@ def build_master_graph(
         GATE_MERGE_CONFLICT: gate_human_merge_conflict,
         GATE_INTEGRATION: gate_human_integration,
         "technical_writer": technical_writer,
+        "final_verification": final_verification,
         "finalize": finalize,
     }
     for name, fn in nodes.items():
@@ -577,13 +695,13 @@ def build_master_graph(
     graph.add_edge(START, "context_resolver")
     graph.add_edge("context_resolver", "business_analyst")
     graph.add_edge("business_analyst", "software_architect")
-    graph.add_edge("software_architect", "phase_setup")
-    graph.add_edge("phase_setup", GATE_TASK_APPROVAL)
+    graph.add_edge("software_architect", GATE_TASK_APPROVAL)
     graph.add_conditional_edges(
         GATE_TASK_APPROVAL,
-        after_approval,
-        [*dispatch_targets, "software_architect", GATE_TASK_APPROVAL, END],
+        by_route,
+        ["phase_setup", "software_architect", GATE_TASK_APPROVAL, END],
     )
+    graph.add_conditional_edges("phase_setup", after_setup, dispatch_targets)
     graph.add_edge("run_task", "task_barrier")
     graph.add_conditional_edges(
         "task_barrier", dispatch_or_route, dispatch_targets
@@ -592,7 +710,9 @@ def build_master_graph(
         GATE_BLOCKED_TASKS, dispatch_or_route, dispatch_targets
     )
     graph.add_conditional_edges(
-        "prepare_reconciliation", by_route, ["task_fan_in", "run_unit_tests"]
+        "prepare_reconciliation",
+        by_route,
+        ["task_fan_in", "run_unit_tests", END],
     )
     graph.add_edge("task_fan_in", "structural_merge")
     graph.add_conditional_edges(
@@ -603,21 +723,36 @@ def build_master_graph(
         by_route,
         [
             "task_fan_in",
-            GATE_INTEGRATION,
+            "technical_writer",
             "reconciliation_agent",
             GATE_MERGE_CONFLICT,
         ],
     )
-    graph.add_edge("reconciliation_agent", "run_unit_tests")
+    graph.add_conditional_edges(
+        "reconciliation_agent",
+        by_route,
+        ["run_unit_tests", GATE_MERGE_CONFLICT],
+    )
     graph.add_conditional_edges(
         GATE_MERGE_CONFLICT,
         by_route,
         ["run_unit_tests", GATE_MERGE_CONFLICT, END],
     )
     graph.add_conditional_edges(
-        GATE_INTEGRATION, by_route, ["technical_writer", GATE_INTEGRATION, END]
+        "technical_writer",
+        by_route,
+        ["final_verification", GATE_MERGE_CONFLICT],
     )
-    graph.add_edge("technical_writer", "finalize")
+    graph.add_conditional_edges(
+        "final_verification",
+        by_route,
+        [GATE_INTEGRATION, GATE_MERGE_CONFLICT],
+    )
+    graph.add_conditional_edges(
+        GATE_INTEGRATION,
+        by_route,
+        ["finalize", "final_verification", GATE_INTEGRATION, END],
+    )
     graph.add_edge("finalize", END)
     return graph.compile(
         checkpointer=checkpointer, interrupt_before=list(MASTER_GATES)

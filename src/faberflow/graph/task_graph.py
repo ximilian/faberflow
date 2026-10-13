@@ -15,11 +15,13 @@ from faberflow.agents import AuditHook
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, logged_task_node, task_audit_hook
 from faberflow.harness import evaluate_red
+from faberflow.policy import AccessPolicy
 from faberflow.state import (
     SyntaxIssue,
     TaskStatus,
     TDDPhase,
     TDDTaskState,
+    TechnicalTask,
     TestOutcome,
 )
 
@@ -45,19 +47,34 @@ def find_syntax_issue(rt: Runtime, worktree: Path) -> SyntaxIssue | None:
     return None
 
 
-def revert_production_changes(rt: Runtime, worktree: Path) -> list[str]:
-    """PhaseRed may only touch tests: restore any production file it changed."""
-    reverted: list[str] = []
-    tracked = set(git.run_git(worktree, "ls-files").splitlines())
-    for rel in git.changed_files(worktree):
-        if not rt.driver.handles(rel) or rt.driver.is_test_file(rel):
-            continue
-        if rel in tracked:
+def revert_unexpected(worktree: Path, policy: AccessPolicy) -> list[str]:
+    """Restore every changed path the phase's policy does not allow."""
+    changed = git.changed_paths(worktree)
+    unexpected = policy.unexpected(changed)
+    if not unexpected:
+        return []
+    in_head = set(
+        git.run_git(
+            worktree, "ls-tree", "-r", "-z", "--name-only", "HEAD"
+        ).split("\0")
+    )
+    for rel in unexpected:
+        if rel in in_head:
             git.run_git(worktree, "checkout", "HEAD", "--", rel)
         else:
+            git.run_git(
+                worktree, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel
+            )
             (worktree / rel).unlink(missing_ok=True)
-        reverted.append(rel)
-    return reverted
+    return unexpected
+
+
+def red_policy(task: TechnicalTask) -> AccessPolicy:
+    return AccessPolicy.for_paths("phase_red", task.test_files)
+
+
+def green_policy(task: TechnicalTask, role: str) -> AccessPolicy:
+    return AccessPolicy.for_paths(role, task.mutates_modules)
 
 
 def _blocked(reason: str) -> dict[str, Any]:
@@ -84,7 +101,7 @@ def build_task_graph(
             state.task,
             state.contracts,
             state.feedback,
-            rt.tool_config(state.worktree_path),
+            rt.tool_config(state.worktree_path, red_policy(state.task)),
             hook(state, "phase_red"),
         )
         return {
@@ -95,19 +112,23 @@ def build_task_graph(
 
     def verify_red(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
-        reverted = revert_production_changes(rt, worktree)
+        reverted = revert_unexpected(worktree, red_policy(state.task))
         result = runner.run(
             worktree, rt.driver.test_targets(state.task.test_files)
         )
         verdict = evaluate_red(result)
         prefix = (
-            f"PhaseRed must not modify production code "
+            f"PhaseRed may only write its declared test files "
             f"(reverted: {', '.join(reverted)}). "
             if reverted
             else ""
         )
         if verdict.accepted:
-            git.commit_all(worktree, f"test({state.task.task_id}): red phase")
+            git.commit_all(
+                worktree,
+                f"test({state.task.task_id}): red phase",
+                paths=git.changed_paths(worktree),
+            )
             cache = {
                 rel: (worktree / rel).read_text(encoding="utf-8")[
                     :MAX_CACHED_FILE_CHARS
@@ -144,7 +165,9 @@ def build_task_graph(
             state.contracts,
             state.file_cache,
             state.feedback,
-            rt.tool_config(state.worktree_path),
+            rt.tool_config(
+                state.worktree_path, green_policy(state.task, "phase_green")
+            ),
             hook(state, "phase_green"),
         )
         return {
@@ -154,6 +177,14 @@ def build_task_graph(
 
     def verify_green(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
+        policy = green_policy(state.task, "phase_green")
+        unexpected = policy.unexpected(git.changed_paths(worktree))
+        if unexpected:
+            return _blocked(
+                "Changes outside the task's owned modules: "
+                f"{', '.join(unexpected)}. Revert them (tests are fixed "
+                "after PhaseRed) and resume."
+            )
         issue = find_syntax_issue(rt, worktree)
         if issue is not None:
             if state.syntax_retries >= limits.max_syntax_retries:
@@ -174,9 +205,16 @@ def build_task_graph(
             "syntax_error": None,
             "syntax_retries": 0,
         }
+        if result.outcome is TestOutcome.INFRA_ERROR:
+            return {
+                **update,
+                **_blocked(f"Test command could not run: {result.output}"),
+            }
         if result.outcome is TestOutcome.PASSED:
             sha = git.commit_all(
-                worktree, f"feat({state.task.task_id}): green phase"
+                worktree,
+                f"feat({state.task.task_id}): green phase",
+                paths=git.changed_paths(worktree),
             ) or git.head_commit(worktree)
             return {
                 **update,
@@ -199,12 +237,16 @@ def build_task_graph(
     def syntax_recovery(state: TDDTaskState) -> dict[str, Any]:
         attempt = state.syntax_retries + 1
         assert state.syntax_error is not None
+        owned = set(state.task.mutates_modules)
+        policy = AccessPolicy.for_paths(
+            "syntax_recovery", {state.syntax_error.filepath} & owned
+        )
         run = rt.suite.syntax_recovery(
             state.task,
             state.syntax_error,
             attempt,
             limits.max_syntax_retries,
-            rt.tool_config(state.worktree_path),
+            rt.tool_config(state.worktree_path, policy),
             hook(state, "syntax_recovery"),
         )
         return {
@@ -252,23 +294,29 @@ def build_task_graph(
 
     def phase_refactor(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
+        policy = green_policy(state.task, "phase_refactor")
         run = rt.suite.phase_refactor(
-            state.task, rt.tool_config(worktree), hook(state, "phase_refactor")
+            state.task,
+            rt.tool_config(worktree, policy),
+            hook(state, "phase_refactor"),
         )
+        changed = git.changed_paths(worktree)
         issue = find_syntax_issue(rt, worktree)
         result = (
             None
-            if issue
+            if issue or policy.unexpected(changed)
             else runner.run(
                 worktree, rt.driver.test_targets(state.task.test_files)
             )
         )
-        if issue or result is None or not result.passed:
+        if result is None or not result.passed:
             git.hard_reset(worktree, state.green_commit)
-            note = "Refactor reverted (broke syntax or tests)."
+            note = "Refactor reverted (broke syntax, ownership or tests)."
         else:
             git.commit_all(
-                worktree, f"refactor({state.task.task_id}): refactor phase"
+                worktree,
+                f"refactor({state.task.task_id}): refactor phase",
+                paths=changed,
             )
             note = run.output.summary if run.output else "Refactor applied."
         return {

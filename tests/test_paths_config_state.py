@@ -44,8 +44,10 @@ def test_thread_ids_roundtrip() -> None:
 
 
 def test_branch_names() -> None:
-    assert task_branch("s1", "t1") == "faberflow/s1/t1"
+    assert task_branch("s1", "t1") == "faberflow/s1/tasks/t1"
     assert integration_branch("s1", "ff") == "ff/s1/integration"
+    # A task called `integration` must not collide with the integration branch.
+    assert task_branch("s1", "integration") != integration_branch("s1")
 
 
 def test_project_paths_layout(tmp_path: Path) -> None:
