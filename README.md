@@ -76,6 +76,7 @@ state never re-routes a paused graph.
 | `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
 | `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
+| `operations.py` | Replay journal for agent runs so a re-run node never repeats an agent |
 | `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt) |
 | `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol |
 | `traceback_filter.py` | Language-aware traceback extraction capped at 1,500 tokens |
@@ -162,9 +163,15 @@ There is no backward compatibility while Faberflow is in development: regenerate
   `<prefix>/<session>/tasks/<id>`, integration is `<prefix>/<session>/integration`). The setup
   commit carries a `Faberflow-Operation` trailer, so a replay after a crash reuses it instead of
   committing twice.
+- **Crash-safe replay.** LangGraph re-runs a node whose checkpoint was never written. Every agent
+  run gets an operation id from a checkpointed counter and is recorded in a journal inside the
+  worktree's private git dir (`operations.py`), so a replayed node reuses the recorded result
+  instead of calling the agent again; phase commits carry the same id as a trailer.
 - **Commit-bound approval.** Documentation is written before the final full-suite run; the human
   approves that exact verified commit, and any later change sends the session back to verification.
   `NO_TESTS` never counts as a pass, and a failed or aborted task aborts the session.
+- **Message history** persisted in checkpoints is sanitized and windowed with
+  `limits.message_window`, the same window agents use for their live context.
 - **Structural merge** works on top-level declarations (functions, classes/types, methods, imports,
   assignments) and is conservative: one-sided changes are taken verbatim; competing edits to the
   same declaration, two-sided edits to anonymous statements (e.g. top-level `if`), repeated
@@ -174,7 +181,9 @@ There is no backward compatibility while Faberflow is in development: regenerate
 ## Development
 
 ```bash
-uv sync
-uv run pytest --cov          # Go driver tests are skipped without a Go toolchain
-uv run ruff check src tests
+make install                 # uv sync
+make check                   # ruff lint + pyright + format check + full test suite
+make cov                     # tests with branch coverage
 ```
+
+Go driver tests are skipped without a Go toolchain.

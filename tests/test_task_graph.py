@@ -5,8 +5,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from faberflow.audit import AuditLog
 from faberflow.config import load_config
 from faberflow.graph import (
     HUMAN_BLOCKER_GATE,
@@ -203,3 +205,55 @@ def test_red_phase_cannot_modify_production_code(
         Path(state.worktree_path), "show", "--name-only", "--format=", "HEAD~1"
     )
     assert "calc/add.py" not in red_commit_files
+
+
+@pytest.mark.parametrize("node", ["phase_green", "phase_refactor"])
+def test_agent_node_replay_after_crash_does_not_repeat_work(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+    node: str,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    original = AuditLog.task
+
+    def crash_after(self, agent_name, task_id, event, **fields):
+        if event == "node_end" and fields.get("node") == node:
+            raise OSError("crash after the node's side effects")
+        return original(self, agent_name, task_id, event, **fields)
+
+    monkeypatch.setattr(AuditLog, "task", crash_after)
+    with pytest.raises(OSError):
+        _run(graphs.task, state, config)
+    monkeypatch.setattr(AuditLog, "task", original)
+    _run(graphs.task, None, config)
+
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
+    assert [c[0] for c in fake_suite.calls].count(node) == 1
+    subjects = git(Path(state.worktree_path), "log", "--format=%s").split("\n")
+    assert len(subjects) == len(set(subjects))
+
+
+def test_history_uses_configured_window(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    runtime.config.limits.message_window = 3
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    original_green = fake_suite.phase_green
+
+    def chatty_green(*args, **kwargs):
+        run = original_green(*args, **kwargs)
+        run.messages = [HumanMessage("task")] + [
+            AIMessage(f"thought {i}") for i in range(10)
+        ]
+        return run
+
+    fake_suite.phase_green = chatty_green  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
+    assert 0 < len(final.messages) <= 4  # window + pinned task message

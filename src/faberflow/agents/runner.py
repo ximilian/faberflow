@@ -12,6 +12,7 @@ from langchain_core.messages import (
     AnyMessage,
     HumanMessage,
     SystemMessage,
+    ToolCall,
     ToolMessage,
 )
 from langchain_core.runnables import RunnableConfig
@@ -56,9 +57,7 @@ class ToolCallingAgent:
         self.window = window
         self.audit = audit or (lambda _event, _fields: None)
 
-    def _execute(
-        self, call: dict[str, Any], config: RunnableConfig
-    ) -> ToolMessage:
+    def _execute(self, call: ToolCall, config: RunnableConfig) -> ToolMessage:
         name, args, call_id = call["name"], call.get("args", {}), call["id"]
         tool = self.tools.get(name)
         if tool is None:
@@ -85,7 +84,7 @@ class ToolCallingAgent:
         )
         return ToolMessage(
             content=content,
-            tool_call_id=call_id,
+            tool_call_id=call_id or "",
             name=name,
             status="error" if is_error else "success",
             additional_kwargs={RECEIPT_KEY: receipt},

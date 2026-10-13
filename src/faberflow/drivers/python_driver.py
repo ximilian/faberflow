@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import textwrap
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 import libcst as cst
@@ -95,14 +96,20 @@ def _is_placeholder(stmt: cst.CSTNode) -> bool:
     )
 
 
-def _index_of(body: list[cst.BaseStatement], name: str) -> int:
+def _index_of(body: Sequence[cst.BaseStatement], name: str) -> int:
     for index, stmt in enumerate(body):
         if _def_name(stmt) == name:
             return index
     return -1
 
 
-def _header_end(body: list[cst.BaseStatement]) -> int:
+def _leading_lines(stmt: cst.BaseStatement) -> Sequence[cst.EmptyLine]:
+    if isinstance(stmt, (cst.SimpleStatementLine, cst.BaseCompoundStatement)):
+        return stmt.leading_lines
+    return ()
+
+
+def _header_end(body: Sequence[cst.BaseStatement]) -> int:
     """Index after the module docstring, imports and leading simple stmts."""
     index = 0
     while index < len(body) and isinstance(
@@ -112,7 +119,7 @@ def _header_end(body: list[cst.BaseStatement]) -> int:
     return index
 
 
-def _import_insert_index(body: list[cst.BaseStatement]) -> int:
+def _import_insert_index(body: Sequence[cst.BaseStatement]) -> int:
     last_import = -1
     for index, stmt in enumerate(body[: _header_end(body)]):
         if _is_import(stmt):
@@ -281,10 +288,10 @@ class PythonDriver(LanguageDriver):
                 "new_code must contain exactly one function or class definition"
             )
         new_node = replacement[0]
-        body = list(module.body)
+        body: list[cst.BaseStatement] = list(module.body)
         if parent_class:
             cls_index, cls = self._locate_class(module, parent_class)
-            inner = (
+            inner: list[cst.BaseStatement] = (
                 list(cls.body.body)
                 if isinstance(cls.body, cst.IndentedBlock)
                 else []
@@ -293,7 +300,7 @@ class PythonDriver(LanguageDriver):
             if index < 0:
                 raise SymbolNotFoundError(f"{parent_class}.{target} not found")
             inner[index] = new_node.with_changes(
-                leading_lines=inner[index].leading_lines
+                leading_lines=_leading_lines(inner[index])
             )
             body[cls_index] = cls.with_changes(
                 body=cst.IndentedBlock(body=inner)
@@ -305,7 +312,7 @@ class PythonDriver(LanguageDriver):
                     f"{target!r} not found at module level"
                 )
             body[index] = new_node.with_changes(
-                leading_lines=body[index].leading_lines
+                leading_lines=_leading_lines(body[index])
             )
         return module.with_changes(body=body).code
 
@@ -319,11 +326,11 @@ class PythonDriver(LanguageDriver):
         kind, anchor = parse_position(position)
         module = _parse(source, "<source>")
         new_nodes = _parse_snippet(new_code, "new_code")
-        body = list(module.body)
+        body: list[cst.BaseStatement] = list(module.body)
 
         if target_class:
             cls_index, cls = self._locate_class(module, target_class)
-            inner = (
+            inner: list[cst.BaseStatement] = (
                 list(cls.body.body)
                 if isinstance(cls.body, cst.IndentedBlock)
                 else []
@@ -355,8 +362,8 @@ class PythonDriver(LanguageDriver):
 
     @staticmethod
     def _reject_duplicates(
-        scope: list[cst.BaseStatement],
-        new_nodes: list[cst.BaseStatement],
+        scope: Sequence[cst.BaseStatement],
+        new_nodes: Sequence[cst.BaseStatement],
         where: str,
     ) -> None:
         existing = {_def_name(s) for s in scope} - {None}
@@ -370,7 +377,7 @@ class PythonDriver(LanguageDriver):
 
     @staticmethod
     def _insertion_index(
-        scope: list[cst.BaseStatement],
+        scope: Sequence[cst.BaseStatement],
         kind: str,
         anchor: str | None,
         prepend_at: int,
@@ -405,11 +412,11 @@ class PythonDriver(LanguageDriver):
                 f"assigning {variable_name!r}"
             )
         new_node = new_nodes[0]
-        body = list(module.body)
+        body: list[cst.BaseStatement] = list(module.body)
         for index, stmt in enumerate(body):
             if variable_name in _assigned_names(stmt):
                 body[index] = new_node.with_changes(
-                    leading_lines=stmt.leading_lines
+                    leading_lines=_leading_lines(stmt)
                 )
                 return module.with_changes(body=body).code
         body.insert(_header_end(body), new_node)
@@ -418,18 +425,19 @@ class PythonDriver(LanguageDriver):
     def add_import(self, source: str, import_statement: str) -> str:
         module = _parse(source, "<source>")
         nodes = _parse_snippet(import_statement, "import_statement")
+        new_stmt = nodes[0]
         if (
             len(nodes) != 1
-            or not _is_import(nodes[0])
-            or len(nodes[0].body) != 1
-        ):  # type: ignore[attr-defined]
+            or not isinstance(new_stmt, cst.SimpleStatementLine)
+            or not _is_import(new_stmt)
+            or len(new_stmt.body) != 1
+        ):
             raise ValueError(
                 "import_statement must be a single `import x` or "
                 "`from x import y` statement"
             )
-        new_stmt: cst.SimpleStatementLine = nodes[0]  # type: ignore[assignment]
         new_import = new_stmt.body[0]
-        body = list(module.body)
+        body: list[cst.BaseStatement] = list(module.body)
         header = _header_end(body)
 
         if isinstance(new_import, cst.ImportFrom) and not isinstance(
@@ -437,12 +445,18 @@ class PythonDriver(LanguageDriver):
         ):
             wanted = list(new_import.names)
             for index, stmt in enumerate(body[:header]):
-                if not _is_import(stmt) or len(stmt.body) != 1:  # type: ignore[attr-defined]
+                if (
+                    not isinstance(stmt, cst.SimpleStatementLine)
+                    or not _is_import(stmt)
+                    or len(stmt.body) != 1
+                ):
                     continue
-                existing = stmt.body[0]  # type: ignore[attr-defined]
-                if not isinstance(
-                    existing, cst.ImportFrom
-                ) or not _same_from_module(module, existing, new_import):
+                existing = stmt.body[0]
+                if (
+                    not isinstance(existing, cst.ImportFrom)
+                    or isinstance(existing.names, cst.ImportStar)
+                    or not _same_from_module(module, existing, new_import)
+                ):
                     continue
                 present = {
                     module.code_for_node(a).strip(" ,") for a in existing.names

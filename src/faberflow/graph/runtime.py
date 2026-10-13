@@ -103,7 +103,7 @@ def _summarize(update: Any) -> dict[str, Any]:
 
 def logged_master_node[S: BaseModel](
     rt: Runtime, name: str, fn: Callable[[S], dict[str, Any]]
-) -> Callable[[S], dict[str, Any]]:
+) -> Callable[..., dict[str, Any]]:
     @wraps(fn)
     def wrapper(state: S) -> dict[str, Any]:
         log = rt.audit(state.session_id)  # type: ignore[attr-defined]
@@ -129,7 +129,7 @@ def logged_master_node[S: BaseModel](
 
 def logged_task_node[S: BaseModel](
     rt: Runtime, name: str, fn: Callable[[S], dict[str, Any]]
-) -> Callable[[S], dict[str, Any]]:
+) -> Callable[..., dict[str, Any]]:
     @wraps(fn)
     def wrapper(state: S) -> dict[str, Any]:
         log = rt.audit(state.session_id)  # type: ignore[attr-defined]

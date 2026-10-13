@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -10,13 +11,15 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from faberflow import git
-from faberflow.agents import AuditHook
+from faberflow import git, operations
+from faberflow.agents import AgentRun, AuditHook
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, logged_task_node, task_audit_hook
 from faberflow.harness import evaluate_red
 from faberflow.policy import AccessPolicy
+from faberflow.sanitize import compact_history
 from faberflow.state import (
+    AgentReport,
     SyntaxIssue,
     TaskStatus,
     TDDPhase,
@@ -85,6 +88,11 @@ def _blocked(reason: str) -> dict[str, Any]:
     }
 
 
+def operation_id(state: TDDTaskState, node: str) -> str:
+    """Stable across replays of the same node: the counter is checkpointed."""
+    return f"{state.session_id}:{state.task.task_id}:{node}:{state.agent_runs}"
+
+
 def build_task_graph(
     rt: Runtime, checkpointer: BaseCheckpointSaver | None
 ) -> CompiledStateGraph:
@@ -96,19 +104,40 @@ def build_task_graph(
             rt.audit(state.session_id), agent, state.task.task_id
         )
 
-    def phase_red(state: TDDTaskState) -> dict[str, Any]:
-        run = rt.suite.phase_red(
-            state.task,
-            state.contracts,
-            state.feedback,
-            rt.tool_config(state.worktree_path, red_policy(state.task)),
-            hook(state, "phase_red"),
+    def run_agent(
+        state: TDDTaskState,
+        node: str,
+        invoke: Callable[[], AgentRun[AgentReport]],
+    ) -> dict[str, Any]:
+        """Run the phase agent once per operation; replays reuse its result."""
+        run, done = operations.run_once(
+            Path(state.worktree_path),
+            operation_id(state, node),
+            invoke,
+            lambda r: {"summary": r.output.summary if r.output else ""},
         )
+        new = _persistable(run.messages) if run else []
         return {
-            "phase": TDDPhase.RED,
-            "messages": _persistable(run.messages),
-            "summary": run.output.summary if run.output else "",
+            "agent_runs": state.agent_runs + 1,
+            "messages": compact_history(
+                state.messages, new, limits.message_window
+            ),
+            "summary": done["summary"],
         }
+
+    def phase_red(state: TDDTaskState) -> dict[str, Any]:
+        update = run_agent(
+            state,
+            "phase_red",
+            lambda: rt.suite.phase_red(
+                state.task,
+                state.contracts,
+                state.feedback,
+                rt.tool_config(state.worktree_path, red_policy(state.task)),
+                hook(state, "phase_red"),
+            ),
+        )
+        return {**update, "phase": TDDPhase.RED}
 
     def verify_red(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
@@ -126,7 +155,10 @@ def build_task_graph(
         if verdict.accepted:
             git.commit_all(
                 worktree,
-                f"test({state.task.task_id}): red phase",
+                git.with_operation(
+                    f"test({state.task.task_id}): red phase",
+                    operation_id(state, "verify_red"),
+                ),
                 paths=git.changed_paths(worktree),
             )
             cache = {
@@ -160,20 +192,21 @@ def build_task_graph(
         return {**update, "route": "phase_red"}
 
     def phase_green(state: TDDTaskState) -> dict[str, Any]:
-        run = rt.suite.phase_green(
-            state.task,
-            state.contracts,
-            state.file_cache,
-            state.feedback,
-            rt.tool_config(
-                state.worktree_path, green_policy(state.task, "phase_green")
+        return run_agent(
+            state,
+            "phase_green",
+            lambda: rt.suite.phase_green(
+                state.task,
+                state.contracts,
+                state.file_cache,
+                state.feedback,
+                rt.tool_config(
+                    state.worktree_path,
+                    green_policy(state.task, "phase_green"),
+                ),
+                hook(state, "phase_green"),
             ),
-            hook(state, "phase_green"),
         )
-        return {
-            "messages": _persistable(run.messages),
-            "summary": run.output.summary if run.output else "",
-        }
 
     def verify_green(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
@@ -213,7 +246,10 @@ def build_task_graph(
         if result.outcome is TestOutcome.PASSED:
             sha = git.commit_all(
                 worktree,
-                f"feat({state.task.task_id}): green phase",
+                git.with_operation(
+                    f"feat({state.task.task_id}): green phase",
+                    operation_id(state, "verify_green"),
+                ),
                 paths=git.changed_paths(worktree),
             ) or git.head_commit(worktree)
             return {
@@ -236,24 +272,25 @@ def build_task_graph(
 
     def syntax_recovery(state: TDDTaskState) -> dict[str, Any]:
         attempt = state.syntax_retries + 1
-        assert state.syntax_error is not None
+        issue = state.syntax_error
+        assert issue is not None
         owned = set(state.task.mutates_modules)
         policy = AccessPolicy.for_paths(
-            "syntax_recovery", {state.syntax_error.filepath} & owned
+            "syntax_recovery", {issue.filepath} & owned
         )
-        run = rt.suite.syntax_recovery(
-            state.task,
-            state.syntax_error,
-            attempt,
-            limits.max_syntax_retries,
-            rt.tool_config(state.worktree_path, policy),
-            hook(state, "syntax_recovery"),
+        update = run_agent(
+            state,
+            "syntax_recovery",
+            lambda: rt.suite.syntax_recovery(
+                state.task,
+                issue,
+                attempt,
+                limits.max_syntax_retries,
+                rt.tool_config(state.worktree_path, policy),
+                hook(state, "syntax_recovery"),
+            ),
         )
-        return {
-            "syntax_retries": attempt,
-            "messages": _persistable(run.messages),
-            "route": "verify_green",
-        }
+        return {**update, "syntax_retries": attempt, "route": "verify_green"}
 
     def human_blocker_gate(state: TDDTaskState) -> dict[str, Any]:
         decision = state.human_decision
@@ -295,11 +332,19 @@ def build_task_graph(
     def phase_refactor(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
         policy = green_policy(state.task, "phase_refactor")
-        run = rt.suite.phase_refactor(
-            state.task,
-            rt.tool_config(worktree, policy),
-            hook(state, "phase_refactor"),
+        outcome_op = operation_id(state, "phase_refactor:outcome")
+        update = run_agent(
+            state,
+            "phase_refactor",
+            lambda: rt.suite.phase_refactor(
+                state.task,
+                rt.tool_config(worktree, policy),
+                hook(state, "phase_refactor"),
+            ),
         )
+        decided = operations.completed(worktree, outcome_op)
+        if decided is not None:
+            return {**update, "summary": decided["note"], "route": "finalize"}
         changed = git.changed_paths(worktree)
         issue = find_syntax_issue(rt, worktree)
         result = (
@@ -315,15 +360,15 @@ def build_task_graph(
         else:
             git.commit_all(
                 worktree,
-                f"refactor({state.task.task_id}): refactor phase",
+                git.with_operation(
+                    f"refactor({state.task.task_id}): refactor phase",
+                    outcome_op,
+                ),
                 paths=changed,
             )
-            note = run.output.summary if run.output else "Refactor applied."
-        return {
-            "messages": _persistable(run.messages),
-            "summary": note,
-            "route": "finalize",
-        }
+            note = update["summary"] or "Refactor applied."
+        operations.record(worktree, outcome_op, {"note": note})
+        return {**update, "summary": note, "route": "finalize"}
 
     def finalize(state: TDDTaskState) -> dict[str, Any]:
         return {

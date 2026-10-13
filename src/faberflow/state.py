@@ -17,7 +17,6 @@ from pydantic import (
 )
 
 from faberflow.paths import validate_identifier
-from faberflow.sanitize import compact_messages
 
 
 def merge_dicts[K, V](
@@ -227,9 +226,8 @@ class TDDTaskState(_Model):
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""
 
-    messages: Annotated[list[AnyMessage], compact_messages] = Field(
-        default_factory=list
-    )
+    # Already compacted by the writing node with `limits.message_window`.
+    messages: list[AnyMessage] = Field(default_factory=list)
     file_cache: Annotated[dict[str, str], merge_dicts] = Field(
         default_factory=dict
     )
@@ -246,6 +244,8 @@ class TDDTaskState(_Model):
     human_decision: HumanDecision | None = None
     green_commit: str = ""
     summary: str = ""
+    # Checkpointed counter that makes agent operation ids replay-stable.
+    agent_runs: int = 0
 
 
 class TaskDispatch(_Model):
@@ -300,6 +300,8 @@ class MasterState(_Model):
     verified_commit: str = ""
     approved_commit: str = ""
     docs_summary: str = ""
+    # Checkpointed counter that makes agent operation ids replay-stable.
+    agent_runs: int = 0
     error: str = ""
 
 

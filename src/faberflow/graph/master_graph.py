@@ -13,7 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 
-from faberflow import git
+from faberflow import git, operations
 from faberflow.agents import AuditHook
 from faberflow.graph.runtime import (
     Runtime,
@@ -66,6 +66,11 @@ MAX_PLAN_ATTEMPTS = 3
 
 class PlanValidationError(RuntimeError):
     pass
+
+
+def master_operation(state: MasterState, node: str) -> str:
+    """Stable across replays of the same node: the counter is checkpointed."""
+    return f"{state.session_id}:{node}:{state.agent_runs}"
 
 
 def _read(path: Path, limit: int = 20_000) -> str:
@@ -186,6 +191,7 @@ def build_master_graph(
     def software_architect(state: MasterState) -> dict[str, Any]:
         assert state.context is not None and state.requirements is not None
         feedback = state.plan_feedback
+        errors: list[str] = []
         for _ in range(MAX_PLAN_ATTEMPTS):
             plan = rt.suite.software_architect(
                 state.objective,
@@ -310,7 +316,8 @@ def build_master_graph(
     def after_setup(state: MasterState) -> list[Send] | str:
         return dispatch_or_route(state)
 
-    def run_task(dispatch: TaskDispatch) -> dict[str, Any]:
+    def run_task(state: TaskDispatch) -> dict[str, Any]:
+        dispatch = state
         task_id = dispatch.task.task_id
         log = rt.audit(dispatch.session_id)
         branch = task_branch(dispatch.session_id, task_id, prefix)
@@ -321,14 +328,9 @@ def build_master_graph(
             worktree_path=str(worktree),
             status=TaskStatus.RUNNING,
         )
-        config: RunnableConfig = thread_config(
-            task_thread_id(dispatch.session_id, task_id)
-        )
-        log.master(
-            "task_dispatch",
-            task_id=task_id,
-            thread_id=config["configurable"]["thread_id"],
-        )
+        thread_id = task_thread_id(dispatch.session_id, task_id)
+        config: RunnableConfig = thread_config(thread_id)
+        log.master("task_dispatch", task_id=task_id, thread_id=thread_id)
         try:
             snapshot = task_graph.get_state(config)
             if snapshot.values and snapshot.next == (HUMAN_BLOCKER_GATE,):
@@ -500,18 +502,30 @@ def build_master_graph(
 
     def reconciliation_agent(state: MasterState) -> dict[str, Any]:
         assert state.plan is not None and state.latest_test_result is not None
+        test_output = state.latest_test_result.output
         wt = Path(state.integration_path)
         merged_tasks = [state.plan.task(t) for t in state.merged]
         policy = AccessPolicy.for_paths(
             "reconciliation",
             {m for t in merged_tasks for m in t.mutates_modules},
         )
-        rt.suite.reconciliation(
-            merged_tasks,
-            state.latest_test_result.output,
-            rt.tool_config(wt, policy),
-            hook(state, "reconciliation", state.current_merge or "integration"),
+        operation = master_operation(state, "reconciliation")
+        operations.run_once(
+            wt,
+            operation,
+            lambda: rt.suite.reconciliation(
+                merged_tasks,
+                test_output,
+                rt.tool_config(wt, policy),
+                hook(
+                    state,
+                    "reconciliation",
+                    state.current_merge or "integration",
+                ),
+            ),
+            lambda _run: {},
         )
+        progress = {"agent_runs": state.agent_runs + 1}
         changed = git.changed_paths(wt)
         unexpected = policy.unexpected(changed)
         if unexpected:
@@ -521,14 +535,22 @@ def build_master_graph(
                 details="Changes outside the merged tasks' owned modules; "
                 "revert them in the integration worktree and resume.",
             )
-            return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
+            return {
+                **progress,
+                "merge_conflict": conflict,
+                "route": GATE_MERGE_CONFLICT,
+            }
         git.commit_all(
             wt,
-            f"fix(faberflow): reconcile integration seams "
-            f"({state.current_merge})",
+            git.with_operation(
+                "fix(faberflow): reconcile integration seams "
+                f"({state.current_merge})",
+                operation,
+            ),
             paths=changed,
         )
         return {
+            **progress,
             "reconcile_retries": state.reconcile_retries + 1,
             "route": "run_unit_tests",
         }
@@ -584,15 +606,23 @@ def build_master_graph(
         }
 
     def technical_writer(state: MasterState) -> dict[str, Any]:
-        assert state.plan is not None
+        plan = state.plan
+        assert plan is not None
         wt = Path(state.integration_path)
         policy = AccessPolicy.for_docs("technical_writer")
-        run = rt.suite.technical_writer(
-            state.plan,
-            state.requirements,
-            rt.tool_config(wt, policy),
-            hook(state, "technical_writer"),
+        operation = master_operation(state, "technical_writer")
+        _run, done = operations.run_once(
+            wt,
+            operation,
+            lambda: rt.suite.technical_writer(
+                plan,
+                state.requirements,
+                rt.tool_config(wt, policy),
+                hook(state, "technical_writer"),
+            ),
+            lambda r: {"summary": r.output.summary if r.output else ""},
         )
+        progress = {"agent_runs": state.agent_runs + 1}
         changed = git.changed_paths(wt)
         unexpected = policy.unexpected(changed)
         if unexpected:
@@ -602,14 +632,23 @@ def build_master_graph(
                 details="The technical writer changed non-documentation "
                 "files; revert them in the integration worktree and resume.",
             )
-            return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
+            return {
+                **progress,
+                "merge_conflict": conflict,
+                "route": GATE_MERGE_CONFLICT,
+            }
         git.commit_all(
             wt,
-            f"docs(faberflow): synchronise documentation [{state.session_id}]",
+            git.with_operation(
+                "docs(faberflow): synchronise documentation "
+                f"[{state.session_id}]",
+                operation,
+            ),
             paths=changed,
         )
         return {
-            "docs_summary": run.output.summary if run.output else "",
+            **progress,
+            "docs_summary": done["summary"],
             "route": "final_verification",
         }
 

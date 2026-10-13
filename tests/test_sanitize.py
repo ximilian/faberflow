@@ -9,7 +9,7 @@ from langchain_core.messages import (
 
 from faberflow.sanitize import (
     RECEIPT_KEY,
-    compact_messages,
+    compact_history,
     make_receipt,
     sanitize_tool_history,
     window_messages,
@@ -95,14 +95,15 @@ def test_window_noop_when_short() -> None:
     assert window_messages(messages, 12) == messages
 
 
-def test_compact_reducer_appends_sanitizes_and_windows() -> None:
-    left = [HumanMessage("task", id="h")]
+def test_compact_history_appends_sanitizes_and_windows() -> None:
+    history = [HumanMessage("task", id="h")]
     for i in range(20):
-        left = compact_messages(
-            left, _tool_turn(str(i), "payload" * 100, f"[r{i}]")
+        history = compact_history(
+            history, _tool_turn(str(i), "payload" * 100, f"[r{i}]"), 12
         )
-    assert left[0].content == "task"
-    assert len(left) <= 13
-    tool_messages = [m for m in left if isinstance(m, ToolMessage)]
+    assert history[0].content == "task"
+    assert len(history) <= 13
+    tool_messages = [m for m in history if isinstance(m, ToolMessage)]
     assert all(m.content.startswith("[r") for m in tool_messages[:-1])
     assert tool_messages[-1].content.startswith("payload")
+    assert len(compact_history(history, [], 4)) < len(history)

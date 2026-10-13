@@ -17,8 +17,9 @@ make install       # uv sync
 make test          # full suite
 make test-fast     # skip tests marked `go` (no Go toolchain needed)
 make lint          # ruff check src tests
+make typecheck     # pyright (standard) on src
 make format        # ruff format src tests
-make check         # lint + format-check + test (run before committing)
+make check         # lint + typecheck + format-check + test (run before committing)
 ```
 
 ## Layout
@@ -41,4 +42,8 @@ shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Each task's TDD subgraph runs on its own thread `"{session_id}:task:{task_id}"`, isolated from the parent checkpoint namespace.
 - Max fan-out is hard-capped at 3.
 - Agent tools must reject path traversal, symlink escapes and `.git` access.
-- Never hard-reset the base branch; rejected plans are undone with `git revert`.
+- Agent writes require a trusted `AccessPolicy` built from the approved plan; never let model
+  output choose permissions.
+- Never write to the base branch: stubs go on the session setup branch after approval.
+- Agent runs and phase commits go through `operations.py` / operation trailers so a replayed node
+  never repeats an agent or commits twice.

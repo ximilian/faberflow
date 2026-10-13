@@ -12,10 +12,8 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langgraph.graph.message import add_messages
 
 RECEIPT_KEY = "faberflow_receipt"
-DEFAULT_MESSAGE_WINDOW = 12
 
 
 def _first_line(text: str, limit: int = 160) -> str:
@@ -81,7 +79,7 @@ def sanitize_tool_history(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
 
 
 def window_messages(
-    messages: Sequence[AnyMessage], window: int = DEFAULT_MESSAGE_WINDOW
+    messages: Sequence[AnyMessage], window: int
 ) -> list[AnyMessage]:
     """Keep system prompts, the initial task and the latest `window` messages.
 
@@ -106,12 +104,10 @@ def window_messages(
     return [messages[i] for i in keep]
 
 
-def compact_messages(
-    left: Sequence[AnyMessage] | None,
-    right: Sequence[AnyMessage] | AnyMessage | None,
+def compact_history(
+    existing: Sequence[AnyMessage],
+    new: Sequence[AnyMessage],
+    window: int,
 ) -> list[AnyMessage]:
-    """LangGraph reducer: append, sanitize old tool output, window history."""
-    merged = add_messages(list(left or []), right if right is not None else [])
-    return window_messages(
-        sanitize_tool_history(merged), DEFAULT_MESSAGE_WINDOW
-    )
+    """Append, sanitize old tool output and window the persisted history."""
+    return window_messages(sanitize_tool_history([*existing, *new]), window)
