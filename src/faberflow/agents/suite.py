@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 from typing import Protocol
 
-from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel
 
-from faberflow.agents.runner import AgentRun, AuditHook, ToolCallingAgent
-from faberflow.config import LimitsConfig, LLMConfig
+from faberflow.agents.runner import AgentRun, AuditHook
+from faberflow.config import AgentName, LimitsConfig, LLMConfig
 from faberflow.prompts import PromptLibrary
+from faberflow.providers import AgentSpec, EngineSource
 from faberflow.state import (
     AgentReport,
     ArchitecturePlan,
@@ -134,27 +134,35 @@ class AgentSuite(Protocol):
 class LLMAgentSuite:
     def __init__(
         self,
-        llm: BaseChatModel,
+        engines: EngineSource,
         prompts: PromptLibrary,
         llm_config: LLMConfig,
         limits: LimitsConfig,
     ) -> None:
-        self.llm = llm
+        self.engines = engines
         self.prompts = prompts
         self.llm_config = llm_config
         self.limits = limits
 
-    def _agent(
-        self, prompt: str, role: Role | None, audit: AuditHook | None
-    ) -> ToolCallingAgent:
-        return ToolCallingAgent(
-            self.llm,
-            name=prompt,
-            system_prompt=self.prompts.system_prompt(prompt),
+    def _run[T: BaseModel](
+        self,
+        agent: AgentName,
+        role: Role | None,
+        audit: AuditHook | None,
+        instruction: str,
+        config: RunnableConfig,
+        schema: type[T],
+    ) -> AgentRun[T]:
+        spec = AgentSpec(
+            name=agent.value,
+            system_prompt=self.prompts.system_prompt(agent.value),
             tools=tools_for(role) if role else [],
             max_iterations=self.llm_config.max_tool_iterations,
             window=self.limits.message_window,
             audit=audit,
+        )
+        return self.engines.for_agent(agent).run(
+            spec, instruction, config, schema
         )
 
     @staticmethod
@@ -169,8 +177,10 @@ class LLMAgentSuite:
         context: ProjectContext,
         audit: AuditHook | None = None,
     ) -> Requirements:
-        agent = self._agent("business_analyst", None, audit)
-        run = agent.run(
+        run = self._run(
+            AgentName.BUSINESS_ANALYST,
+            None,
+            audit,
             f"# Objective\n{objective}\n\n"
             f"# Project context\n{context_brief(context)}",
             {},
@@ -197,8 +207,13 @@ class LLMAgentSuite:
                 "\n\n# Reviewer feedback on the previous plan "
                 f"(address all points)\n{feedback}"
             )
-        run = self._agent("software_architect", Role.ARCHITECT, audit).run(
-            instruction, config, ArchitecturePlan
+        run = self._run(
+            AgentName.SOFTWARE_ARCHITECT,
+            Role.ARCHITECT,
+            audit,
+            instruction,
+            config,
+            ArchitecturePlan,
         )
         return self._require(run, "software_architect")
 
@@ -213,8 +228,13 @@ class LLMAgentSuite:
         instruction = task_brief(task, contracts)
         if feedback:
             instruction += f"\n\n## Previous attempt was REJECTED\n{feedback}"
-        return self._agent("phase_red", Role.PHASE_RED, audit).run(
-            instruction, config, AgentReport
+        return self._run(
+            AgentName.PHASE_RED,
+            Role.PHASE_RED,
+            audit,
+            instruction,
+            config,
+            AgentReport,
         )
 
     def phase_green(
@@ -235,8 +255,13 @@ class LLMAgentSuite:
             instruction += (
                 f"\n\n## Latest test failure (filtered)\n```\n{feedback}\n```"
             )
-        return self._agent("phase_green", Role.PHASE_GREEN, audit).run(
-            instruction, config, AgentReport
+        return self._run(
+            AgentName.PHASE_GREEN,
+            Role.PHASE_GREEN,
+            audit,
+            instruction,
+            config,
+            AgentReport,
         )
 
     def syntax_recovery(
@@ -253,8 +278,13 @@ class LLMAgentSuite:
             f"## Parser error (attempt {attempt}/{max_attempts})\n"
             f"File: `{issue.filepath}`\n```\n{issue.message}\n```"
         )
-        return self._agent("syntax_recovery", Role.SYNTAX_RECOVERY, audit).run(
-            instruction, config, AgentReport
+        return self._run(
+            AgentName.SYNTAX_RECOVERY,
+            Role.SYNTAX_RECOVERY,
+            audit,
+            instruction,
+            config,
+            AgentReport,
         )
 
     def phase_refactor(
@@ -263,8 +293,13 @@ class LLMAgentSuite:
         config: RunnableConfig,
         audit: AuditHook | None = None,
     ) -> AgentRun[AgentReport]:
-        return self._agent("phase_refactor", Role.PHASE_GREEN, audit).run(
-            task_brief(task, []), config, AgentReport
+        return self._run(
+            AgentName.PHASE_REFACTOR,
+            Role.PHASE_GREEN,
+            audit,
+            task_brief(task, []),
+            config,
+            AgentReport,
         )
 
     def reconciliation(
@@ -282,8 +317,13 @@ class LLMAgentSuite:
             )
             + f"\n\n## Failing unit tests (filtered)\n```\n{test_output}\n```"
         )
-        return self._agent("reconciliation", Role.RECONCILIATION, audit).run(
-            instruction, config, AgentReport
+        return self._run(
+            AgentName.RECONCILIATION,
+            Role.RECONCILIATION,
+            audit,
+            instruction,
+            config,
+            AgentReport,
         )
 
     def technical_writer(
@@ -315,6 +355,11 @@ class LLMAgentSuite:
         }
         payload = json.dumps(summary, indent=2)
         instruction = f"## Integrated change\n```json\n{payload}\n```"
-        return self._agent("technical_writer", Role.TECH_WRITER, audit).run(
-            instruction, config, AgentReport
+        return self._run(
+            AgentName.TECHNICAL_WRITER,
+            Role.TECH_WRITER,
+            audit,
+            instruction,
+            config,
+            AgentReport,
         )

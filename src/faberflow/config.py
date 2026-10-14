@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
@@ -24,6 +25,7 @@ from faberflow.drivers import (
 )
 from faberflow.harness import build_command
 from faberflow.paths import ProjectPaths
+from faberflow.providers import CREDENTIAL_ENV, PROVIDERS, provider_class
 
 
 def _known_language(value: str) -> str:
@@ -35,12 +37,22 @@ def _known_language(value: str) -> str:
     return value
 
 
+def _known_provider(value: str) -> str:
+    if value not in PROVIDERS:
+        raise ValueError(
+            f"unsupported provider {value!r}; "
+            f"expected one of {sorted(PROVIDERS)}"
+        )
+    return value
+
+
 def _runnable_command(value: str) -> str:
     build_command(value, [])
     return value
 
 
 LanguageName = Annotated[str, AfterValidator(_known_language)]
+ProviderName = Annotated[str, AfterValidator(_known_provider)]
 TestCommand = Annotated[str, AfterValidator(_runnable_command)]
 
 
@@ -72,14 +84,103 @@ class LanguageConfig(_Strict):
     )
 
 
+class AgentName(StrEnum):
+    BUSINESS_ANALYST = "business_analyst"
+    SOFTWARE_ARCHITECT = "software_architect"
+    PHASE_RED = "phase_red"
+    PHASE_GREEN = "phase_green"
+    SYNTAX_RECOVERY = "syntax_recovery"
+    PHASE_REFACTOR = "phase_refactor"
+    RECONCILIATION = "reconciliation"
+    TECHNICAL_WRITER = "technical_writer"
+
+
+class ModelChoice(BaseModel):
+    """Provider and model for one agent; the model name is provider-native."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider: ProviderName
+    model: str = Field(min_length=1)
+    # None keeps the provider's own default.
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    seed: int | None = None
+
+    @model_validator(mode="after")
+    def _params_supported(self) -> ModelChoice:
+        supported = provider_class(self.provider).supported_params
+        for param in ("temperature", "seed"):
+            if getattr(self, param) is not None and param not in supported:
+                raise ValueError(
+                    f"provider {self.provider!r} does not support {param}"
+                )
+        return self
+
+
+class AgentOverride(_Strict):
+    provider: ProviderName | None = None
+    model: str | None = Field(default=None, min_length=1)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    seed: int | None = None
+
+
+def _default_choice() -> ModelChoice:
+    return ModelChoice(
+        provider="openai", model="gpt-4.1", temperature=0.0, seed=7
+    )
+
+
 class LLMConfig(_Strict):
-    model: str = "gpt-4.1"
-    base_url: str | None = None
-    api_key_env: str = "OPENAI_API_KEY"
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    seed: int | None = 7
+    default: ModelChoice = Field(default_factory=_default_choice)
+    agents: dict[AgentName, AgentOverride] = Field(default_factory=dict)
+    # Non-secret per-provider options; credentials come from the environment.
+    options: dict[ProviderName, dict[str, Any]] = Field(default_factory=dict)
     request_timeout_seconds: float = Field(default=120.0, gt=0)
     max_tool_iterations: int = Field(default=25, ge=1, le=200)
+
+    def for_agent(self, agent: AgentName) -> ModelChoice:
+        override = self.agents.get(agent)
+        if override is None:
+            return self.default
+        provider = override.provider or self.default.provider
+        # A different provider inherits nothing: model names and params differ.
+        merged = (
+            self.default.model_dump()
+            if provider == self.default.provider
+            else {}
+        )
+        merged.update(override.model_dump(exclude_none=True))
+        merged["provider"] = provider
+        return ModelChoice.model_validate(merged)
+
+    def providers_in_use(self) -> set[str]:
+        return {self.default.provider} | {
+            self.for_agent(agent).provider for agent in self.agents
+        }
+
+    def options_for(self, provider: str) -> BaseModel:
+        return provider_class(provider).options_model.model_validate(
+            self.options.get(provider, {})
+        )
+
+    @model_validator(mode="after")
+    def _consistent(self) -> LLMConfig:
+        for name in self.options:
+            try:
+                self.options_for(name)
+            except ValidationError as exc:
+                raise ValueError(f"llm.options.{name}: {exc}") from exc
+        for agent, override in self.agents.items():
+            changed = override.provider not in (None, self.default.provider)
+            if changed and override.model is None:
+                raise ValueError(
+                    f"llm.agents.{agent}: a different provider needs a model"
+                )
+            try:
+                self.for_agent(agent)
+            except ValidationError as exc:
+                raise ValueError(f"llm.agents.{agent}: {exc}") from exc
+        return self
 
 
 class LimitsConfig(_Strict):
@@ -127,10 +228,11 @@ class FaberflowConfig(_Strict):
 
     @model_validator(mode="after")
     def _credential_not_forwarded(self) -> FaberflowConfig:
-        if self.llm.api_key_env in self.language.pass_env:
+        leaked = sorted(set(self.language.pass_env) & CREDENTIAL_ENV)
+        if leaked:
             raise ValueError(
-                "language.pass_env must not include the LLM credential "
-                f"({self.llm.api_key_env})"
+                "language.pass_env must not include LLM credentials "
+                f"({', '.join(leaked)})"
             )
         return self
 

@@ -33,7 +33,6 @@ from faberflow.graph import (
     build_graphs,
     thread_config,
 )
-from faberflow.llm import build_llm
 from faberflow.paths import (
     InvalidIdentifierError,
     ProjectPaths,
@@ -47,6 +46,7 @@ from faberflow.persistence import (
     project_lock,
 )
 from faberflow.prompts import PromptLibrary
+from faberflow.providers import EngineRegistry, ProviderError
 from faberflow.roadmap import (
     ROADMAP_TEMPLATE,
     FeatureProgress,
@@ -105,6 +105,7 @@ _EXPECTED_ERRORS = (
     ProjectBusyError,
     WorktreeSafetyError,
     RoadmapError,
+    ProviderError,
 )
 _STATUS_STYLE = {
     TaskStatus.PENDING: "dim",
@@ -143,17 +144,14 @@ def _open(
     paths: ProjectPaths, *, with_llm: bool, mutating: bool = False
 ) -> Iterator[tuple[Runtime, Graphs, SqliteSaver]]:
     config = load_config(paths)
-    suite = (
-        LLMAgentSuite(
-            build_llm(config.llm),
-            PromptLibrary(paths),
-            config.llm,
-            config.limits,
-        )
-        if with_llm
-        else _OfflineSuite()
-    )
     with ExitStack() as stack:
+        suite: Any = _OfflineSuite()
+        if with_llm:
+            engines = stack.enter_context(EngineRegistry(config.llm))
+            engines.preflight()
+            suite = LLMAgentSuite(
+                engines, PromptLibrary(paths), config.llm, config.limits
+            )
         saver = stack.enter_context(open_checkpointer(paths.state_db))
         if mutating:
             stack.enter_context(project_lock(paths.state_db))
