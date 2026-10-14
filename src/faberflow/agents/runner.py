@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,7 +42,7 @@ class StructuredOutputError(ValueError):
         self.errors = errors
 
 
-def _schema_errors(exc: Exception) -> list[str]:
+def schema_errors(exc: Exception) -> list[str]:
     if isinstance(exc, ValidationError):
         return [
             f"{'.'.join(map(str, e['loc'])) or '<root>'}: {e['msg']}"
@@ -74,6 +74,49 @@ class AgentRun[T: BaseModel]:
     tool_errors: list[str] = field(default_factory=list)
 
 
+def execute_tool_call(
+    tools: Mapping[str, BaseTool],
+    call: ToolCall,
+    config: RunnableConfig,
+    audit: AuditHook,
+    agent: str,
+) -> ToolMessage:
+    """Run one tool call; failures are reported to the model, never raised."""
+    name, args, call_id = call["name"], call.get("args", {}), call["id"]
+    tool = tools.get(name)
+    if tool is None:
+        content, is_error = (
+            f"ERROR: tool {name!r} is not available to {agent}",
+            True,
+        )
+    else:
+        try:
+            content, is_error = str(tool.invoke(args, config=config)), False
+        except Exception as exc:  # report tool failures to the model
+            content, is_error = f"ERROR: {type(exc).__name__}: {exc}", True
+    if len(content) > MAX_TOOL_OUTPUT_CHARS:
+        content = content[:MAX_TOOL_OUTPUT_CHARS] + "\n[truncated]"
+    receipt = make_receipt(name, args, content, is_error=is_error)
+    audit(
+        "tool_call",
+        {
+            "tool": name,
+            "call_id": call_id,
+            "args": args,
+            "error": is_error,
+            "output": content,
+            "receipt": receipt,
+        },
+    )
+    return ToolMessage(
+        content=content,
+        tool_call_id=call_id or "",
+        name=name,
+        status="error" if is_error else "success",
+        additional_kwargs={RECEIPT_KEY: receipt},
+    )
+
+
 class ToolCallingAgent:
     def __init__(
         self,
@@ -85,6 +128,7 @@ class ToolCallingAgent:
         max_iterations: int,
         window: int,
         audit: AuditHook | None = None,
+        structured_method: str | None = None,
     ) -> None:
         self.llm = llm
         self.name = name
@@ -93,40 +137,11 @@ class ToolCallingAgent:
         self.max_iterations = max_iterations
         self.window = window
         self.audit = audit or (lambda _event, _fields: None)
+        self.structured_method = structured_method
 
     def _execute(self, call: ToolCall, config: RunnableConfig) -> ToolMessage:
-        name, args, call_id = call["name"], call.get("args", {}), call["id"]
-        tool = self.tools.get(name)
-        if tool is None:
-            content, is_error = (
-                f"ERROR: tool {name!r} is not available to {self.name}",
-                True,
-            )
-        else:
-            try:
-                content, is_error = str(tool.invoke(args, config=config)), False
-            except Exception as exc:  # report tool failures to the model
-                content, is_error = f"ERROR: {type(exc).__name__}: {exc}", True
-        if len(content) > MAX_TOOL_OUTPUT_CHARS:
-            content = content[:MAX_TOOL_OUTPUT_CHARS] + "\n[truncated]"
-        receipt = make_receipt(name, args, content, is_error=is_error)
-        self.audit(
-            "tool_call",
-            {
-                "tool": name,
-                "call_id": call_id,
-                "args": args,
-                "error": is_error,
-                "output": content,
-                "receipt": receipt,
-            },
-        )
-        return ToolMessage(
-            content=content,
-            tool_call_id=call_id or "",
-            name=name,
-            status="error" if is_error else "success",
-            additional_kwargs={RECEIPT_KEY: receipt},
+        return execute_tool_call(
+            self.tools, call, config, self.audit, self.name
         )
 
     def run[T: BaseModel](
@@ -183,7 +198,13 @@ class ToolCallingAgent:
 
         output: T | None = None
         if output_schema is not None:
-            structured = self.llm.with_structured_output(output_schema)
+            structured = (
+                self.llm.with_structured_output(
+                    output_schema, method=self.structured_method
+                )
+                if self.structured_method
+                else self.llm.with_structured_output(output_schema)
+            )
             final_prompt = HumanMessage(
                 f"Produce the final `{output_schema.__name__}` result "
                 "for this work as structured output."
@@ -207,12 +228,12 @@ class ToolCallingAgent:
                     {
                         "schema": output_schema.__name__,
                         "messages_sent": len(context),
-                        "errors": _schema_errors(exc),
+                        "errors": schema_errors(exc),
                         "detail": _rejection_detail(exc),
                     },
                 )
                 raise StructuredOutputError(
-                    output_schema.__name__, _schema_errors(exc)
+                    output_schema.__name__, schema_errors(exc)
                 ) from exc
             self.audit(
                 "structured_output",
