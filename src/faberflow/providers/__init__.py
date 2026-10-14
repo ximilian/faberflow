@@ -14,6 +14,7 @@ from faberflow.providers.base import (
     Provider,
     ProviderError,
 )
+from faberflow.providers.copilot import CopilotProvider
 from faberflow.providers.openai import OpenAIProvider
 from faberflow.providers.openrouter import OpenRouterProvider
 
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
     from faberflow.config import AgentName, LLMConfig, ModelChoice
 
 _PROVIDERS: dict[str, type[Provider]] = {
-    p.name: p for p in (OpenAIProvider, OpenRouterProvider)
+    p.name: p for p in (OpenAIProvider, OpenRouterProvider, CopilotProvider)
 }
 PROVIDERS: tuple[str, ...] = tuple(_PROVIDERS)
 # Every provider credential name; none may reach tests or formatters.

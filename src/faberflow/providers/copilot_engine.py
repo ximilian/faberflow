@@ -1,0 +1,378 @@
+"""Copilot SDK engine: the SDK session owns context and the tool loop."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import tempfile
+import threading
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    ToolCall,
+    ToolMessage,
+)
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
+from langchain_core.utils.function_calling import convert_to_openai_function
+from pydantic import BaseModel, SecretStr
+
+from faberflow.agents.runner import (
+    AgentRun,
+    StructuredOutputError,
+    execute_tool_call,
+    schema_errors,
+)
+from faberflow.audit import AuditHook
+from faberflow.providers.base import AgentSpec
+from faberflow.providers.schema import strict_schema
+
+
+def _no_audit(_event: str, _fields: dict[str, Any]) -> None:
+    return None
+
+
+class CopilotRuntime:
+    """One Copilot runtime shared by all engines, on its own event loop."""
+
+    def __init__(self, token: SecretStr) -> None:
+        self._token = token
+        self._state = tempfile.TemporaryDirectory(prefix="faberflow-copilot-")
+        self._client: Any = None
+        self._loop = asyncio.new_event_loop()
+        self._start_lock = asyncio.Lock()
+        self._thread = threading.Thread(
+            target=self._loop.run_forever,
+            name="faberflow-copilot",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def state_dir(self) -> str:
+        return self._state.name
+
+    async def _ensure_client(self) -> Any:
+        from copilot import CopilotClient
+
+        from faberflow.providers import CREDENTIAL_ENV
+
+        async with self._start_lock:
+            if self._client is None:
+                client = CopilotClient(
+                    mode="empty",
+                    base_directory=self.state_dir,
+                    github_token=self._token.get_secret_value(),
+                    use_logged_in_user=False,
+                    env={
+                        k: v
+                        for k, v in os.environ.items()
+                        if k not in CREDENTIAL_ENV
+                    },
+                )
+                await client.start()
+                self._client = client
+            return self._client
+
+    def run[T](self, work: Callable[[Any], Awaitable[T]], timeout: float) -> T:
+        async def job() -> T:
+            return await work(await self._ensure_client())
+
+        future = asyncio.run_coroutine_threadsafe(job(), self._loop)
+        try:
+            return future.result(timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    def close(self) -> None:
+        if self._client is not None:
+            # Best-effort: shutdown must not mask the error that ended the run.
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(
+                    self._client.stop(), self._loop
+                ).result(15)
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(5)
+        if not self._thread.is_alive():
+            self._loop.close()
+        self._state.cleanup()
+
+
+class _GateRefused(RuntimeError):
+    pass
+
+
+class _ToolGate:
+    """Caps tool calls and blocks new ones once the run has ended."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._calls = 0
+        self._active = 0
+        self._closed = False
+        self._cond = threading.Condition()
+
+    def enter(self) -> None:
+        with self._cond:
+            if self._closed:
+                raise _GateRefused("this agent run has ended")
+            if self._calls >= self._limit:
+                raise _GateRefused(
+                    f"tool call limit ({self._limit}) reached; "
+                    "give your final answer now"
+                )
+            self._calls += 1
+            self._active += 1
+
+    def leave(self) -> None:
+        with self._cond:
+            self._active -= 1
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        """Refuse new calls and wait for in-flight ones."""
+        with self._cond:
+            self._closed = True
+            self._cond.wait_for(lambda: self._active == 0)
+
+
+class _Transcript:
+    def __init__(self, instruction: str) -> None:
+        self._lock = threading.Lock()
+        self._messages: list[AnyMessage] = [HumanMessage(instruction)]
+
+    def add_call(self, call: ToolCall, result: ToolMessage) -> None:
+        with self._lock:
+            self._messages += [AIMessage(content="", tool_calls=[call]), result]
+
+    def snapshot(self) -> list[AnyMessage]:
+        with self._lock:
+            return list(self._messages)
+
+
+def _reject_permission(_request: Any, _invocation: Any) -> Any:
+    from copilot.rpc import PermissionDecisionReject
+
+    return PermissionDecisionReject(
+        feedback="only the provided tools may be used"
+    )
+
+
+class CopilotEngine:
+    def __init__(
+        self, runtime: CopilotRuntime, model: str, timeout_seconds: float
+    ) -> None:
+        self.runtime = runtime
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+
+    def run[T: BaseModel](
+        self,
+        spec: AgentSpec,
+        instruction: str,
+        config: RunnableConfig,
+        output_schema: type[T] | None = None,
+    ) -> AgentRun[T]:
+        audit = spec.audit or _no_audit
+        gate = _ToolGate(spec.max_iterations)
+        transcript = _Transcript(instruction)
+        audit(
+            "agent_start",
+            {
+                "agent": spec.name,
+                "system_prompt": spec.system_prompt,
+                "instruction": instruction,
+                "tools": sorted(t.name for t in spec.tools),
+            },
+        )
+        # One send covers the whole tool loop; scale the per-request limit.
+        wait = self.timeout_seconds * spec.max_iterations
+        try:
+            output, answer = self.runtime.run(
+                lambda client: self._session(
+                    client,
+                    spec,
+                    instruction,
+                    config,
+                    output_schema,
+                    gate,
+                    transcript,
+                    wait,
+                    audit,
+                ),
+                timeout=2 * wait + 60,
+            )
+        finally:
+            gate.close()
+        messages = [*transcript.snapshot(), AIMessage(answer)]
+        tool_errors = [
+            str(m.content)
+            for m in messages
+            if isinstance(m, ToolMessage) and m.status == "error"
+        ]
+        audit(
+            "agent_end", {"agent": spec.name, "tool_errors": len(tool_errors)}
+        )
+        return AgentRun(
+            output=output, messages=messages, tool_errors=tool_errors
+        )
+
+    async def _session[T: BaseModel](
+        self,
+        client: Any,
+        spec: AgentSpec,
+        instruction: str,
+        config: RunnableConfig,
+        schema: type[T] | None,
+        gate: _ToolGate,
+        transcript: _Transcript,
+        wait: float,
+        audit: AuditHook,
+    ) -> tuple[T | None, str]:
+        from copilot.session_events import AssistantMessageData
+
+        tools = {t.name: t for t in spec.tools}
+        sdk_tools = [
+            self._sdk_tool(t, tools, config, gate, transcript, audit, spec.name)
+            for t in spec.tools
+        ]
+        turn = 0
+
+        def on_event(event: Any) -> None:
+            nonlocal turn
+            data = event.data
+            if event.agent_id or not isinstance(data, AssistantMessageData):
+                return
+            audit(
+                "llm_turn",
+                {
+                    "iteration": turn,
+                    "content": data.content,
+                    "tool_calls": len(data.tool_requests or []),
+                    "usage": {"output_tokens": data.output_tokens},
+                    "model": data.model,
+                },
+            )
+            turn += 1
+
+        async def ask(
+            session: Any, prompt: str, response_schema: dict | None = None
+        ) -> str:
+            reply = await session.send_and_wait(
+                prompt, timeout=wait, response_schema=response_schema
+            )
+            if reply is not None and isinstance(
+                reply.data, AssistantMessageData
+            ):
+                return reply.data.content
+            return ""
+
+        async with await client.create_session(
+            model=self.model,
+            tools=sdk_tools,
+            available_tools=[t.name for t in sdk_tools],
+            system_message={"mode": "replace", "content": spec.system_prompt},
+            infinite_sessions={"enabled": False},
+            on_permission_request=_reject_permission,
+            working_directory=self.runtime.state_dir,
+        ) as session:
+            session.on(on_event)
+            if schema is None:
+                return None, await ask(session, instruction)
+            wire_schema = strict_schema(schema)
+            answer = await ask(session, instruction, wire_schema)
+            for attempt in (1, 2):
+                try:
+                    result = schema.model_validate_json(answer)
+                except ValueError as exc:
+                    errors = schema_errors(exc)
+                    if attempt == 2:
+                        audit(
+                            "structured_output",
+                            {"schema": schema.__name__, "errors": errors},
+                        )
+                        raise StructuredOutputError(
+                            schema.__name__, errors
+                        ) from exc
+                    answer = await ask(
+                        session,
+                        "Your answer was rejected: "
+                        + "; ".join(errors)
+                        + "\nReply again with a corrected answer.",
+                        wire_schema,
+                    )
+                else:
+                    audit(
+                        "structured_output",
+                        {"schema": schema.__name__, "output": result},
+                    )
+                    return result, answer
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _sdk_tool(
+        tool: BaseTool,
+        tools: dict[str, BaseTool],
+        config: RunnableConfig,
+        gate: _ToolGate,
+        transcript: _Transcript,
+        audit: AuditHook,
+        agent: str,
+    ) -> Any:
+        from copilot import Tool, ToolInvocation, ToolResult
+
+        function = convert_to_openai_function(tool)
+
+        def call(invocation: ToolInvocation) -> ToolResult:
+            args = (
+                invocation.arguments
+                if isinstance(invocation.arguments, dict)
+                else {}
+            )
+            tool_call = ToolCall(
+                name=tool.name,
+                args=args,
+                id=invocation.tool_call_id,
+                type="tool_call",
+            )
+            try:
+                gate.enter()
+            except _GateRefused as exc:
+                return ToolResult(
+                    text_result_for_llm=f"ERROR: {exc}",
+                    result_type="failure",
+                    error=str(exc),
+                )
+            try:
+                message = execute_tool_call(
+                    tools, tool_call, config, audit, agent
+                )
+            finally:
+                gate.leave()
+            transcript.add_call(tool_call, message)
+            return ToolResult(
+                text_result_for_llm=str(message.content),
+                result_type="failure"
+                if message.status == "error"
+                else "success",
+            )
+
+        async def handler(invocation: ToolInvocation) -> ToolResult:
+            return await asyncio.to_thread(call, invocation)
+
+        return Tool(
+            name=tool.name,
+            description=function.get("description", ""),
+            handler=handler,
+            parameters=function.get("parameters"),
+            # Faberflow tool names may collide with built-ins (e.g. read_file).
+            overrides_built_in_tool=True,
+            # Faberflow's AccessPolicy is the permission check, not a prompt.
+            skip_permission=True,
+        )
