@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import shlex
 import shutil
 import subprocess
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
+from faberflow import __version__
 from faberflow.config import FaberflowConfig
 from faberflow.paths import ProjectPaths
 
 Reporter = Callable[[str], None]
+WheelBuilder = Callable[[Path, Path], Path]
 SANDBOX_STATE_ROOT = ".local/state/faberflow"
 SANDBOX_PROJECT_DIR = "/project"
 
@@ -132,11 +134,10 @@ def project_state_slug(paths: ProjectPaths) -> str:
 
 def link_sandbox_state(
     paths: ProjectPaths, client: WorkshopClient, name: str, report: Reporter
-) -> Path:
+) -> None:
     """Point `.faberflow/state.db` at sandbox-local storage.
 
-    Keeps the DB from ever crossing the host mount. Returns the sandbox
-    directory that holds it.
+    Keeps the DB from ever crossing the host mount.
     """
     slug = project_state_slug(paths)
     sandbox_dir = client.exec(
@@ -154,48 +155,79 @@ def link_sandbox_state(
     if link.is_symlink():
         if Path(link.readlink()) == target:
             report(f"state.db already linked to sandbox storage {target}")
-            return Path(sandbox_dir)
+            return
         link.unlink()
     elif link.exists():
         report(
             f"[yellow]warning[/]: {link} is a regular file on the host; "
             "leaving it untouched"
         )
-        return Path(sandbox_dir)
+        return
     link.symlink_to(target)
     report(f"linked {link} -> {target} (sandbox-local)")
-    return Path(sandbox_dir)
 
 
-def sync_sandbox_env(
-    client: WorkshopClient, name: str, state_dir: Path, report: Reporter
+def find_source_checkout() -> Path | None:
+    """The Faberflow source tree this process runs from, if it is one."""
+    root = Path(__file__).resolve().parents[2]
+    try:
+        data = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))
+    except OSError, tomllib.TOMLDecodeError:
+        return None
+    return root if data.get("project", {}).get("name") == "faberflow" else None
+
+
+def build_wheel(source: Path, out_dir: Path) -> Path:
+    """Build the single Faberflow wheel of `source` into `out_dir`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_dir.glob("faberflow-*.whl"):
+        stale.unlink()
+    try:
+        proc = subprocess.run(
+            ["uv", "build", "--wheel", "--out-dir", str(out_dir), str(source)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise WorkshopError(f"cannot run `uv build`: {exc}") from exc
+    wheels = list(out_dir.glob("faberflow-*.whl"))
+    if proc.returncode != 0 or len(wheels) != 1:
+        output = (proc.stderr or proc.stdout).strip()
+        raise WorkshopError(f"uv build failed: {output}")
+    return wheels[0]
+
+
+def install_faberflow(
+    paths: ProjectPaths,
+    config: FaberflowConfig,
+    client: WorkshopClient,
+    report: Reporter,
+    builder: WheelBuilder = build_wheel,
 ) -> None:
-    """Install the project's `dev` group into a sandbox-local virtualenv."""
-    venv = state_dir / "venv"
+    """Install the host's Faberflow into the sandbox so `faberflow` runs there.
+
+    A source checkout is built into a wheel under `.faberflow/vendor/` (the
+    project mount is the only host path the sandbox sees); any other install
+    pulls the same release from the package index.
+    """
+    extra = "[copilot]" if "copilot" in config.llm.providers_in_use() else ""
+    source = find_source_checkout()
+    if source is None:
+        spec = f"faberflow{extra}=={__version__}"
+        origin = f"release {__version__} from the package index"
+    else:
+        wheel = builder(source, paths.vendor_dir)
+        relative = wheel.relative_to(paths.root).as_posix()
+        spec = f"faberflow{extra} @ file://{SANDBOX_PROJECT_DIR}/{relative}"
+        origin = f"wheel built from {source}"
+    name = config.sandbox.name
     client.exec(
-        name,
-        f"cd {SANDBOX_PROJECT_DIR} && "
-        f"UV_PROJECT_ENVIRONMENT={shlex.quote(str(venv))} "
-        "uv sync --no-install-project --group dev",
+        name, f"uv tool install --force --reinstall {shlex.quote(spec)}"
     )
-    report(f"synced project environment at {venv} (sandbox-local)")
-
-
-def activate_sandbox_venv(paths: ProjectPaths) -> Path | None:
-    """Put the sandbox venv first on PATH so tests and formatters use it."""
-    link = paths.state_db
-    if not link.is_symlink():
-        return None
-    venv = Path(os.readlink(link)).parent / "venv"
-    if not (venv / "bin" / "python").exists():
-        return None
-    bin_dir = str(venv / "bin")
-    entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    os.environ["VIRTUAL_ENV"] = str(venv)
-    os.environ["PATH"] = os.pathsep.join(
-        [bin_dir, *(p for p in entries if p != bin_dir)]
-    )
-    return venv
+    # A login shell is what `workshop shell` opens.
+    version = client.exec(name, "bash -lc 'faberflow version'").strip()
+    report(f"faberflow {version} is available in the sandbox ({origin})")
 
 
 def bootstrap(
@@ -203,6 +235,7 @@ def bootstrap(
     config: FaberflowConfig,
     report: Reporter,
     client: WorkshopClient | None = None,
+    builder: WheelBuilder = build_wheel,
 ) -> None:
     client = client or WorkshopClient(paths.root)
     sandbox = config.sandbox
@@ -252,12 +285,8 @@ def bootstrap(
         )
         report(f"installed sandbox packages: {', '.join(sandbox.apt_packages)}")
 
-    state_dir = link_sandbox_state(paths, client, sandbox.name, report)
-    if (
-        config.language.name == "python"
-        and (paths.root / "pyproject.toml").is_file()
-    ):
-        sync_sandbox_env(client, sandbox.name, state_dir, report)
+    link_sandbox_state(paths, client, sandbox.name, report)
+    install_faberflow(paths, config, client, report, builder)
 
     orphans = preflight_orphan_check(paths)
     if orphans.clean:

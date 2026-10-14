@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -10,18 +9,19 @@ import typer.main
 from rich.console import Console
 from typer.testing import CliRunner
 
+from faberflow import __version__
 from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.docs import extract_mermaid, render_document
 from faberflow.paths import ProjectPaths
-from faberflow.scaffold import ScaffoldError, library_names
 from faberflow.session import BlockedTask
 from faberflow.state import RecoveryKind
 from faberflow.workshop import (
     WorkshopClient,
     WorkshopError,
-    activate_sandbox_venv,
     bootstrap,
+    build_wheel,
+    find_source_checkout,
     preflight_orphan_check,
     project_state_slug,
 )
@@ -68,78 +68,18 @@ def test_init_detects_go(
     assert "go" in config.sandbox.sdks
 
 
-def test_init_creates_a_uv_library(
+def test_init_creates_no_project_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.chdir(tmp_path)
-    result = runner.invoke(app, ["init", "--name", "Tui Jira"])
-    assert result.exit_code == 0, result.output
-    pyproject = (tmp_path / "pyproject.toml").read_text()
-    assert 'name = "tui-jira"' in pyproject
-    assert 'requires-python = ">=3.14"' in pyproject
-    assert 'pythonpath = ["src"]' in pyproject
-    package = tmp_path / "src" / "tui_jira"
-    assert (package / "__init__.py").is_file()
-    assert (package / "py.typed").is_file()
-    assert (
-        "import tui_jira"
-        in (tmp_path / "tests" / "test_package.py").read_text()
-    )
-    gitignore = (tmp_path / ".gitignore").read_text().splitlines()
-    assert ".venv/" in gitignore and ".faberflow/worktrees/" in gitignore
-    assert result.output.count(".gitignore") == 1
-
-
-def test_init_no_lib_and_existing_pyproject(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    assert runner.invoke(app, ["init", "--no-lib"]).exit_code == 0
-    assert not (tmp_path / "pyproject.toml").exists()
-    assert not (tmp_path / "src").exists()
-
-    (tmp_path / "pyproject.toml").write_text("# mine\n")
-    result = runner.invoke(app, ["init", "--force"])
-    assert result.exit_code == 0, result.output
-    assert (tmp_path / "pyproject.toml").read_text() == "# mine\n"
-    assert not (tmp_path / "src").exists()
-
-
-def test_init_go_has_no_library(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "go.mod").write_text("module x\n")
     monkeypatch.chdir(tmp_path)
     assert runner.invoke(app, ["init"]).exit_code == 0
-    assert not (tmp_path / "pyproject.toml").exists()
-
-
-def test_init_rejects_unusable_package_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    result = runner.invoke(app, ["init", "--name", "1st"])
-    assert result.exit_code == 2
-    assert not (tmp_path / ".faberflow").exists()
-
-
-@pytest.mark.parametrize(
-    ("name", "dist", "module"),
-    [
-        ("tui-jira", "tui-jira", "tui_jira"),
-        ("My App!", "my-app", "my_app"),
-        ("__x__", "x", "x"),
-    ],
-)
-def test_library_names(name: str, dist: str, module: str) -> None:
-    names = library_names(name)
-    assert (names.dist_name, names.module_name) == (dist, module)
-
-
-@pytest.mark.parametrize("name", ["", "---", "1st", "class"])
-def test_library_names_rejects(name: str) -> None:
-    with pytest.raises(ScaffoldError):
-        library_names(name)
+    assert {p.name for p in tmp_path.iterdir()} == {
+        ".faberflow",
+        ".gitignore",
+        "README.md",
+        "docs",
+    }
+    assert ".faberflow/vendor/" in (tmp_path / ".gitignore").read_text()
 
 
 def test_readme_documents_every_cli_option() -> None:
@@ -227,15 +167,31 @@ class FakeWorkshop(WorkshopClient):
                 / project_state_slug(ProjectPaths(self.project))
             )
             stdout = str(target)
+        if args[0] == "exec" and "faberflow version" in args[-1]:
+            stdout = f"{__version__}\n"
         return subprocess.CompletedProcess(args, 0, stdout, "")
+
+    def sandbox_commands(self, needle: str) -> list[str]:
+        return [
+            c[-1] for c in self.commands if c[0] == "exec" and needle in c[-1]
+        ]
+
+
+def fake_builder(source: Path, out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wheel = out_dir / "faberflow-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    return wheel
 
 
 def test_bootstrap_launches_and_links_state(project: ProjectPaths) -> None:
     client = FakeWorkshop(project.root)
     messages: list[str] = []
-    bootstrap(project, load_config(project), messages.append, client)
+    bootstrap(
+        project, load_config(project), messages.append, client, fake_builder
+    )
     verbs = [c[0] for c in client.commands]
-    assert verbs == ["init", "info", "launch", "exec", "exec"]
+    assert verbs == ["init", "info", "launch", "exec", "exec", "exec", "exec"]
     assert client.commands[0][:4] == (
         "init",
         "faberflow",
@@ -252,43 +208,79 @@ def test_bootstrap_launches_and_links_state(project: ProjectPaths) -> None:
         "name: faberflow\n"
     )
     client2 = FakeWorkshop(project.root, status="Stopped")
-    bootstrap(project, load_config(project), messages.append, client2)
-    assert [c[0] for c in client2.commands] == ["info", "start", "exec", "exec"]
+    bootstrap(
+        project, load_config(project), messages.append, client2, fake_builder
+    )
+    assert [c[0] for c in client2.commands] == [
+        "info",
+        "start",
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+    ]
     assert any("already linked" in m for m in messages)
 
 
-def test_bootstrap_syncs_sandbox_env_for_a_library(
-    project: ProjectPaths,
-) -> None:
-    (project.root / "pyproject.toml").write_text("[project]\n")
-    client = FakeWorkshop(project.root)
-    messages: list[str] = []
-    bootstrap(project, load_config(project), messages.append, client)
-    assert [c[0] for c in client.commands][-1] == "exec"
-    sync = client.commands[-1][-1]
-    assert sync.startswith("cd /project && UV_PROJECT_ENVIRONMENT=")
-    assert "uv sync --no-install-project --group dev" in sync
-    assert str(client.sandbox_home) in sync
-    assert any("synced project environment" in m for m in messages)
-
-
-def test_activate_sandbox_venv_prepends_path(
+def test_bootstrap_installs_a_source_checkout_as_a_wheel(
     project: ProjectPaths, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("PATH", "/usr/bin")
-    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
-    assert activate_sandbox_venv(project) is None
+    source = tmp_path / "faberflow-src"
+    monkeypatch.setattr(
+        "faberflow.workshop.find_source_checkout", lambda: source
+    )
+    built: list[tuple[Path, Path]] = []
 
-    state = tmp_path / "sandbox" / "state"
-    (state / "venv" / "bin").mkdir(parents=True)
-    project.state_db.symlink_to(state / "state.db")
-    assert activate_sandbox_venv(project) is None
+    def builder(src: Path, out: Path) -> Path:
+        built.append((src, out))
+        return fake_builder(src, out)
 
-    (state / "venv" / "bin" / "python").write_text("")
-    assert activate_sandbox_venv(project) == state / "venv"
-    assert activate_sandbox_venv(project) == state / "venv"
-    assert os.environ["PATH"] == f"{state / 'venv' / 'bin'}:/usr/bin"
-    assert os.environ["VIRTUAL_ENV"] == str(state / "venv")
+    client = FakeWorkshop(project.root)
+    messages: list[str] = []
+    bootstrap(project, load_config(project), messages.append, client, builder)
+    assert built == [(source, project.vendor_dir)]
+    (install,) = client.sandbox_commands("uv tool install")
+    assert install == (
+        "uv tool install --force --reinstall "
+        "'faberflow @ file:///project/.faberflow/vendor/"
+        "faberflow-0.1.0-py3-none-any.whl'"
+    )
+    assert client.sandbox_commands("faberflow version") == [
+        "bash -lc 'faberflow version'"
+    ]
+    assert any(
+        f"faberflow {__version__} is available in the sandbox" in m
+        for m in messages
+    )
+
+
+def test_bootstrap_installs_a_release_when_not_a_checkout(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("faberflow.workshop.find_source_checkout", lambda: None)
+    config = load_config(project)
+    config.llm.default = config.llm.default.model_copy(
+        update={"provider": "copilot", "temperature": None, "seed": None}
+    )
+    client = FakeWorkshop(project.root)
+
+    def never(src: Path, out: Path) -> Path:
+        raise AssertionError("no wheel is built for a release install")
+
+    bootstrap(project, config, lambda _m: None, client, never)
+    (install,) = client.sandbox_commands("uv tool install")
+    assert install == (
+        f"uv tool install --force --reinstall 'faberflow[copilot]=={__version__}'"
+    )
+
+
+def test_find_source_checkout_is_this_repository() -> None:
+    assert find_source_checkout() == Path(__file__).resolve().parent.parent
+
+
+def test_build_wheel_reports_failures(tmp_path: Path) -> None:
+    with pytest.raises(WorkshopError, match="uv build failed"):
+        build_wheel(tmp_path / "not-a-project", tmp_path / "out")
 
 
 def test_bootstrap_requires_workshop(project: ProjectPaths) -> None:

@@ -13,8 +13,8 @@ uv tool install .            # or: uv run faberflow ...
 
 | Where   | Command                              | Purpose                                                                 |
 | ------- | ------------------------------------ | ----------------------------------------------------------------------- |
-| host    | `faberflow init [-l python\|go] [--no-lib]` | Scaffold `.faberflow/config.yaml`, `project_style.md`, prompts, docs, README and, for Python, a src-layout uv library |
-| host    | `faberflow bootstrap`                | Create/launch the Workshop, install `git`/`ripgrep`, link sandbox-local `state.db`, sync the sandbox-local venv, pre-flight orphan check |
+| host    | `faberflow init [-l python\|go]`     | Scaffold `.faberflow/config.yaml`, `project_style.md`, prompts, docs, README (nothing language-specific is created in your project) |
+| host    | `faberflow bootstrap`                | Create/launch the Workshop, install `git`/`ripgrep`, link sandbox-local `state.db`, install Faberflow in the sandbox, pre-flight orphan check |
 | sandbox | `faberflow run -s <id> -o "<goal>"`  | Start/continue a session; prompts at human gates                        |
 | sandbox | `faberflow run --resume`             | Pick a blocked task thread and resume / retry / abort it                |
 | sandbox | `faberflow status`                   | Active node, pending approvals, per-task status table                   |
@@ -46,16 +46,17 @@ base branch; the result is an integration branch you merge yourself.
 
 **1. Set up once (host)**
 ```bash
-faberflow init                # config, style guide, prompts, docs, Python library, .gitignore entries
+faberflow init                # config, style guide, prompts, docs, .gitignore entries
 $EDITOR .faberflow/config.yaml .faberflow/project_style.md   # test_command, model, limits
 git add -A && git commit -m "chore: faberflow init"
-faberflow bootstrap           # create/launch the Workshop, link state.db, sync the sandbox venv
-git add uv.lock && git commit -m "chore: lock dependencies"   # written by the sync
+faberflow bootstrap           # create/launch the Workshop, link state.db, install faberflow in it
 workshop shell faberflow      # enter the sandbox (the name is sandbox.name in the config)
+faberflow version             # runs inside the sandbox
 ```
-For Python, `init` also creates a library (see [Python library scaffold](#python-library-scaffold));
-use `--no-lib` to keep your own layout. `faberflow` must be on `PATH` in the sandbox too. Confirm
-the test command passes there before starting.
+`init` only writes Faberflow's own files; your project's language, layout and dependencies are yours.
+`bootstrap` makes `faberflow` runnable in the sandbox (see
+[Faberflow in the sandbox](#faberflow-in-the-sandbox)); re-run it after changing Faberflow. Confirm
+the test command passes in the sandbox before starting.
 
 **2. Start the session (sandbox)**
 ```bash
@@ -148,10 +149,9 @@ run on your machine, *sandbox* commands inside the Workshop. Mutating commands (
 | Command | Option / argument | Default | Effect |
 | --- | --- | --- | --- |
 | `init` (host) | `-l, --language python\|go` | `go` if `go.mod` exists, else `python` | Language driver written to the config (test command, sandbox SDKs) |
-| | `--name <name>` | directory name | Project name for the config and README; for Python it also names the distribution (lowercased, runs of other characters become `-`) and the import package (`-` becomes `_`). Rejected when no valid Python identifier results (empty, leading digit, keyword) |
-| | `--force` | off | Overwrite existing Faberflow files (config, style guide, prompts, docs, README). Never overwrites `pyproject.toml` or the library files |
-| | `--lib / --no-lib` | `--lib` | Python only: create the [library scaffold](#python-library-scaffold). Skipped when `pyproject.toml` already exists; ignored for Go |
-| `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, sync the sandbox venv (Python projects with a `pyproject.toml`), report orphaned worktrees. Safe to repeat; run it again after changing dependencies |
+| | `--name <name>` | directory name | Project name for the config and README |
+| | `--force` | off | Overwrite existing Faberflow files (config, style guide, prompts, docs, README) |
+| `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, [install Faberflow in the sandbox](#faberflow-in-the-sandbox), report orphaned worktrees. Safe to repeat; re-run it to push a newer Faberflow into the sandbox |
 | `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
 | | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
 | | `--resume` | off | List blocked task threads and resume / retry / abort one |
@@ -177,26 +177,26 @@ run on your machine, *sandbox* commands inside the Workshop. Mutating commands (
 | --- | --- | --- |
 | `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` | sandbox | Provider credentials (see [LLM providers](#llm-providers)); never forwarded to tests |
 | `FABERFLOW_ALLOW_SHARED_STATE=1` | any | Allow `state.db` on a shared mount (used by the test suite; unsafe otherwise) |
-| `~/.local/state/faberflow/<project>-<hash>/` | sandbox | Sandbox-local storage holding `state.db` and `venv/`; `.faberflow/state.db` is a symlink into it |
-| `~/.local/state/faberflow/<project>-<hash>/venv/` | sandbox | Environment created by `bootstrap` with `UV_PROJECT_ENVIRONMENT` set and `uv sync --no-install-project --group dev` run in `/project` |
-| `VIRTUAL_ENV`, `PATH` | sandbox | Faberflow sets `VIRTUAL_ENV` and puts the venv's `bin/` first on `PATH` when it starts (if the venv exists), so the test command and `ruff` run in it; `language.test_command` stays `python -m pytest ...` |
+| `~/.local/state/faberflow/<project>-<hash>/` | sandbox | Sandbox-local storage holding `state.db`; `.faberflow/state.db` is a symlink into it |
+| `.faberflow/vendor/` | host, sandbox (`/project/.faberflow/vendor/`) | Wheel of a Faberflow source checkout built by `bootstrap`; gitignored |
+| `~/.local/bin/faberflow` | sandbox | Executable installed by `uv tool install`; on the login shell's `PATH` |
 | `XDG_CACHE_HOME` | any | Cache location for the built Go `go/ast` helper |
 
-### Python library scaffold
+### Faberflow in the sandbox
 
-`faberflow init` (Python, no existing `pyproject.toml`, unless `--no-lib`) creates a library that
-`uv build` turns into a wheel and `uv tool install` / `uv add` can install:
+`faberflow bootstrap` installs the Faberflow that runs it into the sandbox with
+`uv tool install --force --reinstall`, then runs `faberflow version` in a login shell to prove it is
+on `PATH`. Which build is installed depends on how the host Faberflow was installed:
 
-| File | Content |
-| --- | --- |
-| `pyproject.toml` | `uv_build` backend; `name` = distribution name; `version = "0.1.0"`; `requires-python = ">=3.14"`; no runtime dependencies; `dev` dependency group (`pytest`, `ruff`) installed by `bootstrap`; pytest `testpaths = ["tests"]` and `pythonpath = ["src"]` |
-| `src/<package>/__init__.py`, `py.typed` | Importable, typed package |
-| `tests/test_package.py` | Smoke test that keeps the baseline suite green and non-empty |
-| `.gitignore` | Adds `.venv/`, `__pycache__/`, `dist/`, `*.egg-info/` |
+| Host install | Sandbox gets | Typical use |
+| --- | --- | --- |
+| Source checkout (`uv run faberflow`, `uv tool install --editable .`) | A wheel built with `uv build --wheel` into `.faberflow/vendor/`, installed from `/project/.faberflow/vendor/` | Developing Faberflow: edit, then re-run `faberflow bootstrap` |
+| Any other install (`uv tool install faberflow`, `pip`) | The same release (`faberflow==<host version>`) from the package index | Using a released Faberflow |
 
-`pyproject.toml` and `uv.lock` are human-owned: agents cannot write them, so add dependencies with
-`uv add` (host) and re-run `faberflow bootstrap`. `pythonpath = ["src"]` makes each task worktree
-import its own `src/` rather than an installed (or editable) copy of the base checkout.
+The `copilot` extra is added when any agent in `llm` uses the `copilot` provider. The host needs
+`uv` to build the wheel; the sandbox needs network access for the index and for the dependencies.
+The wheel is rebuilt and reinstalled on every `bootstrap` (the version number does not change
+between development builds). Nothing is installed into your project's environment.
 
 ## Architecture
 
@@ -280,8 +280,8 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `scheduler.py` | Module-lock overlap validation and wave selection (fan-out ≤ 3) |
 | `graph/` | Master graph, TDD subgraph, node audit logging |
 | `session.py` | Resume, status, gc and reset operations |
-| `workshop.py` | Host bootstrap against the `workshop` CLI; sandbox-local state and venv |
-| `scaffold.py` | `init`: Faberflow files and the Python library scaffold |
+| `workshop.py` | Host bootstrap against the `workshop` CLI; sandbox-local state; installs Faberflow into the sandbox |
+| `scaffold.py` | `init`: writes Faberflow's own files only |
 
 ### Logs
 

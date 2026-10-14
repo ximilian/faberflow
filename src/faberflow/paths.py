@@ -83,6 +83,10 @@ class ProjectPaths:
         return self.dir / "state.db"
 
     @property
+    def vendor_dir(self) -> Path:
+        return self.dir / "vendor"
+
+    @property
     def roadmap_file(self) -> Path:
         return self.dir / "roadmap.yaml"
 

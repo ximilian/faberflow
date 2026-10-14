@@ -60,7 +60,7 @@ from faberflow.roadmap import (
     pending_actions,
     roadmap_schema,
 )
-from faberflow.scaffold import ScaffoldError, scaffold
+from faberflow.scaffold import scaffold
 from faberflow.session import (
     BlockedTask,
     SessionError,
@@ -83,7 +83,7 @@ from faberflow.state import (
     TaskStatus,
     TDDTaskState,
 )
-from faberflow.workshop import WorkshopError, activate_sandbox_venv
+from faberflow.workshop import WorkshopError
 from faberflow.workshop import bootstrap as run_bootstrap
 from faberflow.worktree import WorktreeSafetyError
 
@@ -144,7 +144,6 @@ def _open(
     paths: ProjectPaths, *, with_llm: bool, mutating: bool = False
 ) -> Iterator[tuple[Runtime, Graphs, SqliteSaver]]:
     config = load_config(paths)
-    activate_sandbox_venv(paths)
     with ExitStack() as stack:
         suite: Any = _OfflineSuite()
         if with_llm:
@@ -191,29 +190,14 @@ def init(
     ] = None,
     name: Annotated[
         str | None,
-        typer.Option(
-            "--name",
-            help="Project name (default: directory name); also names the "
-            "Python package.",
-        ),
+        typer.Option("--name", help="Project name (default: directory name)."),
     ] = None,
     force: Annotated[
         bool,
-        typer.Option(
-            "--force",
-            help="Overwrite existing Faberflow files (never pyproject.toml).",
-        ),
+        typer.Option("--force", help="Overwrite existing Faberflow files."),
     ] = False,
-    lib: Annotated[
-        bool,
-        typer.Option(
-            "--lib/--no-lib",
-            help="Python only: create a src-layout uv library (pyproject.toml, "
-            "src/<package>, tests/) unless pyproject.toml already exists.",
-        ),
-    ] = True,
 ) -> None:
-    """[host] Scaffold .faberflow/ config, docs, prompts and a Python lib."""
+    """[host] Scaffold .faberflow/ config, style guide, docs and prompts."""
     paths = ProjectPaths(Path.cwd().resolve())
     detected = language or detect_language(paths.root)
     if detected not in LANGUAGES:
@@ -221,13 +205,7 @@ def init(
             f"[red]--language must be one of: {', '.join(LANGUAGES)}[/]"
         )
         raise typer.Exit(2)
-    try:
-        report = scaffold(
-            paths, detected, project_name=name, force=force, library=lib
-        )
-    except ScaffoldError as exc:
-        console.print(f"[red]{exc}[/]")
-        raise typer.Exit(2) from None
+    report = scaffold(paths, detected, project_name=name, force=force)
     for path in report.created:
         console.print(f"[green]created[/] {path.relative_to(paths.root)}")
     for path in report.skipped:
@@ -239,7 +217,7 @@ def init(
 
 @app.command()
 def bootstrap() -> None:
-    """[host] Create/launch the Workshop sandbox, link state, sync the venv."""
+    """[host] Create/launch the Workshop, link state, install Faberflow."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
