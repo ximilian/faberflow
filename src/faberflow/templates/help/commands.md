@@ -1,0 +1,38 @@
+# Command reference
+
+`faberflow --help` and `faberflow <command> --help` print the same options. Commands marked *host*
+run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mutating commands
+(`run`, `gc`, `reset-worktree`, `roadmap run`) take the project lock; a second one fails with a
+"project busy" error.
+
+`--session/-s <id>` is shared by several commands: a session id (letters, digits, `-`, `_`; at most
+64 characters). When omitted, the last session used in this project (`.faberflow/session`) applies.
+
+| Command | Option / argument | Default | Effect |
+| --- | --- | --- | --- |
+| `init` (host) | `-l, --language python\|go` | `go` if `go.mod` exists, else `python` | Language driver written to the config (test command, sandbox SDKs) |
+| | `--name <name>` | directory name | Project name for the config and README |
+| | `--force` | off | Overwrite existing Faberflow files (config, style guide, prompts, docs, README); `.gitignore` entries are added either way |
+| `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, install Faberflow in the sandbox (`faberflow help environment`), report orphaned worktrees. Safe to repeat; re-run it to push a newer Faberflow into the sandbox |
+| `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
+| | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
+| | `--resume` | off | List blocked task threads and resume / retry / abort one |
+| `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table |
+| `docs` (sandbox) | `-s, --session <id>` | last session | Render the session's integration `docs/architecture.md` if present, else the project's; diagrams use `mermaid-ascii` if installed |
+| | `--diagrams-only` | off | Render only the Mermaid diagrams |
+| `gc` (sandbox) | `-y, --yes` | off | Skip the confirmation prompt |
+| | `--discard-dirty` | off | Also remove orphaned worktrees with uncommitted or unknown changes |
+| `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch and thread are wiped |
+| | `-s, --session <id>` | last session | Session the task belongs to |
+| | `-y, --yes` | off | Skip the confirmation prompt |
+| `version` (any) | none | | Print the version |
+| `help` (any) | `[topic or command...]` | overview | Show this guide; a topic name shows that topic, a command name shows its `--help`. Topics win over command names (`help roadmap` is the topic; use `roadmap --help` for the group) |
+| `roadmap init` (any) | `[file]` | `.faberflow/roadmap.yaml` | Where to write the template |
+| | `--force` | off | Overwrite an existing file |
+| `roadmap schema` (any) | `-o, --output <file>` | stdout | Write the JSON Schema to a file |
+| `roadmap check` (any) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to validate |
+| `roadmap status` (sandbox) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to report on |
+| `roadmap run` (sandbox) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap whose next feature runs |
+
+Exit codes: `0` success, `1` an expected error (configuration, session, git, provider, lock), `2`
+invalid usage.

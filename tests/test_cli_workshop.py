@@ -13,6 +13,7 @@ from faberflow import __version__
 from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.docs import extract_mermaid, render_document
+from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import ProjectPaths
 from faberflow.session import BlockedTask
 from faberflow.state import RecoveryKind
@@ -82,11 +83,8 @@ def test_init_creates_no_project_files(
     assert ".faberflow/vendor/" in (tmp_path / ".gitignore").read_text()
 
 
-def test_readme_documents_every_cli_option() -> None:
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    reference = readme.split("## CLI reference", 1)[1].split("## Architecture")[
-        0
-    ]
+def test_help_commands_topic_documents_every_cli_option() -> None:
+    reference = topic_text("commands")
     root = typer.main.get_command(app)
     missing: list[str] = []
 
@@ -109,6 +107,81 @@ def test_readme_documents_every_cli_option() -> None:
 
     walk(root, "")
     assert not missing
+
+
+def test_help_topics_match_packaged_files() -> None:
+    folder = Path(__file__).parent.parent / "src/faberflow/templates/help"
+    assert {p.stem for p in folder.glob("*.md")} == {OVERVIEW, *TOPICS}
+    overview = topic_text(OVERVIEW)
+    assert all(f"`{name}`" in overview for name in TOPICS)
+    with pytest.raises(KeyError):
+        topic_text("nope")
+
+
+def test_readme_points_to_help() -> None:
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    assert "faberflow help" in readme
+
+
+def test_help_without_arguments_shows_overview_and_topics() -> None:
+    result = runner.invoke(app, ["help"])
+    assert result.exit_code == 0, result.output
+    assert "Typical session" in result.output
+    for name in TOPICS:
+        assert name in result.output
+
+
+@pytest.mark.parametrize("name", sorted(TOPICS))
+def test_help_renders_every_topic(name: str) -> None:
+    result = runner.invoke(app, ["help", name])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip()
+
+
+@pytest.mark.parametrize(
+    "words", [["run"], ["reset-worktree"], ["roadmap", "run"], ["help"]]
+)
+def test_help_command_matches_command_help(words: list[str]) -> None:
+    via_help = runner.invoke(app, ["help", *words])
+    direct = runner.invoke(app, [*words, "--help"])
+    assert via_help.exit_code == 0, via_help.output
+    assert via_help.output == direct.output
+
+
+def test_help_unknown_name_lists_topics_and_exits_2() -> None:
+    result = runner.invoke(app, ["help", "nope"])
+    assert result.exit_code == 2
+    assert "workflow" in result.output
+    assert runner.invoke(app, ["help", "roadmap", "nope"]).exit_code == 2
+
+
+def test_help_topic_takes_precedence_over_command_group() -> None:
+    result = runner.invoke(app, ["help", "roadmap"])
+    assert result.exit_code == 0, result.output
+    assert "Roadmaps: a milestone of features" in result.output
+
+
+def test_command_help_shows_audience_tags() -> None:
+    result = runner.invoke(app, ["--help"])
+    assert "[host]" in result.output
+    assert "[sandbox]" in result.output
+
+
+def test_every_command_has_an_audience_tag() -> None:
+    tags = ("\\[host]", "\\[sandbox]", "\\[any]")
+    untagged: list[str] = []
+
+    def walk(command: Any, trail: str) -> None:
+        subcommands = getattr(command, "commands", None)
+        if subcommands is not None:
+            for name, sub in subcommands.items():
+                walk(sub, f"{trail} {name}".strip())
+            return
+        if not (command.help or "").startswith(tags):
+            untagged.append(trail)
+
+    walk(typer.main.get_command(app), "")
+    assert not untagged
 
 
 def test_status_without_session_fails_cleanly(

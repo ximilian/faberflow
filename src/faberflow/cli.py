@@ -33,6 +33,7 @@ from faberflow.graph import (
     build_graphs,
     thread_config,
 )
+from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import (
     InvalidIdentifierError,
     ProjectPaths,
@@ -91,6 +92,10 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
     help="Faberflow: config-driven TDD agent pipeline.",
+    epilog=(
+        "New here? Run `faberflow help` for the guide, or "
+        "`faberflow help workflow` for a step-by-step runbook."
+    ),
 )
 console = Console()
 
@@ -178,7 +183,9 @@ def _master_state(
 # ---------------------------------------------------------- host commands
 
 
-@app.command()
+@app.command(
+    epilog="Example: faberflow init -l python. Next: faberflow bootstrap."
+)
 def init(
     language: Annotated[
         str | None,
@@ -197,7 +204,7 @@ def init(
         typer.Option("--force", help="Overwrite existing Faberflow files."),
     ] = False,
 ) -> None:
-    """[host] Scaffold .faberflow/ config, style guide, docs and prompts."""
+    """\\[host] Scaffold .faberflow/ config, style guide, docs and prompts."""
     paths = ProjectPaths(Path.cwd().resolve())
     detected = language or detect_language(paths.root)
     if detected not in LANGUAGES:
@@ -215,9 +222,14 @@ def init(
     )
 
 
-@app.command()
+@app.command(
+    epilog=(
+        "Next: workshop shell <sandbox.name>, then faberflow run. "
+        "See: faberflow help environment."
+    )
+)
 def bootstrap() -> None:
-    """[host] Create/launch the Workshop, link state, install Faberflow."""
+    """\\[host] Create/launch the Workshop, link state, install Faberflow."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
@@ -474,7 +486,12 @@ def _resume_blocked(
     console.print(f"Task {choice.task_id}: {status} {paused}")
 
 
-@app.command()
+@app.command(
+    epilog=(
+        'Example: faberflow run -s invoice-export -o "Export an invoice as '
+        'CSV". Pauses at human gates; see: faberflow help gates.'
+    )
+)
 def run(
     session: SessionOpt = None,
     objective: Annotated[
@@ -490,7 +507,7 @@ def run(
         ),
     ] = False,
 ) -> None:
-    """[sandbox] Start or continue a session; --resume unblocks tasks."""
+    """\\[sandbox] Start or continue a session; --resume unblocks tasks."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = session or paths.read_current_session()
@@ -557,9 +574,9 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
     console.print(table)
 
 
-@app.command()
+@app.command(epilog="Blocked tasks: faberflow run --resume.")
 def status(session: SessionOpt = None) -> None:
-    """[sandbox] Show active nodes, pending approvals and blocked tasks."""
+    """\\[sandbox] Show active nodes, pending approvals and blocked tasks."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _resolve_session(paths, session)
@@ -597,7 +614,7 @@ def docs(
         typer.Option("--diagrams-only", help="Only render Mermaid diagrams."),
     ] = False,
 ) -> None:
-    """[sandbox] Render the architecture document and diagrams."""
+    """\\[sandbox] Render the architecture document and diagrams."""
     paths = ProjectPaths.discover()
     target = paths.architecture_doc
     session_id = session or paths.read_current_session()
@@ -617,7 +634,7 @@ def docs(
         console.print("[dim]No Mermaid diagrams found.[/]")
 
 
-@app.command()
+@app.command(epilog="Dirty worktrees are kept unless --discard-dirty is given.")
 def gc(
     yes: Annotated[
         bool, typer.Option("--yes", "-y", help="Skip confirmation.")
@@ -630,7 +647,7 @@ def gc(
         ),
     ] = False,
 ) -> None:
-    """[sandbox] Remove worktrees of finished/missing sessions."""
+    """\\[sandbox] Remove worktrees of finished/missing sessions."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         with _open(paths, with_llm=False, mutating=True) as (
@@ -689,7 +706,7 @@ def reset_worktree(
         bool, typer.Option("--yes", "-y", help="Skip confirmation.")
     ] = False,
 ) -> None:
-    """[sandbox] Wipe a task's worktree, branch and thread to restart it."""
+    """\\[sandbox] Wipe a task's worktree, branch and thread to restart it."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _resolve_session(paths, session)
@@ -718,8 +735,51 @@ def reset_worktree(
 
 @app.command()
 def version() -> None:
-    """Print the Faberflow version."""
+    """\\[any] Print the Faberflow version."""
     console.print(__version__)
+
+
+def _find_command(root: Any, words: list[str]) -> Any | None:
+    command = root
+    for word in words:
+        children = getattr(command, "commands", None)
+        if not children or word not in children:
+            return None
+        command = children[word]
+    return command
+
+
+@app.command("help")
+def help_command(
+    ctx: typer.Context,
+    topic: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="A help topic or a command name, e.g. 'workflow' or "
+            "'roadmap run'.",
+            show_default=False,
+        ),
+    ] = None,
+) -> None:
+    """\\[any] Show the user guide, a help topic or a command's usage."""
+    words = topic or []
+    if not words:
+        render_document(console, topic_text(OVERVIEW))
+        return
+    if len(words) == 1 and words[0] in TOPICS:
+        render_document(console, topic_text(words[0]))
+        return
+    root = ctx.find_root().command
+    if _find_command(root, words) is not None:
+        root.main(
+            args=[*words, "--help"],
+            prog_name=ctx.find_root().info_name,
+            standalone_mode=False,
+        )
+        return
+    console.print(f"[red]No help topic or command {' '.join(words)!r}.[/]")
+    console.print(f"Topics: {', '.join(TOPICS)}. Commands: faberflow --help.")
+    raise typer.Exit(2)
 
 
 # ---------------------------------------------------------------- roadmap
@@ -785,7 +845,7 @@ def roadmap_init(
         bool, typer.Option("--force", help="Overwrite an existing file.")
     ] = False,
 ) -> None:
-    """[host/sandbox] Write a lorem ipsum roadmap template to edit."""
+    """\\[any] Write a lorem ipsum roadmap template to edit."""
     with _cli_errors():
         target = file or ProjectPaths.discover().roadmap_file
         if target.exists() and not force:
@@ -805,7 +865,7 @@ def roadmap_schema_command(
         typer.Option("--output", "-o", help="Write to a file, not stdout."),
     ] = None,
 ) -> None:
-    """Print the roadmap JSON Schema, for an LLM to write against."""
+    """\\[any] Print the roadmap JSON Schema, for an LLM to write against."""
     text = json.dumps(roadmap_schema(), indent=2)
     if output is None:
         typer.echo(text)
@@ -816,7 +876,7 @@ def roadmap_schema_command(
 
 @roadmap_app.command("check")
 def roadmap_check(file: RoadmapFile = None) -> None:
-    """[host/sandbox] Validate a roadmap file; no state or LLM needed."""
+    """\\[any] Validate a roadmap file; no state or LLM needed."""
     with _cli_errors():
         roadmap = _load_roadmap(ProjectPaths.discover(), file)
         console.print(
@@ -830,7 +890,7 @@ def roadmap_check(file: RoadmapFile = None) -> None:
 
 @roadmap_app.command("status")
 def roadmap_status(file: RoadmapFile = None) -> None:
-    """[sandbox] Show each feature's status and what to do next."""
+    """\\[sandbox] Show each feature's status and what to do next."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         roadmap = _load_roadmap(paths, file)
@@ -843,7 +903,7 @@ def roadmap_status(file: RoadmapFile = None) -> None:
 
 @roadmap_app.command("run")
 def roadmap_run(file: RoadmapFile = None) -> None:
-    """[sandbox] Continue the milestone: one feature per invocation."""
+    """\\[sandbox] Continue the milestone: one feature per invocation."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         roadmap = _load_roadmap(paths, file)

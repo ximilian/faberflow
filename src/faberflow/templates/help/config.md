@@ -1,0 +1,41 @@
+# Configuration (`.faberflow/config.yaml`)
+
+Written by `faberflow init`; regenerate with `faberflow init --force`.
+
+```yaml
+language:
+  name: python                       # or go (go test -count=1 {targets})
+  test_command: python -m pytest -q -p no:cacheprovider {targets}
+  formatter: null                    # optional argv override (stdin -> stdout)
+  test_timeout_seconds: 600
+  max_output_bytes: 2097152          # test output beyond this fails the run
+  pass_env: []                       # extra env vars for tests (never LLM credentials)
+llm:
+  default:                           # used by every agent without an override
+    provider: openai                 # openai | openrouter | copilot
+    model: gpt-4.1                   # provider-native model name, passed verbatim
+    temperature: 0.0                 # omit for the provider default (not supported by copilot)
+    seed: 7                          # omit for the provider default (not supported by copilot)
+  agents: {}                         # per-agent overrides, see `faberflow help providers`
+  options: {}                        # non-secret per-provider options, see `faberflow help providers`
+  request_timeout_seconds: 120
+  max_tool_iterations: 25            # tool-loop turns per agent run
+limits:
+  max_fan_out: 3                     # hard ceiling of 3
+  max_red_retries: 3
+  max_green_retries: 5
+  max_syntax_retries: 3
+  max_reconcile_retries: 3
+  traceback_token_budget: 1500
+  message_window: 12
+  stale_worktree_hours: 24           # gc reports (never deletes) idle worktrees
+git: {base_branch: main, branch_prefix: faberflow}
+sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}
+```
+
+`{targets}` expands to the task's test files (Python) or packages (Go) as separate argv entries; no
+shell is involved. `.faberflow/project_style.md` is appended to every agent system prompt;
+`.faberflow/prompts/*.md` override the packaged prompt templates.
+
+Malformed test commands, unsupported provider parameters and credentials listed in
+`language.pass_env` are rejected when the config loads.

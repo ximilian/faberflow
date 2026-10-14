@@ -1,0 +1,53 @@
+# LLM providers
+
+Every agent runs on a provider and model chosen in `llm`. `llm.default` applies to all agents;
+`llm.agents` overrides it per agent, and may even switch provider:
+
+```yaml
+llm:
+  default: {provider: openrouter, model: anthropic/claude-sonnet-4.5, temperature: 0.0}
+  agents:
+    software_architect: {provider: copilot, model: claude-opus-4.5}
+    phase_green: {model: openai/gpt-5}               # same provider: inherits temperature
+    technical_writer: {model: google/gemini-3-flash-preview}
+  options:
+    openrouter: {data_collection: deny}
+```
+
+Agent names: `business_analyst`, `software_architect`, `phase_red`, `phase_green`,
+`syntax_recovery`, `phase_refactor`, `reconciliation`, `technical_writer`. Model names are passed to
+the provider exactly as written (there are no aliases).
+
+| Provider | Credential (environment, first one set wins) | `temperature` / `seed` | `llm.options.<provider>` |
+| --- | --- | --- | --- |
+| `openai` | `OPENAI_API_KEY` | yes | `base_url` (any OpenAI-compatible endpoint) |
+| `openrouter` | `OPENROUTER_API_KEY` | yes | `require_parameters`, `data_collection` (`allow`/`deny`), `zdr`, `structured_method` |
+| `copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` | no | none |
+
+## Rules
+
+- **Overrides.** An override that keeps the default provider inherits the unset fields of
+  `llm.default`. An override that switches provider must set `model` and inherits nothing.
+  Parameters a provider does not support are rejected when the config loads.
+- **Credentials never live in the config.** Faberflow checks the variables of every provider in use
+  before the first agent runs, and `language.pass_env` may not contain any of them.
+
+## OpenRouter
+
+Uses the OpenAI-compatible gateway; models are `vendor/model` slugs. Structured output defaults to
+tool calling (`structured_method: function_calling`) because it is routable on most endpoints.
+`require_parameters: true` restricts routing to endpoints supporting every request parameter, so
+combine it with `seed` only for models that accept it.
+
+## Copilot
+
+Needs the optional dependency (`uv sync --extra copilot`, or `pip install "faberflow[copilot]"`) and
+a Copilot subscription. The SDK downloads its runtime on first use, so the sandbox needs network
+access, or run `python -m copilot download-runtime` beforehand.
+
+A Copilot session runs the whole tool loop itself: Faberflow registers only its own worktree tools
+(every Copilot built-in tool is disabled, every other permission request is rejected) and its
+`AccessPolicy` still decides every write. Final answers use the SDK's strict structured output; the
+full model validation still runs locally with one corrective retry. Context management is the SDK's,
+so Faberflow's message windowing and tool-output receipts apply to other providers only. One agent
+run costs one Copilot prompt, and `max_tool_iterations` caps its tool calls.
