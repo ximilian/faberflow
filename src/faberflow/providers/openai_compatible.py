@@ -1,0 +1,47 @@
+"""Shared base for providers served through an OpenAI-compatible endpoint."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from faberflow.providers.base import AgentEngine, Provider
+
+if TYPE_CHECKING:
+    from faberflow.config import ModelChoice
+
+
+class OpenAICompatibleProvider(Provider):
+    supported_params: ClassVar[frozenset[str]] = frozenset(
+        {"temperature", "seed"}
+    )
+
+    def base_url(self) -> str | None:
+        return None
+
+    def headers(self) -> dict[str, str] | None:
+        return None
+
+    def extra_body(self) -> dict[str, Any] | None:
+        return None
+
+    def structured_method(self) -> str | None:
+        """None keeps the chat model's own structured-output default."""
+        return None
+
+    def engine(self, choice: ModelChoice) -> AgentEngine:
+        from langchain_openai import ChatOpenAI
+
+        from faberflow.providers.langchain_engine import LangChainEngine
+
+        llm = ChatOpenAI(
+            model=choice.model,
+            base_url=self.base_url(),
+            api_key=self.credential(),
+            default_headers=self.headers(),
+            extra_body=self.extra_body(),
+            temperature=choice.temperature,
+            seed=choice.seed,
+            timeout=self.llm.request_timeout_seconds,
+            max_retries=3,
+        )
+        return LangChainEngine(llm, self.structured_method())
