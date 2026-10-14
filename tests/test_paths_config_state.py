@@ -5,8 +5,10 @@ from pathlib import Path
 import pytest
 
 from faberflow.config import (
+    AgentName,
     ConfigError,
     FaberflowConfig,
+    LLMConfig,
     default_config,
     dump_config,
     parse_config,
@@ -90,6 +92,91 @@ def test_config_roundtrip(tmp_path: Path) -> None:
 def test_config_rejects_fan_out_above_three() -> None:
     with pytest.raises(ValueError):
         FaberflowConfig.model_validate({"limits": {"max_fan_out": 4}})
+
+
+def _llm(**raw: object) -> LLMConfig:
+    return LLMConfig.model_validate(raw)
+
+
+def test_llm_default_and_per_agent_resolution() -> None:
+    llm = _llm(
+        default={
+            "provider": "openrouter",
+            "model": "anthropic/claude-sonnet-4.5",
+            "temperature": 0.2,
+            "seed": 5,
+        },
+        agents={
+            # Same provider: unset fields are inherited from the default.
+            "phase_green": {"model": "openai/gpt-5"},
+            # Other provider: nothing is inherited.
+            "software_architect": {"provider": "copilot", "model": "gpt-5"},
+        },
+    )
+    default = llm.for_agent(AgentName.PHASE_RED)
+    assert default == llm.default
+    green = llm.for_agent(AgentName.PHASE_GREEN)
+    assert (green.provider, green.model) == ("openrouter", "openai/gpt-5")
+    assert (green.temperature, green.seed) == (0.2, 5)
+    architect = llm.for_agent(AgentName.SOFTWARE_ARCHITECT)
+    assert (architect.provider, architect.temperature, architect.seed) == (
+        "copilot",
+        None,
+        None,
+    )
+    assert llm.providers_in_use() == {"openrouter", "copilot"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        (
+            {"agents": {"phase_red": {"provider": "copilot"}}},
+            "needs a model",
+        ),
+        (
+            {"default": {"provider": "copilot", "model": "m", "seed": 1}},
+            "does not support seed",
+        ),
+        (
+            {
+                "agents": {
+                    "phase_red": {
+                        "provider": "copilot",
+                        "model": "m",
+                        "temperature": 0.1,
+                    }
+                }
+            },
+            "does not support temperature",
+        ),
+        ({"default": {"provider": "azure", "model": "m"}}, "unsupported"),
+        ({"agents": {"not_an_agent": {"model": "m"}}}, "not_an_agent"),
+        ({"options": {"openrouter": {"typo": True}}}, "llm.options.openrouter"),
+        ({"api_key_env": "OPENAI_API_KEY"}, "api_key_env"),
+    ],
+    ids=[
+        "provider-without-model",
+        "default-unsupported-param",
+        "override-unsupported-param",
+        "unknown-provider",
+        "unknown-agent",
+        "unknown-option",
+        "key-env-in-config",
+    ],
+)
+def test_llm_config_rejects_invalid(raw: dict, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _llm(**raw)
+
+
+@pytest.mark.parametrize(
+    "var",
+    ["OPENAI_API_KEY", "OPENROUTER_API_KEY", "GITHUB_TOKEN", "GH_TOKEN"],
+)
+def test_config_never_forwards_any_provider_credential(var: str) -> None:
+    with pytest.raises(ValueError, match=var):
+        FaberflowConfig.model_validate({"language": {"pass_env": [var]}})
 
 
 @pytest.mark.parametrize("command", ["", "{targets}", "pytest 'open"])

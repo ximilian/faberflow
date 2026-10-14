@@ -60,6 +60,19 @@ class ScriptedChatModel(BaseChatModel):
         return RunnableLambda(produce)
 
 
+class _Engines:
+    """EngineSource stub: a default engine plus per-agent engines."""
+
+    def __init__(self, default: Any, by_agent: dict | None = None) -> None:
+        self.default = default
+        self.by_agent = by_agent or {}
+        self.asked: list[Any] = []
+
+    def for_agent(self, agent: Any) -> Any:
+        self.asked.append(agent)
+        return self.by_agent.get(agent, self.default)
+
+
 def _call(name: str, call_id: str, **args: Any) -> AIMessage:
     return AIMessage(
         content="", tool_calls=[{"name": name, "args": args, "id": call_id}]
@@ -282,6 +295,7 @@ def test_task_brief_contains_contract_and_locks() -> None:
 def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
     from faberflow.agents import LLMAgentSuite
     from faberflow.config import LimitsConfig, LLMConfig
+    from faberflow.providers.langchain_engine import LangChainEngine
     from faberflow.state import (
         ArchitecturePlan,
         ProjectContext,
@@ -303,7 +317,10 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
         },
     )
     suite = LLMAgentSuite(
-        model, PromptLibrary(project), LLMConfig(), LimitsConfig()
+        _Engines(LangChainEngine(model)),
+        PromptLibrary(project),
+        LLMConfig(),
+        LimitsConfig(),
     )
     cfg = tool_config_for(project.root)
     context = ProjectContext(
@@ -347,21 +364,81 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
     assert "## Project Style Guidelines" in model.seen[-2][0].content
 
 
-def test_build_llm_requires_api_key(monkeypatch) -> None:
-    import pytest
+def test_suite_routes_each_agent_to_its_engine(
+    project: ProjectPaths, tool_config_for
+) -> None:
+    from faberflow.agents import LLMAgentSuite
+    from faberflow.config import AgentName, LimitsConfig, LLMConfig
+    from faberflow.providers.langchain_engine import LangChainEngine
+    from faberflow.state import ProjectContext, Requirements
 
-    from faberflow.config import ConfigError, LLMConfig
-    from faberflow.llm import build_llm
-
-    monkeypatch.delenv("FABERFLOW_TEST_KEY", raising=False)
-    with pytest.raises(ConfigError):
-        build_llm(LLMConfig(api_key_env="FABERFLOW_TEST_KEY"))
-    monkeypatch.setenv("FABERFLOW_TEST_KEY", "sk-test")
-    llm = build_llm(
-        LLMConfig(
-            api_key_env="FABERFLOW_TEST_KEY",
-            base_url="http://localhost:9/v1",
-            model="m",
+    def model(summary: str) -> ScriptedChatModel:
+        return ScriptedChatModel(
+            responses=[], structured=Requirements(summary=summary)
         )
+
+    default, analyst = model("default"), model("analyst")
+    engines = _Engines(
+        LangChainEngine(default),
+        {AgentName.BUSINESS_ANALYST: LangChainEngine(analyst)},
     )
-    assert llm.model_name == "m"
+    suite = LLMAgentSuite(
+        engines, PromptLibrary(project), LLMConfig(), LimitsConfig()
+    )
+    context = ProjectContext(language="python", readme="R", file_tree=[])
+    assert suite.business_analyst("o", context).summary == "analyst"
+    assert engines.asked == [AgentName.BUSINESS_ANALYST]
+    assert not default.seen and analyst.seen
+
+
+def test_providers_require_their_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faberflow.config import LLMConfig
+    from faberflow.providers import EngineRegistry, ProviderError
+
+    for var in (
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    config = LLMConfig.model_validate(
+        {
+            "default": {"provider": "openrouter", "model": "a/b"},
+            "agents": {
+                "technical_writer": {"provider": "copilot", "model": "m"}
+            },
+        }
+    )
+    with EngineRegistry(config) as registry:
+        with pytest.raises(ProviderError, match="GITHUB_TOKEN"):
+            registry.preflight()
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp-test")
+        with pytest.raises(ProviderError, match="OPENROUTER_API_KEY"):
+            registry.preflight()
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
+        registry.preflight()
+
+
+def test_openai_provider_builds_chat_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faberflow.config import AgentName, LLMConfig
+    from faberflow.providers import EngineRegistry
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    config = LLMConfig.model_validate(
+        {
+            "default": {"provider": "openai", "model": "m", "seed": 3},
+            "options": {"openai": {"base_url": "http://localhost:9/v1"}},
+        }
+    )
+    with EngineRegistry(config) as registry:
+        engine = registry.for_agent(AgentName.PHASE_GREEN)
+        assert registry.for_agent(AgentName.PHASE_RED) is engine
+        assert engine.llm.model_name == "m"  # type: ignore[attr-defined]
+        assert engine.llm.seed == 3  # type: ignore[attr-defined]
+        assert engine.structured_method is None  # type: ignore[attr-defined]

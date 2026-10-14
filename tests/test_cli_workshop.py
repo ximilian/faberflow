@@ -289,11 +289,27 @@ def _scripted_questionary(
     return asked
 
 
+class _NoEngines:
+    """Stands in for EngineRegistry: no credentials, no providers."""
+
+    def __init__(self, _llm: object) -> None:
+        pass
+
+    def __enter__(self) -> _NoEngines:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def preflight(self) -> None:
+        return None
+
+
 def test_run_command_end_to_end(
     project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(project.root)
-    monkeypatch.setattr("faberflow.cli.build_llm", lambda cfg: None)
+    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
     monkeypatch.setattr(
         "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
     )
@@ -334,7 +350,7 @@ def test_run_command_end_to_end(
 
 def _cli_suite(monkeypatch: pytest.MonkeyPatch, project, fake_suite) -> None:
     monkeypatch.chdir(project.root)
-    monkeypatch.setattr("faberflow.cli.build_llm", lambda cfg: None)
+    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
     monkeypatch.setattr(
         "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
     )
