@@ -36,8 +36,9 @@ base branch; the result is an integration branch you merge yourself.
 - A project repository on the base branch (`git.base_branch`, default `main`) whose test suite is
   **green**: the final full-suite run also covers existing tests, so a pre-existing failure ends at
   the merge-conflict gate.
-- An OpenAI-compatible key in the variable named by `llm.api_key_env` (default `OPENAI_API_KEY`),
-  exported **inside the sandbox** where `run` executes. Use a scoped key; it is never forwarded to tests.
+- Credentials for every provider you use (see [LLM providers](#llm-providers)), exported **inside the
+  sandbox** where `run` executes. They are read from fixed environment variables only, never from the
+  config. Use scoped keys; they are never forwarded to tests.
 
 **1. Set up once (host)**
 ```bash
@@ -52,7 +53,7 @@ starting.
 
 **2. Start the session (sandbox)**
 ```bash
-export OPENAI_API_KEY=...
+export OPENAI_API_KEY=...     # or OPENROUTER_API_KEY / COPILOT_GITHUB_TOKEN, per llm config
 faberflow run -s invoice-export -o "Export an invoice as CSV, one row per line item"
 ```
 The session id is a slug (letters, digits, `-`, `_`; at most 64 characters) and names the
@@ -198,6 +199,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `persistence.py` | `SqliteSaver` with WAL, `synchronous=NORMAL`, 30 s timeout, msgpack allow-list, host-mount guard |
 | `sanitize.py` | Tool-output receipts for older turns, message windowing, compacting reducer |
 | `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
+| `providers/` | One self-contained class per LLM provider (OpenAI, OpenRouter, Copilot) behind a generic `AgentEngine`; credentials from fixed env vars |
 | `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
@@ -255,11 +257,17 @@ language:
   formatter: null                    # optional argv override (stdin -> stdout)
   test_timeout_seconds: 600
   max_output_bytes: 2097152          # test output beyond this fails the run
-  pass_env: []                       # extra env vars for tests (never the LLM key)
+  pass_env: []                       # extra env vars for tests (never LLM credentials)
 llm:
-  model: gpt-4.1
-  base_url: null                     # any OpenAI-compatible endpoint
-  api_key_env: OPENAI_API_KEY
+  default:                           # used by every agent without an override
+    provider: openai                 # openai | openrouter | copilot
+    model: gpt-4.1                   # provider-native model name, passed verbatim
+    temperature: 0.0                 # omit for the provider default (not supported by copilot)
+    seed: 7                          # omit for the provider default (not supported by copilot)
+  agents: {}                         # per-agent overrides, see "LLM providers"
+  options: {}                        # non-secret per-provider options, see "LLM providers"
+  request_timeout_seconds: 120
+  max_tool_iterations: 25            # tool-loop turns per agent run
 limits:
   max_fan_out: 3                     # hard ceiling of 3
   max_red_retries: 3
@@ -276,6 +284,56 @@ sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, r
 `{targets}` expands to the task's test files (Python) or packages (Go) as separate argv entries; no
 shell is involved. `.faberflow/project_style.md` is appended to every agent system prompt;
 `.faberflow/prompts/*.md` override the packaged prompt templates.
+
+## LLM providers
+
+Every agent runs on a provider and model chosen in `llm`. `llm.default` applies to all agents;
+`llm.agents` overrides it per agent, and may even switch provider:
+
+```yaml
+llm:
+  default: {provider: openrouter, model: anthropic/claude-sonnet-4.5, temperature: 0.0}
+  agents:
+    software_architect: {provider: copilot, model: claude-opus-4.5}
+    phase_green: {model: openai/gpt-5}               # same provider: inherits temperature
+    technical_writer: {model: google/gemini-3-flash-preview}
+  options:
+    openrouter: {data_collection: deny}
+```
+
+Agent names: `business_analyst`, `software_architect`, `phase_red`, `phase_green`,
+`syntax_recovery`, `phase_refactor`, `reconciliation`, `technical_writer`. Model names are passed to
+the provider exactly as written (there are no aliases).
+
+| Provider | Credential (environment, first one set wins) | `temperature` / `seed` | `llm.options.<provider>` |
+| --- | --- | --- | --- |
+| `openai` | `OPENAI_API_KEY` | yes | `base_url` (any OpenAI-compatible endpoint) |
+| `openrouter` | `OPENROUTER_API_KEY` | yes | `require_parameters`, `data_collection` (`allow`/`deny`), `zdr`, `structured_method` |
+| `copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` | no | none |
+
+- **Overrides.** An override that keeps the default provider inherits the unset fields of
+  `llm.default`. An override that switches provider must set `model` and inherits nothing.
+  Parameters a provider does not support are rejected when the config loads.
+- **Credentials never live in the config.** Faberflow checks the variables of every provider in use
+  before the first agent runs, and `language.pass_env` may not contain any of them.
+- **OpenRouter** uses the OpenAI-compatible gateway; models are `vendor/model` slugs. Structured
+  output defaults to tool calling (`structured_method: function_calling`) because it is routable on
+  most endpoints. `require_parameters: true` restricts routing to endpoints supporting every request
+  parameter, so combine it with `seed` only for models that accept it.
+- **Copilot** needs the optional dependency (`uv sync --extra copilot`, or
+  `pip install "faberflow[copilot]"`) and a Copilot subscription. The SDK downloads its runtime on
+  first use, so the sandbox needs network access, or run `python -m copilot download-runtime`
+  beforehand. A Copilot session runs the whole tool loop itself: Faberflow registers only its own
+  worktree tools (every Copilot built-in tool is disabled, every other permission request is
+  rejected) and its `AccessPolicy` still decides every write. Final answers use the SDK's strict
+  structured output: the schema sent is the Pydantic model made closed (`additionalProperties: false`)
+  with every field required and validation keywords such as `minItems` removed, while the full model
+  validation still runs locally with one corrective retry. Context management is the SDK's, so
+  Faberflow's message windowing and tool-output receipts apply to other providers only; transcripts
+  and the audit trail keep the same shape. One agent run costs one Copilot prompt, and
+  `max_tool_iterations` caps its tool calls.
+
+Adding a provider means one class in `src/faberflow/providers/` and one line in its registry.
 
 ## Trust model
 
@@ -294,9 +352,9 @@ sandbox and its user. Inside it:
   allowed. This observes command boundaries; it does not stop tests from touching files and
   restoring them, or from reaching outside the repository.
 - **Executed code is not sandboxed from Faberflow.** Tests and formatters run with an allow-listed
-  environment (the LLM key is never forwarded), bounded output and runtime, and process-group
+  environment (no provider credential is ever forwarded), bounded output and runtime, and process-group
   cleanup, but they can still read anything the sandbox user can. Keep Workshop mounts minimal, don't
-  forward SSH agents or cloud credentials, and use a scoped LLM key.
+  forward SSH agents or cloud credentials, and use scoped LLM keys.
 - One mutating command (`run`, `gc`, `reset-worktree`) may hold the project lock at a time.
 
 There is no backward compatibility while Faberflow is in development: regenerate the config with
@@ -354,7 +412,7 @@ There is no backward compatibility while Faberflow is in development: regenerate
 ## Development
 
 ```bash
-make install                 # uv sync
+make install                 # uv sync (includes the Copilot SDK used by the tests)
 make check                   # ruff lint + pyright + format check + full test suite
 make cov                     # tests with branch coverage
 ```

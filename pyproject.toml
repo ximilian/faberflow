@@ -23,12 +23,18 @@ dependencies = [
 [project.scripts]
 faberflow = "faberflow.cli:app"
 
+[project.optional-dependencies]
+copilot = [
+    "github-copilot-sdk>=1.0.20",
+]
+
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "github-copilot-sdk>=1.0.20",
     "pyright>=1.1.414",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",

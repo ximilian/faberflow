@@ -8,6 +8,8 @@ See [README.md](README.md) for workflow, architecture and design decisions.
 
 - Python ≥ 3.14, managed with `uv` (`uv_build` backend). CLI entry point: `faberflow.cli:app` (Typer).
 - LangGraph + `langgraph-checkpoint-sqlite`, langchain-core/openai, Pydantic v2, LibCST, Rich, questionary.
+- LLM providers (OpenAI, OpenRouter, Copilot) live one class each in `src/faberflow/providers/`; the
+  Copilot SDK is an optional extra (`copilot`) and is imported lazily.
 - Go driver uses a bundled `go/ast` helper in `src/faberflow/drivers/goast/`.
 
 ## Commands
@@ -47,3 +49,7 @@ shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Never write to the base branch: stubs go on the session setup branch after approval.
 - Agent runs and phase commits go through `operations.py` / operation trailers so a replayed node
   never repeats an agent or commits twice.
+- LLM credentials come only from each provider's fixed environment variables, never from the config,
+  and no provider credential may reach tests or formatters (`CREDENTIAL_ENV` guards `pass_env`).
+- Faberflow tools are the only tools an agent can use on any provider; a provider engine must never
+  let the model or the SDK widen permissions.
