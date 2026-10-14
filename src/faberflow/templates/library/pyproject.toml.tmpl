@@ -1,0 +1,23 @@
+[project]
+name = "$dist_name"
+version = "0.1.0"
+description = "$dist_name"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.13.0"]
+build-backend = "uv_build"
+
+# Installed into the sandbox environment by `faberflow bootstrap`.
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.16.10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Task worktrees must import their own src/, not an installed copy.
+pythonpath = ["src"]

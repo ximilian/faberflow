@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
+import typer.main
 from rich.console import Console
 from typer.testing import CliRunner
 
@@ -11,11 +14,13 @@ from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.docs import extract_mermaid, render_document
 from faberflow.paths import ProjectPaths
+from faberflow.scaffold import ScaffoldError, library_names
 from faberflow.session import BlockedTask
 from faberflow.state import RecoveryKind
 from faberflow.workshop import (
     WorkshopClient,
     WorkshopError,
+    activate_sandbox_venv,
     bootstrap,
     preflight_orphan_check,
     project_state_slug,
@@ -61,6 +66,109 @@ def test_init_detects_go(
         and "go test" in config.language.test_command
     )
     assert "go" in config.sandbox.sdks
+
+
+def test_init_creates_a_uv_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["init", "--name", "Tui Jira"])
+    assert result.exit_code == 0, result.output
+    pyproject = (tmp_path / "pyproject.toml").read_text()
+    assert 'name = "tui-jira"' in pyproject
+    assert 'requires-python = ">=3.14"' in pyproject
+    assert 'pythonpath = ["src"]' in pyproject
+    package = tmp_path / "src" / "tui_jira"
+    assert (package / "__init__.py").is_file()
+    assert (package / "py.typed").is_file()
+    assert (
+        "import tui_jira"
+        in (tmp_path / "tests" / "test_package.py").read_text()
+    )
+    gitignore = (tmp_path / ".gitignore").read_text().splitlines()
+    assert ".venv/" in gitignore and ".faberflow/worktrees/" in gitignore
+    assert result.output.count(".gitignore") == 1
+
+
+def test_init_no_lib_and_existing_pyproject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["init", "--no-lib"]).exit_code == 0
+    assert not (tmp_path / "pyproject.toml").exists()
+    assert not (tmp_path / "src").exists()
+
+    (tmp_path / "pyproject.toml").write_text("# mine\n")
+    result = runner.invoke(app, ["init", "--force"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "pyproject.toml").read_text() == "# mine\n"
+    assert not (tmp_path / "src").exists()
+
+
+def test_init_go_has_no_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "go.mod").write_text("module x\n")
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["init"]).exit_code == 0
+    assert not (tmp_path / "pyproject.toml").exists()
+
+
+def test_init_rejects_unusable_package_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["init", "--name", "1st"])
+    assert result.exit_code == 2
+    assert not (tmp_path / ".faberflow").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "dist", "module"),
+    [
+        ("tui-jira", "tui-jira", "tui_jira"),
+        ("My App!", "my-app", "my_app"),
+        ("__x__", "x", "x"),
+    ],
+)
+def test_library_names(name: str, dist: str, module: str) -> None:
+    names = library_names(name)
+    assert (names.dist_name, names.module_name) == (dist, module)
+
+
+@pytest.mark.parametrize("name", ["", "---", "1st", "class"])
+def test_library_names_rejects(name: str) -> None:
+    with pytest.raises(ScaffoldError):
+        library_names(name)
+
+
+def test_readme_documents_every_cli_option() -> None:
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    reference = readme.split("## CLI reference", 1)[1].split("## Architecture")[
+        0
+    ]
+    root = typer.main.get_command(app)
+    missing: list[str] = []
+
+    def walk(command: Any, trail: str) -> None:
+        subcommands = getattr(command, "commands", None)
+        if subcommands is not None:
+            for name, sub in subcommands.items():
+                walk(sub, f"{trail} {name}".strip())
+            return
+        if trail not in reference:
+            missing.append(trail)
+        for param in command.params:
+            for name in (*param.opts, *param.secondary_opts):
+                if (
+                    name.startswith("-")
+                    and name != "--help"
+                    and name not in reference
+                ):
+                    missing.append(f"{trail} {name}")
+
+    walk(root, "")
+    assert not missing
 
 
 def test_status_without_session_fails_cleanly(
@@ -147,6 +255,40 @@ def test_bootstrap_launches_and_links_state(project: ProjectPaths) -> None:
     bootstrap(project, load_config(project), messages.append, client2)
     assert [c[0] for c in client2.commands] == ["info", "start", "exec", "exec"]
     assert any("already linked" in m for m in messages)
+
+
+def test_bootstrap_syncs_sandbox_env_for_a_library(
+    project: ProjectPaths,
+) -> None:
+    (project.root / "pyproject.toml").write_text("[project]\n")
+    client = FakeWorkshop(project.root)
+    messages: list[str] = []
+    bootstrap(project, load_config(project), messages.append, client)
+    assert [c[0] for c in client.commands][-1] == "exec"
+    sync = client.commands[-1][-1]
+    assert sync.startswith("cd /project && UV_PROJECT_ENVIRONMENT=")
+    assert "uv sync --no-install-project --group dev" in sync
+    assert str(client.sandbox_home) in sync
+    assert any("synced project environment" in m for m in messages)
+
+
+def test_activate_sandbox_venv_prepends_path(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    assert activate_sandbox_venv(project) is None
+
+    state = tmp_path / "sandbox" / "state"
+    (state / "venv" / "bin").mkdir(parents=True)
+    project.state_db.symlink_to(state / "state.db")
+    assert activate_sandbox_venv(project) is None
+
+    (state / "venv" / "bin" / "python").write_text("")
+    assert activate_sandbox_venv(project) == state / "venv"
+    assert activate_sandbox_venv(project) == state / "venv"
+    assert os.environ["PATH"] == f"{state / 'venv' / 'bin'}:/usr/bin"
+    assert os.environ["VIRTUAL_ENV"] == str(state / "venv")
 
 
 def test_bootstrap_requires_workshop(project: ProjectPaths) -> None:

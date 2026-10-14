@@ -13,18 +13,22 @@ uv tool install .            # or: uv run faberflow ...
 
 | Where   | Command                              | Purpose                                                                 |
 | ------- | ------------------------------------ | ----------------------------------------------------------------------- |
-| host    | `faberflow init [-l python\|go]`     | Scaffold `.faberflow/config.yaml`, `project_style.md`, prompts, docs, README |
-| host    | `faberflow bootstrap`                | Create/launch the Workshop, install `git`/`ripgrep`, link sandbox-local `state.db`, pre-flight orphan check |
+| host    | `faberflow init [-l python\|go] [--no-lib]` | Scaffold `.faberflow/config.yaml`, `project_style.md`, prompts, docs, README and, for Python, a src-layout uv library |
+| host    | `faberflow bootstrap`                | Create/launch the Workshop, install `git`/`ripgrep`, link sandbox-local `state.db`, sync the sandbox-local venv, pre-flight orphan check |
 | sandbox | `faberflow run -s <id> -o "<goal>"`  | Start/continue a session; prompts at human gates                        |
 | sandbox | `faberflow run --resume`             | Pick a blocked task thread and resume / retry / abort it                |
 | sandbox | `faberflow status`                   | Active node, pending approvals, per-task status table                   |
 | sandbox | `faberflow docs [--diagrams-only]`   | Render `docs/architecture.md` + Mermaid diagrams (uses `mermaid-ascii` if installed) |
 | sandbox | `faberflow gc [-y] [--discard-dirty]` | Remove clean worktrees of finished/missing sessions; reports idle ones, never deletes dirty work without `--discard-dirty` |
 | sandbox | `faberflow reset-worktree <task>`    | Wipe a task's worktree, branch and thread; it is re-dispatched fresh    |
+| any     | `faberflow roadmap init [file]`      | Write a roadmap template to edit                                        |
 | any     | `faberflow roadmap schema [-o f]`    | Print the roadmap JSON Schema (with an example) for an LLM to write against |
 | any     | `faberflow roadmap check [file]`     | Validate `.faberflow/roadmap.yaml` (or `file`); needs no state or LLM   |
 | sandbox | `faberflow roadmap status [file]`    | Per-feature status: not started, waiting, in progress, awaiting merge, merged, aborted |
 | sandbox | `faberflow roadmap run [file]`       | Continue the milestone: one feature (one session) per invocation        |
+| any     | `faberflow version`                  | Print the Faberflow version                                             |
+
+Every option of every command is listed in the [CLI reference](#cli-reference).
 
 ## Runbook: implementing a feature from scratch
 
@@ -42,14 +46,16 @@ base branch; the result is an integration branch you merge yourself.
 
 **1. Set up once (host)**
 ```bash
-faberflow init                # config, style guide, prompts, docs, .gitignore entries
+faberflow init                # config, style guide, prompts, docs, Python library, .gitignore entries
 $EDITOR .faberflow/config.yaml .faberflow/project_style.md   # test_command, model, limits
 git add -A && git commit -m "chore: faberflow init"
-faberflow bootstrap           # create/launch the Workshop, link the sandbox-local state.db
+faberflow bootstrap           # create/launch the Workshop, link state.db, sync the sandbox venv
+git add uv.lock && git commit -m "chore: lock dependencies"   # written by the sync
 workshop shell faberflow      # enter the sandbox (the name is sandbox.name in the config)
 ```
-`faberflow` must be on `PATH` in the sandbox too. Confirm the test command passes there before
-starting.
+For Python, `init` also creates a library (see [Python library scaffold](#python-library-scaffold));
+use `--no-lib` to keep your own layout. `faberflow` must be on `PATH` in the sandbox too. Confirm
+the test command passes there before starting.
 
 **2. Start the session (sandbox)**
 ```bash
@@ -129,6 +135,68 @@ For several related features, write a roadmap and let Faberflow run one session 
 
 An aborted feature's session id cannot be reused: rename its `feature_id` in the roadmap to run it
 again.
+
+## CLI reference
+
+`faberflow --help` and `faberflow <command> --help` print the same options. Commands marked *host*
+run on your machine, *sandbox* commands inside the Workshop. Mutating commands (`run`, `gc`,
+`reset-worktree`) take the project lock; a second one fails with a "project busy" error.
+
+`--session/-s <id>` is shared by several commands: a session id (letters, digits, `-`, `_`; at most
+64 characters). When omitted, the last session used in this project (`.faberflow/session`) applies.
+
+| Command | Option / argument | Default | Effect |
+| --- | --- | --- | --- |
+| `init` (host) | `-l, --language python\|go` | `go` if `go.mod` exists, else `python` | Language driver written to the config (test command, sandbox SDKs) |
+| | `--name <name>` | directory name | Project name for the config and README; for Python it also names the distribution (lowercased, runs of other characters become `-`) and the import package (`-` becomes `_`). Rejected when no valid Python identifier results (empty, leading digit, keyword) |
+| | `--force` | off | Overwrite existing Faberflow files (config, style guide, prompts, docs, README). Never overwrites `pyproject.toml` or the library files |
+| | `--lib / --no-lib` | `--lib` | Python only: create the [library scaffold](#python-library-scaffold). Skipped when `pyproject.toml` already exists; ignored for Go |
+| `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, sync the sandbox venv (Python projects with a `pyproject.toml`), report orphaned worktrees. Safe to repeat; run it again after changing dependencies |
+| `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
+| | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
+| | `--resume` | off | List blocked task threads and resume / retry / abort one |
+| `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table |
+| `docs` (sandbox) | `-s, --session <id>` | last session | Render the session's integration `docs/architecture.md` if present, else the project's |
+| | `--diagrams-only` | off | Render only the Mermaid diagrams |
+| `gc` (sandbox) | `-y, --yes` | off | Skip the confirmation prompt |
+| | `--discard-dirty` | off | Also remove orphaned worktrees with uncommitted or unknown changes |
+| `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch and thread are wiped |
+| | `-s, --session <id>` | last session | Session the task belongs to |
+| | `-y, --yes` | off | Skip the confirmation prompt |
+| `version` | none | | Print the version |
+| `roadmap init` | `[file]` | `.faberflow/roadmap.yaml` | Where to write the template |
+| | `--force` | off | Overwrite an existing file |
+| `roadmap schema` | `-o, --output <file>` | stdout | Write the JSON Schema to a file |
+| `roadmap check` | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to validate |
+| `roadmap status` | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to report on |
+| `roadmap run` | `[file]` | `.faberflow/roadmap.yaml` | Roadmap whose next feature runs |
+
+### Environment and paths
+
+| Name | Where | Meaning |
+| --- | --- | --- |
+| `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` | sandbox | Provider credentials (see [LLM providers](#llm-providers)); never forwarded to tests |
+| `FABERFLOW_ALLOW_SHARED_STATE=1` | any | Allow `state.db` on a shared mount (used by the test suite; unsafe otherwise) |
+| `~/.local/state/faberflow/<project>-<hash>/` | sandbox | Sandbox-local storage holding `state.db` and `venv/`; `.faberflow/state.db` is a symlink into it |
+| `~/.local/state/faberflow/<project>-<hash>/venv/` | sandbox | Environment created by `bootstrap` with `UV_PROJECT_ENVIRONMENT` set and `uv sync --no-install-project --group dev` run in `/project` |
+| `VIRTUAL_ENV`, `PATH` | sandbox | Faberflow sets `VIRTUAL_ENV` and puts the venv's `bin/` first on `PATH` when it starts (if the venv exists), so the test command and `ruff` run in it; `language.test_command` stays `python -m pytest ...` |
+| `XDG_CACHE_HOME` | any | Cache location for the built Go `go/ast` helper |
+
+### Python library scaffold
+
+`faberflow init` (Python, no existing `pyproject.toml`, unless `--no-lib`) creates a library that
+`uv build` turns into a wheel and `uv tool install` / `uv add` can install:
+
+| File | Content |
+| --- | --- |
+| `pyproject.toml` | `uv_build` backend; `name` = distribution name; `version = "0.1.0"`; `requires-python = ">=3.14"`; no runtime dependencies; `dev` dependency group (`pytest`, `ruff`) installed by `bootstrap`; pytest `testpaths = ["tests"]` and `pythonpath = ["src"]` |
+| `src/<package>/__init__.py`, `py.typed` | Importable, typed package |
+| `tests/test_package.py` | Smoke test that keeps the baseline suite green and non-empty |
+| `.gitignore` | Adds `.venv/`, `__pycache__/`, `dist/`, `*.egg-info/` |
+
+`pyproject.toml` and `uv.lock` are human-owned: agents cannot write them, so add dependencies with
+`uv add` (host) and re-run `faberflow bootstrap`. `pythonpath = ["src"]` makes each task worktree
+import its own `src/` rather than an installed (or editable) copy of the base checkout.
 
 ## Architecture
 
@@ -212,7 +280,8 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `scheduler.py` | Module-lock overlap validation and wave selection (fan-out ≤ 3) |
 | `graph/` | Master graph, TDD subgraph, node audit logging |
 | `session.py` | Resume, status, gc and reset operations |
-| `workshop.py` | Host bootstrap against the `workshop` CLI |
+| `workshop.py` | Host bootstrap against the `workshop` CLI; sandbox-local state and venv |
+| `scaffold.py` | `init`: Faberflow files and the Python library scaffold |
 
 ### Logs
 

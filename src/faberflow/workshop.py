@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shlex
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from faberflow.paths import ProjectPaths
 
 Reporter = Callable[[str], None]
 SANDBOX_STATE_ROOT = ".local/state/faberflow"
+SANDBOX_PROJECT_DIR = "/project"
 
 
 class WorkshopError(RuntimeError):
@@ -130,10 +132,11 @@ def project_state_slug(paths: ProjectPaths) -> str:
 
 def link_sandbox_state(
     paths: ProjectPaths, client: WorkshopClient, name: str, report: Reporter
-) -> None:
+) -> Path:
     """Point `.faberflow/state.db` at sandbox-local storage.
 
-    Keeps the DB from ever crossing the host mount.
+    Keeps the DB from ever crossing the host mount. Returns the sandbox
+    directory that holds it.
     """
     slug = project_state_slug(paths)
     sandbox_dir = client.exec(
@@ -151,16 +154,48 @@ def link_sandbox_state(
     if link.is_symlink():
         if Path(link.readlink()) == target:
             report(f"state.db already linked to sandbox storage {target}")
-            return
+            return Path(sandbox_dir)
         link.unlink()
     elif link.exists():
         report(
             f"[yellow]warning[/]: {link} is a regular file on the host; "
             "leaving it untouched"
         )
-        return
+        return Path(sandbox_dir)
     link.symlink_to(target)
     report(f"linked {link} -> {target} (sandbox-local)")
+    return Path(sandbox_dir)
+
+
+def sync_sandbox_env(
+    client: WorkshopClient, name: str, state_dir: Path, report: Reporter
+) -> None:
+    """Install the project's `dev` group into a sandbox-local virtualenv."""
+    venv = state_dir / "venv"
+    client.exec(
+        name,
+        f"cd {SANDBOX_PROJECT_DIR} && "
+        f"UV_PROJECT_ENVIRONMENT={shlex.quote(str(venv))} "
+        "uv sync --no-install-project --group dev",
+    )
+    report(f"synced project environment at {venv} (sandbox-local)")
+
+
+def activate_sandbox_venv(paths: ProjectPaths) -> Path | None:
+    """Put the sandbox venv first on PATH so tests and formatters use it."""
+    link = paths.state_db
+    if not link.is_symlink():
+        return None
+    venv = Path(os.readlink(link)).parent / "venv"
+    if not (venv / "bin" / "python").exists():
+        return None
+    bin_dir = str(venv / "bin")
+    entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    os.environ["VIRTUAL_ENV"] = str(venv)
+    os.environ["PATH"] = os.pathsep.join(
+        [bin_dir, *(p for p in entries if p != bin_dir)]
+    )
+    return venv
 
 
 def bootstrap(
@@ -217,7 +252,12 @@ def bootstrap(
         )
         report(f"installed sandbox packages: {', '.join(sandbox.apt_packages)}")
 
-    link_sandbox_state(paths, client, sandbox.name, report)
+    state_dir = link_sandbox_state(paths, client, sandbox.name, report)
+    if (
+        config.language.name == "python"
+        and (paths.root / "pyproject.toml").is_file()
+    ):
+        sync_sandbox_env(client, sandbox.name, state_dir, report)
 
     orphans = preflight_orphan_check(paths)
     if orphans.clean:
