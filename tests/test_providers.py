@@ -1,0 +1,364 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from copilot import ToolInvocation
+from copilot.session_events import AssistantMessageData
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from faberflow.agents import StructuredOutputError
+from faberflow.config import AgentName, LLMConfig
+from faberflow.providers import EngineRegistry
+from faberflow.providers.base import AgentSpec
+from faberflow.providers.copilot_engine import CopilotEngine
+from faberflow.providers.langchain_engine import LangChainEngine
+from faberflow.providers.openrouter import BASE_URL
+from faberflow.providers.schema import strict_schema
+from faberflow.sanitize import RECEIPT_KEY
+from faberflow.state import AgentReport, ArchitecturePlan
+from faberflow.tools import Role, tools_for
+
+
+def test_openrouter_provider_configures_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    config = LLMConfig.model_validate(
+        {
+            "default": {
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.5",
+                "seed": 2,
+            },
+            "options": {
+                "openrouter": {
+                    "require_parameters": True,
+                    "data_collection": "deny",
+                }
+            },
+        }
+    )
+    with EngineRegistry(config) as registry:
+        engine = registry.for_agent(AgentName.PHASE_GREEN)
+    assert isinstance(engine, LangChainEngine)
+    llm: Any = engine.llm
+    assert llm.model_name == "anthropic/claude-sonnet-4.5"
+    assert llm.openai_api_base == BASE_URL
+    assert llm.default_headers == {"X-OpenRouter-Title": "Faberflow"}
+    assert llm.extra_body == {
+        "provider": {"require_parameters": True, "data_collection": "deny"}
+    }
+    assert llm.seed == 2
+    assert engine.structured_method == "function_calling"
+
+
+def test_openrouter_without_options_sends_no_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    config = LLMConfig.model_validate(
+        {"default": {"provider": "openrouter", "model": "a/b"}}
+    )
+    with EngineRegistry(config) as registry:
+        engine = registry.for_agent(AgentName.PHASE_RED)
+    assert isinstance(engine, LangChainEngine)
+    assert engine.llm.extra_body is None  # type: ignore[attr-defined]
+
+
+# ------------------------------------------------------------- Copilot
+
+
+def _reply(content: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        data=AssistantMessageData(content=content, message_id="m")
+    )
+
+
+class FakeSession:
+    def __init__(self, kwargs: dict[str, Any], script: Any) -> None:
+        self.kwargs = kwargs
+        self.script = script
+        self.prompts: list[str] = []
+        self.schemas: list[dict | None] = []
+        self.handlers: list[Any] = []
+
+    async def __aenter__(self) -> FakeSession:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    def on(self, handler: Any) -> Any:
+        self.handlers.append(handler)
+        return lambda: None
+
+    def emit(self, content: str, tool_requests: list | None = None) -> None:
+        data = AssistantMessageData(
+            content=content, message_id="m", tool_requests=tool_requests
+        )
+        for handler in self.handlers:
+            handler(SimpleNamespace(agent_id=None, data=data))
+
+    async def call(self, name: str, **arguments: Any) -> Any:
+        tool = {t.name: t for t in self.kwargs["tools"]}[name]
+        return await tool.handler(
+            ToolInvocation(
+                tool_call_id=f"call-{len(self.prompts)}-{name}",
+                tool_name=name,
+                arguments=arguments,
+            )
+        )
+
+    async def send_and_wait(
+        self,
+        prompt: str,
+        *,
+        timeout: float,
+        response_schema: dict | None = None,
+    ) -> Any:
+        self.prompts.append(prompt)
+        self.schemas.append(response_schema)
+        return await self.script(self, len(self.prompts))
+
+
+class FakeClient:
+    def __init__(self, script: Any) -> None:
+        self.script = script
+        self.sessions: list[FakeSession] = []
+
+    async def create_session(self, **kwargs: Any) -> FakeSession:
+        session = FakeSession(kwargs, self.script)
+        self.sessions.append(session)
+        return session
+
+
+class FakeRuntime:
+    state_dir = "/nonexistent-state"
+
+    def __init__(self, client: FakeClient) -> None:
+        self.client = client
+
+    def run(self, work: Any, timeout: float) -> Any:
+        return asyncio.run(work(self.client))
+
+
+def _engine(script: Any) -> tuple[CopilotEngine, FakeClient]:
+    client = FakeClient(script)
+    return CopilotEngine(FakeRuntime(client), "gpt-5", 30.0), client  # type: ignore[arg-type]
+
+
+def _spec(
+    role: Role | None, events: list[str], max_iterations: int = 25
+) -> AgentSpec:
+    return AgentSpec(
+        name="phase_red",
+        system_prompt="You are the red phase.",
+        tools=tools_for(role) if role else [],
+        max_iterations=max_iterations,
+        window=12,
+        audit=lambda event, _fields: events.append(event),
+    )
+
+
+def test_copilot_engine_runs_tools_and_structured_output(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "main.py").write_text("x = 1\n")
+    events: list[str] = []
+    outcome: dict[str, Any] = {}
+
+    async def script(session: FakeSession, turn: int) -> Any:
+        outcome["read"] = await session.call("read_file", filepath="main.py")
+        session.emit("done", tool_requests=[])
+        return _reply('{"summary": "ok"}')
+
+    engine, client = _engine(script)
+    run = engine.run(
+        _spec(Role.PHASE_RED, events),
+        "do the work",
+        tool_config_for(tmp_path, writable=()),
+        AgentReport,
+    )
+
+    assert run.output == AgentReport(summary="ok")
+    assert outcome["read"].result_type == "success"
+    assert "x = 1" in outcome["read"].text_result_for_llm
+    kinds = [type(m) for m in run.messages]
+    assert kinds == [HumanMessage, AIMessage, ToolMessage, AIMessage]
+    tool_message = run.messages[2]
+    assert isinstance(tool_message, ToolMessage)
+    assert RECEIPT_KEY in tool_message.additional_kwargs
+    assert run.messages[1].tool_calls[0]["name"] == "read_file"  # type: ignore[union-attr]
+    assert events == [
+        "agent_start",
+        "tool_call",
+        "llm_turn",
+        "structured_output",
+        "agent_end",
+    ]
+
+    session = client.sessions[0]
+    options = session.kwargs
+    assert options["model"] == "gpt-5"
+    assert options["system_message"] == {
+        "mode": "replace",
+        "content": "You are the red phase.",
+    }
+    assert options["infinite_sessions"] == {"enabled": False}
+    names = {t.name for t in tools_for(Role.PHASE_RED)}
+    assert set(options["available_tools"]) == names
+    assert all(t.skip_permission for t in options["tools"])
+    assert session.prompts == ["do the work"]
+    assert session.schemas == [strict_schema(AgentReport)]
+
+
+def test_copilot_tools_keep_faberflow_write_policy(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "tests").mkdir()
+    outcome: dict[str, Any] = {}
+
+    async def script(session: FakeSession, turn: int) -> Any:
+        outcome["denied"] = await session.call(
+            "write_whole_file", filepath="src/evil.py", content="x = 1\n"
+        )
+        outcome["allowed"] = await session.call(
+            "write_whole_file", filepath="tests/test_a.py", content="x = 1\n"
+        )
+        return _reply('{"summary": "s"}')
+
+    engine, _ = _engine(script)
+    run = engine.run(
+        _spec(Role.PHASE_RED, []),
+        "go",
+        tool_config_for(tmp_path, writable=("tests/test_a.py",)),
+        AgentReport,
+    )
+
+    assert outcome["denied"].result_type == "failure"
+    assert not (tmp_path / "src" / "evil.py").exists()
+    assert outcome["allowed"].result_type == "success"
+    assert (tmp_path / "tests" / "test_a.py").is_file()
+    assert len(run.tool_errors) == 1 and "may not modify" in run.tool_errors[0]
+
+
+def test_copilot_tool_call_limit_and_closed_run(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "main.py").write_text("x = 1\n")
+    outcome: list[Any] = []
+
+    async def script(session: FakeSession, turn: int) -> Any:
+        for _ in range(3):
+            outcome.append(await session.call("read_file", filepath="main.py"))
+        return _reply('{"summary": "s"}')
+
+    engine, client = _engine(script)
+    engine.run(
+        _spec(Role.ARCHITECT, [], max_iterations=2),
+        "go",
+        tool_config_for(tmp_path),
+        AgentReport,
+    )
+    assert [r.result_type for r in outcome] == [
+        "success",
+        "success",
+        "failure",
+    ]
+    assert "limit" in outcome[2].text_result_for_llm
+
+    # A call arriving after the run ended must not reach the worktree.
+    late = asyncio.run(client.sessions[0].call("read_file", filepath="main.py"))
+    assert late.result_type == "failure"
+    assert "ended" in late.text_result_for_llm
+
+
+def test_copilot_structured_output_retries_once(
+    tmp_path: Path, tool_config_for
+) -> None:
+    answers = iter(["not json", '{"summary": "fixed"}'])
+
+    async def script(session: FakeSession, turn: int) -> Any:
+        return _reply(next(answers))
+
+    engine, client = _engine(script)
+    run = engine.run(
+        _spec(None, []), "go", tool_config_for(tmp_path), AgentReport
+    )
+    assert run.output == AgentReport(summary="fixed")
+    assert "was rejected" in client.sessions[0].prompts[1]
+    assert client.sessions[0].schemas == [strict_schema(AgentReport)] * 2
+
+
+def test_copilot_structured_output_failure_raises(
+    tmp_path: Path, tool_config_for
+) -> None:
+    async def script(session: FakeSession, turn: int) -> Any:
+        return _reply('{"files_touched": []}')
+
+    engine, client = _engine(script)
+    with pytest.raises(StructuredOutputError, match="AgentReport"):
+        engine.run(
+            _spec(None, []), "go", tool_config_for(tmp_path), AgentReport
+        )
+    assert len(client.sessions[0].prompts) == 2
+
+
+def test_copilot_without_schema_returns_text_only(
+    tmp_path: Path, tool_config_for
+) -> None:
+    async def script(session: FakeSession, turn: int) -> Any:
+        return _reply("plain answer")
+
+    engine, _ = _engine(script)
+    run = engine.run(_spec(None, []), "go", tool_config_for(tmp_path))
+    assert run.output is None
+    assert run.messages[-1].content == "plain answer"
+
+
+def _nodes(node: Any) -> list[dict]:
+    """Every schema node (field names are not nodes)."""
+    found: list[dict] = []
+    if isinstance(node, dict):
+        found.append(node)
+        for sub in node.get("properties", {}).values():
+            found += _nodes(sub)
+        for sub in node.get("$defs", {}).values():
+            found += _nodes(sub)
+        found += _nodes(node.get("items"))
+        for key in ("anyOf", "oneOf", "allOf"):
+            for sub in node.get(key, []):
+                found += _nodes(sub)
+    return found
+
+
+def test_strict_schema_is_closed_and_all_required() -> None:
+    schema = strict_schema(ArchitecturePlan)
+    nodes = _nodes(schema)
+    objects = [n for n in nodes if "properties" in n]
+    assert len(objects) >= 3  # plan, contract, task
+    for obj in objects:
+        assert obj["additionalProperties"] is False
+        assert obj["required"] == list(obj["properties"])
+    # Defaulted fields become required; keywords strict mode rejects are gone.
+    task = schema["$defs"]["TechnicalTask"]
+    assert "signatures" in task["required"]
+    assert "title" in task["properties"]  # a field, not the annotation
+    rejected = {"default", "minItems", "pattern", "title"}
+    assert not any(rejected & node.keys() for node in nodes)
+
+
+def test_copilot_provider_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test")
+    config = LLMConfig.model_validate(
+        {"default": {"provider": "copilot", "model": "gpt-5"}}
+    )
+    with EngineRegistry(config) as registry:
+        registry.preflight()
+        first = registry.for_agent(AgentName.PHASE_RED)
+        assert registry.for_agent(AgentName.PHASE_GREEN) is first
+        assert isinstance(first, CopilotEngine)
