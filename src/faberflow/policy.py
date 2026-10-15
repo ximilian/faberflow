@@ -72,7 +72,20 @@ class AccessPolicy:
 def plan_errors(plan: ArchitecturePlan, driver: LanguageDriver) -> list[str]:
     """Ownership problems the scheduler and write policy cannot recover."""
     errors: list[str] = []
+    earlier: set[str] = set()
+    known = {t.task_id for t in plan.tasks}
     for task in plan.tasks:
+        for dep in task.depends_on:
+            if dep == task.task_id:
+                errors.append(f"{task.task_id}: depends on itself")
+            elif dep not in known:
+                errors.append(f"{task.task_id}: depends_on unknown task {dep}")
+            elif dep not in earlier:
+                errors.append(
+                    f"{task.task_id}: depends_on {dep}, which is listed "
+                    "later; list dependencies before their dependants"
+                )
+        earlier.add(task.task_id)
         overlap = set(task.mutates_modules) & set(task.test_files)
         if overlap:
             errors.append(

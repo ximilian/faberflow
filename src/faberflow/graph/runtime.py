@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial, wraps
 from pathlib import Path
@@ -34,6 +35,49 @@ from faberflow.worktree import WorktreeManager
 RECURSION_LIMIT = 1000
 
 
+class HaltRegistry:
+    """Per-session stop flags shared by parallel task threads of one process."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reasons: dict[str, dict[str, str]] = {}
+
+    def halt(self, session_id: str, reason: str, task_id: str = "") -> None:
+        with self._lock:
+            self._reasons.setdefault(session_id, {}).setdefault(task_id, reason)
+
+    def reason(self, session_id: str) -> str | None:
+        with self._lock:
+            reasons = self._reasons.get(session_id, {})
+            return next(iter(reasons.values()), None)
+
+    def clear(self, session_id: str, task_id: str | None = None) -> None:
+        with self._lock:
+            if task_id is None:
+                self._reasons.pop(session_id, None)
+                return
+            reasons = self._reasons.get(session_id)
+            if reasons is None:
+                return
+            reasons.pop(task_id, None)
+            if not reasons:
+                self._reasons.pop(session_id, None)
+
+    def replace_task_reasons(
+        self, session_id: str, task_reasons: Mapping[str, str]
+    ) -> None:
+        """Restore checkpointed task halts without discarding external stops."""
+        with self._lock:
+            external = self._reasons.get(session_id, {}).get("")
+            reasons = dict(task_reasons)
+            if external:
+                reasons = {"": external, **reasons}
+            if reasons:
+                self._reasons[session_id] = reasons
+            else:
+                self._reasons.pop(session_id, None)
+
+
 @dataclass
 class Runtime:
     paths: ProjectPaths
@@ -42,6 +86,7 @@ class Runtime:
     driver: LanguageDriver = field(init=False)
     worktrees: WorktreeManager = field(init=False)
     prompts: PromptLibrary = field(init=False)
+    halts: HaltRegistry = field(default_factory=HaltRegistry, init=False)
 
     def __post_init__(self) -> None:
         self.driver = get_driver(

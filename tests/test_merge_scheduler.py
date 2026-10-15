@@ -9,6 +9,7 @@ from faberflow.scheduler import (
     assert_no_module_overlap,
     overlapping_paths,
     select_wave,
+    stranded_tasks,
 )
 from faberflow.state import TaskRecord, TaskStatus, TechnicalTask
 
@@ -127,7 +128,10 @@ def test_merge_units_rejects_duplicate_keys() -> None:
 
 
 def _task(
-    task_id: str, modules: list[str], tests: list[str] | None = None
+    task_id: str,
+    modules: list[str],
+    tests: list[str] | None = None,
+    depends_on: list[str] | None = None,
 ) -> TechnicalTask:
     return TechnicalTask(
         task_id=task_id,
@@ -135,6 +139,7 @@ def _task(
         description="d",
         mutates_modules=modules,
         test_files=tests or [f"tests/{task_id}.py"],
+        depends_on=depends_on or [],
     )
 
 
@@ -170,3 +175,48 @@ def test_select_wave_caps_fan_out_and_respects_locks() -> None:
         "t3",
         "t4",
     ]  # "dup" waits: t0 (blocked) still holds m0.py
+
+
+def _records(**statuses: TaskStatus) -> dict[str, TaskRecord]:
+    return {k: TaskRecord(task_id=k, status=v) for k, v in statuses.items()}
+
+
+def test_select_wave_waits_for_dependencies_to_complete() -> None:
+    tasks = [
+        _task("core", ["core.py"]),
+        _task("a", ["a.py"], depends_on=["core"]),
+        _task("free", ["free.py"]),
+    ]
+    pending = TaskStatus.PENDING
+    records = _records(core=pending, a=pending, free=pending)
+    assert [t.task_id for t in select_wave(tasks, records, 3)] == [
+        "core",
+        "free",
+    ]
+
+    for status in (TaskStatus.RUNNING, TaskStatus.BLOCKED):
+        records = _records(core=status, a=pending, free=TaskStatus.COMPLETED)
+        assert select_wave(tasks, records, 3) == []
+
+    records = _records(
+        core=TaskStatus.COMPLETED, a=pending, free=TaskStatus.COMPLETED
+    )
+    assert [t.task_id for t in select_wave(tasks, records, 3)] == ["a"]
+
+
+def test_stranded_tasks_follow_failed_dependencies_transitively() -> None:
+    tasks = [
+        _task("core", ["core.py"]),
+        _task("a", ["a.py"], depends_on=["core"]),
+        _task("b", ["b.py"], depends_on=["a"]),
+        _task("free", ["free.py"]),
+    ]
+    pending = TaskStatus.PENDING
+    records = _records(
+        core=TaskStatus.FAILED, a=pending, b=pending, free=pending
+    )
+    assert stranded_tasks(tasks, records) == {"a", "b"}
+    records = _records(
+        core=TaskStatus.BLOCKED, a=pending, b=pending, free=pending
+    )
+    assert stranded_tasks(tasks, records) == set()

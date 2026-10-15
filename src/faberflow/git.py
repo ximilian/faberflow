@@ -189,6 +189,32 @@ def is_ancestor(cwd: Path, ancestor: str, descendant: str = "HEAD") -> bool:
     return proc.returncode == 0
 
 
+def merge_branch(cwd: Path, branch: str, message: str) -> bool:
+    """Merge `branch` with a merge commit unless HEAD already contains it.
+
+    A failed merge is aborted before the error propagates.
+    """
+    if is_ancestor(cwd, branch):
+        return False
+    try:
+        run_git(
+            cwd,
+            *_NO_HOOKS,
+            "merge",
+            "--no-ff",
+            "-q",
+            "-m",
+            message,
+            branch,
+            env=_identity_env(cwd),
+        )
+    except GitError:
+        if merge_in_progress(cwd):
+            run_git(cwd, "merge", "--abort")
+        raise
+    return True
+
+
 def ls_files(cwd: Path, limit: int = 500) -> list[str]:
     return run_git(cwd, "ls-files").splitlines()[:limit]
 

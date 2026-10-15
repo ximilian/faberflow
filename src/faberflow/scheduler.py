@@ -42,13 +42,38 @@ def assert_no_module_overlap(tasks: Iterable[TechnicalTask]) -> None:
                 )
 
 
+def _status(records: dict[str, TaskRecord], task_id: str) -> TaskStatus | None:
+    record = records.get(task_id)
+    return record.status if record else None
+
+
+def stranded_tasks(
+    tasks: list[TechnicalTask], records: dict[str, TaskRecord]
+) -> set[str]:
+    """Pending tasks that can never start: a dependency failed or is stranded.
+
+    Plan validation guarantees dependencies precede their dependants.
+    """
+    stranded: set[str] = set()
+    for task in tasks:
+        if _status(records, task.task_id) is not TaskStatus.PENDING:
+            continue
+        if any(
+            _status(records, dep) is TaskStatus.FAILED or dep in stranded
+            for dep in task.depends_on
+        ):
+            stranded.add(task.task_id)
+    return stranded
+
+
 def select_wave(
     tasks: list[TechnicalTask], records: dict[str, TaskRecord], max_fan_out: int
 ) -> list[TechnicalTask]:
     """Pick up to `max_fan_out` pending tasks (plan order) without lock overlap.
 
-    Locks of in-flight tasks count as taken. Blocked tasks keep their locks
-    because their worktrees still hold unmerged mutations.
+    A task waits until every task it depends on has completed. Locks of
+    in-flight tasks count as taken. Blocked tasks keep their locks because
+    their worktrees still hold unmerged mutations.
     """
     in_flight = [
         t
@@ -61,6 +86,11 @@ def select_wave(
     for task in tasks:
         record = records.get(task.task_id)
         if record is None or record.status is not TaskStatus.PENDING:
+            continue
+        if any(
+            _status(records, dep) is not TaskStatus.COMPLETED
+            for dep in task.depends_on
+        ):
             continue
         if any(overlapping_paths(task, other) for other in (*in_flight, *wave)):
             continue
