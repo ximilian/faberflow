@@ -77,7 +77,8 @@ Each `run_task` invokes the TDD subgraph on its **own thread** `"{session_id}:ta
 
 ```mermaid
 flowchart LR
-    R[phase_red] --> VR[verify_red]
+  D[prepare_dependencies] --> R[phase_red] --> VR[verify_red]
+  D -- dependency merge conflict --> B{{human_blocker_gate}}
     VR -- rejected, retries < max --> R
     VR -- accepted --> G[phase_green] --> VG[verify_green]
     VG -- parse error, count < 3 --> S[syntax_recovery] --> VG
@@ -100,6 +101,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | --- | --- | --- |
 | Test command could not start (missing binary, cwd, permissions, resources) | re-runs the same verification; retry budgets untouched | refused: an agent cannot fix the environment |
 | The test run changed the repository it was verifying | re-runs the same verification once the tree is restored | runs the phase's agent again |
+| Dependency branches cannot merge | merge the dependency branch in the task worktree, resolve and commit it, then re-runs setup | refused: dependency setup never calls an agent |
 | An agent run started but never completed | refused | authorizes one new attempt on the current worktree |
 
 ### Key modules
@@ -142,10 +144,22 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 - **Blocker resume** re-runs verification before refactoring, so a manual fix that still fails is not
   promoted. Refactors are verified in their own step: failing ones are hard-reset to the green
   commit, while an infrastructure pause keeps the candidate for re-verification.
-- **Infrastructure failures** (the test command could not start) never reach a coding or
-  reconciliation agent and never consume their retry budgets; the step pauses for the human to fix
-  the environment or `language.test_command`. Malformed test commands are rejected when the config
-  loads.
+- **Infrastructure failures** (the test command could not start, or pytest/the toolchain is missing)
+  never reach a coding or reconciliation agent and never consume their retry budgets. The first one
+  stops the run: no further tasks are dispatched, parallel tasks stop before their next agent call,
+  and `faberflow run` exits 1 until the human fixes the environment or `language.test_command` and
+  resumes. Pending infrastructure pauses are reconstructed from child checkpoints after a restart,
+  so a halted sibling cannot call an agent before the original verification succeeds. Malformed test
+  commands are rejected when the config loads.
+- **Task dependencies.** `depends_on` (earlier task ids, validated with the plan) gates scheduling:
+  a task starts once its dependencies completed, from a checkpointed worktree setup step that merges
+  their branches before any agent runs. A dependency merge conflict pauses that task; merge the
+  dependency branch manually, resolve and commit the result in its worktree, then resume. A failed
+  dependency strands its dependants and aborts the session at reconciliation.
+- **Plan parsing is lossless.** Tool-using agents are asked to end with a JSON object matching the
+  output schema; that answer is validated directly and only falls back to a second structured-output
+  call when it holds no matching JSON. Model calls have a wall-clock deadline
+  (`llm.call_deadline_seconds`; on Copilot one send covers the tool loop, so it caps the whole agent run).
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
 - **Base branch safety.** Planning is read-only and the base branch is never written: after
   approval, stubs are committed on `<prefix>/<session>/setup` (task branches are

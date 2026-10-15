@@ -20,5 +20,9 @@ Hard rules (invalid plans are sent back to you):
   (Python: `raise NotImplementedError`; Go: `panic("not implemented")`), in a module that some
   task owns. Use `Type.method` as `symbol` for methods.
 - Provide explicit `signatures` and `mock_behaviors` per task so tests can be written against stubs.
+- `depends_on` lists earlier tasks (by `task_id`, listed before the dependant) whose merged code a
+  task needs to run, not just to compile: the task starts only after they complete, from a tree
+  that contains their work. Tasks that only call each other through `contracts` stay independent
+  and run in parallel; do not add a dependency where a contract and a mock are enough.
 - `task_id` values are short slugs (letters, digits, `-`, `_`).
 - Paths are repository-relative, using `/`.

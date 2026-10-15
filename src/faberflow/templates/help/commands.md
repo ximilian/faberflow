@@ -16,7 +16,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, install Faberflow in the sandbox (`faberflow help environment`), report orphaned worktrees. Safe to repeat; re-run it to push a newer Faberflow into the sandbox |
 | `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
 | | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
-| | `--resume` | off | List blocked task threads and resume / retry / abort one |
+| | `--resume` | off | List blocked task threads and resume / retry / abort one; with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |
 | `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table |
 | `docs` (sandbox) | `-s, --session <id>` | last session | Render the session's integration `docs/architecture.md` if present, else the project's; diagrams use `mermaid-ascii` if installed |
 | | `--diagrams-only` | off | Render only the Mermaid diagrams |

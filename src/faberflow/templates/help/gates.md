@@ -26,8 +26,16 @@ blocked tasks, `faberflow run --resume` lists them:
 | Blocker | What to do |
 | --- | --- |
 | Red rejected / green attempts exhausted / syntax ceiling | Read the reason and inspect the worktree. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified), or `abort` |
-| Test command could not start, or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification |
+| Test command could not start (or the Python toolchain/pytest is missing), or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification. A start failure stops the whole run with exit code 1 and no new tasks start; tasks that were still going stop before their next agent call (`halted`). After the fix, `faberflow run --resume` and pick *Resume all* |
+| Completed dependency branches cannot merge | In the dependant task worktree, run `git merge <dependency-branch>`, resolve the conflict and commit it. Then `resume` re-runs dependency setup; `abort` ends the task. No agent has run for this task yet. |
 | Agent run interrupted (timeout, crash) | Inspect the edits it left; `retry` authorizes exactly one new attempt |
+
+A task whose `depends_on` tasks have not completed stays pending. If a dependency fails or is aborted,
+its dependants never start and the session aborts at reconciliation.
+
+Infrastructure pauses are rebuilt from child checkpoints when you restart Faberflow. A `halted`
+sibling therefore remains paused until every task whose test command could not run has been
+re-verified.
 
 `faberflow reset-worktree <task>` wipes a task and restarts it. An aborted task aborts the session.
 
@@ -52,4 +60,5 @@ A pause records its cause and the exact step to return to, so resuming re-runs t
 | --- | --- | --- |
 | Test command could not start (missing binary, cwd, permissions, resources) | Re-runs the same verification; retry budgets untouched | Refused: an agent cannot fix the environment |
 | The test run changed the repository it was verifying | Re-runs the same verification once the tree is restored | Runs the phase's agent again |
+| Dependency branches cannot merge | Re-runs dependency setup after the manual merge is committed | Refused: dependency setup never calls an agent |
 | An agent run started but never completed | Refused | Authorizes one new attempt on the current worktree |
