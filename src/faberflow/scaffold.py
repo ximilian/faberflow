@@ -7,6 +7,7 @@ from pathlib import Path
 from string import Template
 
 from faberflow.config import LanguageName, default_config, dump_config
+from faberflow.drivers import driver_class
 from faberflow.paths import ProjectPaths
 from faberflow.prompts import PROMPT_NAMES, packaged_template
 
@@ -36,12 +37,14 @@ def _write(
     report.created.append(path)
 
 
-def _ensure_gitignore(root: Path, report: ScaffoldReport) -> None:
+def _ensure_gitignore(
+    root: Path, entries: tuple[str, ...], report: ScaffoldReport
+) -> None:
     path = root / ".gitignore"
     existing = (
         path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     )
-    missing = [entry for entry in GITIGNORE_ENTRIES if entry not in existing]
+    missing = [entry for entry in entries if entry not in existing]
     if not missing:
         return
     block = (
@@ -84,5 +87,9 @@ def scaffold(
             force,
             report,
         )
-    _ensure_gitignore(paths.root, report)
+    _ensure_gitignore(
+        paths.root,
+        (*GITIGNORE_ENTRIES, *driver_class(language).gitignore_entries),
+        report,
+    )
     return report

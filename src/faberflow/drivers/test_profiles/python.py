@@ -16,6 +16,13 @@ _PY_COMPILE = re.compile(
 _PY_COLLECTION = re.compile(
     r"ERROR collecting|ImportError while importing|errors? during collection"
 )
+# The toolchain failed before any test ran: fix the environment, not the code.
+# Anchored to the start so a test's own captured output cannot match.
+_PY_INFRA = re.compile(
+    r"\A(?:\s*\n|warning: .*\n)*"
+    r"(?:\S*python[\d.]*: (?:No module named \S*pytest\S*|can't open file)"
+    r"|error: (?:Failed to |No solution found|No `pyproject\.toml`))"
+)
 
 
 def _classify_python_message(message: str) -> TestOutcome:
@@ -57,6 +64,8 @@ class PythonTestProfile(TestProfile):
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:
             return TestOutcome.PASSED
+        if _PY_INFRA.search(output):
+            return TestOutcome.INFRA_ERROR
         if exit_code == 5:
             return TestOutcome.NO_TESTS
         if exit_code in (2, 3, 4) or _PY_COLLECTION.search(output):

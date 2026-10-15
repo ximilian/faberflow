@@ -169,8 +169,11 @@ class PythonDriver(LanguageDriver):
     extensions = (".py", ".pyi")
     default_test_target: tuple[str, ...] = ()
     test_profile = PythonTestProfile()
-    default_test_command = "python -m pytest -q -p no:cacheprovider {targets}"
+    default_test_command = (
+        "uv run python -m pytest -q -p no:cacheprovider {targets}"
+    )
     default_sdks = ("uv",)
+    gitignore_entries = (".venv/",)
     marker_files: tuple[str, ...] = ()
 
     def is_test_file(self, filepath: str) -> bool:

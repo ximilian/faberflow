@@ -49,6 +49,8 @@ PY_MIXED = (
 )
 PY_COLLECT = "ERROR collecting tests/test_add.py\nE   ModuleNotFoundError: No module named 'calc.add'\n"
 PY_NAME = "FAILED t.py::a - NameError: name 'add' is not defined\n"
+PY_NO_PYTEST = "/usr/bin/python3: No module named pytest\n"
+UV_FAILURE = "error: Failed to spawn: `python`\n  Caused by: No such file\n"
 
 
 @pytest.mark.parametrize(
@@ -64,6 +66,24 @@ PY_NAME = "FAILED t.py::a - NameError: name 'add' is not defined\n"
         (1, PY_NAME, TestOutcome.COMPILATION_ERROR),
         (1, "E   assert False\n", TestOutcome.ASSERTION_FAILURE),
         (1, "weird crash", TestOutcome.RUNTIME_ERROR),
+        (1, PY_NO_PYTEST, TestOutcome.INFRA_ERROR),
+        (
+            2,
+            "python: can't open file 'x.py': [Errno 2]\n",
+            TestOutcome.INFRA_ERROR,
+        ),
+        (2, UV_FAILURE, TestOutcome.INFRA_ERROR),
+        (2, f"warning: stale lock\n{UV_FAILURE}", TestOutcome.INFRA_ERROR),
+        (
+            1,
+            "FAILED t.py::a - AssertionError\nerror: Failed to connect\n",
+            TestOutcome.ASSERTION_FAILURE,
+        ),
+        (
+            1,
+            "E   ModuleNotFoundError: No module named 'pytest_x'\n",
+            TestOutcome.COMPILATION_ERROR,
+        ),
     ],
 )
 def test_classify_python(code: int, output: str, expected: TestOutcome) -> None:

@@ -86,6 +86,8 @@ class LanguageDriver(ABC):
     test_profile: TestProfile
     default_test_command: str
     default_sdks: tuple[str, ...]
+    # Toolchain artifacts a test run creates inside every worktree.
+    gitignore_entries: tuple[str, ...] = ()
     marker_files: tuple[str, ...]
 
     def __init__(self, formatter: list[str] | None = None) -> None:
