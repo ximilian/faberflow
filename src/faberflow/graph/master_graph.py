@@ -34,7 +34,7 @@ from faberflow.paths import (
     task_thread_id,
 )
 from faberflow.policy import AccessPolicy, plan_errors
-from faberflow.scheduler import select_wave
+from faberflow.scheduler import select_wave, stranded_tasks
 from faberflow.state import (
     ArchitecturePlan,
     HumanDecision,
@@ -49,6 +49,7 @@ from faberflow.state import (
     Requirements,
     TaskDispatch,
     TaskRecord,
+    TaskRecovery,
     TaskStatus,
     TDDTaskState,
     TestOutcome,
@@ -72,7 +73,16 @@ GATE_DECISION_FIELD = {
     GATE_INTEGRATION: "integration_decision",
 }
 _ACTIVE = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.BLOCKED)
+ENVIRONMENT_RECOVERIES = (RecoveryKind.INFRA, RecoveryKind.HALTED)
 MAX_PLAN_ATTEMPTS = 3
+
+
+def environment_blocked(records: dict[str, TaskRecord]) -> bool:
+    """True while a task is paused because tests cannot run at all."""
+    return any(
+        r.status is TaskStatus.BLOCKED and r.recovery in ENVIRONMENT_RECOVERIES
+        for r in records.values()
+    )
 
 
 def master_operation(state: MasterState, node: str) -> str:
@@ -174,6 +184,7 @@ def child_record(
             update={
                 "status": TaskStatus.PENDING,
                 "error": "",
+                "recovery": None,
                 "updated_at": utcnow(),
             }
         )
@@ -185,13 +196,19 @@ def child_record(
             errors[0] if errors else f"paused at {snapshot.next[0]}"
         )
         status = TaskStatus.BLOCKED
+        pending = values.get("recovery")
+        recovery = (
+            TaskRecovery.model_validate(pending).kind if pending else None
+        )
     else:
         reason = ""
         status = TaskStatus(values.get("status", TaskStatus.FAILED))
+        recovery = None
     return record.model_copy(
         update={
             "status": status,
             "error": reason,
+            "recovery": recovery,
             "summary": values.get("summary", ""),
             "updated_at": utcnow(),
         }
@@ -414,6 +431,9 @@ def build_master_graph(
 
     def dispatch_or_route(state: MasterState) -> list[Send] | str:
         assert state.plan is not None
+        if environment_blocked(state.tasks):
+            # Tests cannot run: starting more work would only burn LLM calls.
+            return GATE_BLOCKED_TASKS
         wave = select_wave(state.plan.tasks, state.tasks, limits.max_fan_out)
         if wave:
             return [
@@ -424,11 +444,18 @@ def build_master_graph(
                         task=t,
                         contracts=state.plan.contracts,
                         base_commit=state.base_commit,
+                        dependency_branches=[
+                            state.tasks[dep].branch for dep in t.depends_on
+                        ],
                     ),
                 )
                 for t in wave
             ]
-        if any(r.status in _ACTIVE for r in state.tasks.values()):
+        stranded = stranded_tasks(state.plan.tasks, state.tasks)
+        if any(
+            r.status in _ACTIVE and task_id not in stranded
+            for task_id, r in state.tasks.items()
+        ):
             return GATE_BLOCKED_TASKS
         return "prepare_reconciliation"
 
@@ -469,6 +496,7 @@ def build_master_graph(
                     contracts=dispatch.contracts,
                     worktree_path=str(worktree),
                     branch=branch,
+                    dependency_branches=dispatch.dependency_branches,
                 )
             # A fresh context isolates the child thread from the parent's
             # checkpoint namespace.

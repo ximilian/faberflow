@@ -56,7 +56,11 @@ class BlockedTask:
     def actions(self) -> list[str]:
         if not self.is_interrupt:
             return ["retry", "abort"]
-        if self.recovery is RecoveryKind.INFRA:
+        if self.recovery in (
+            RecoveryKind.INFRA,
+            RecoveryKind.HALTED,
+            RecoveryKind.DEPENDENCY_MERGE,
+        ):
             return ["resume", "abort"]
         if self.recovery is RecoveryKind.UNCERTAIN_OPERATION:
             return ["retry", "abort"]
@@ -73,10 +77,34 @@ def master_snapshot(graphs: Graphs, session_id: str) -> StateSnapshot:
     return graphs.master.get_state(master_config(session_id))
 
 
+def _synchronize_halts(graphs: Graphs, session_id: str) -> None:
+    """Restore unresolved infrastructure pauses into this process's runtime."""
+    snapshot = master_snapshot(graphs, session_id)
+    if not snapshot.values:
+        return
+    state = MasterState.model_validate(snapshot.values)
+    task_reasons: dict[str, str] = {}
+    for task_id in state.tasks:
+        child = graphs.task.get_state(
+            thread_config(task_thread_id(session_id, task_id))
+        )
+        values: dict[str, Any] = child.values or {}
+        recovery = values.get("recovery")
+        if not child.next or not recovery:
+            continue
+        parsed = TaskRecovery.model_validate(recovery)
+        if parsed.kind is RecoveryKind.INFRA:
+            task_reasons[task_id] = (
+                values.get("blocker_reason") or _error_of(child) or "paused"
+            )
+    graphs.runtime.halts.replace_task_reasons(session_id, task_reasons)
+
+
 def list_blocked_tasks(
     graphs: Graphs, saver: SqliteSaver, session_id: str
 ) -> list[BlockedTask]:
     """Child threads `session:task:*` paused on an interrupt or failed node."""
+    _synchronize_halts(graphs, session_id)
     blocked: list[BlockedTask] = []
     for thread_id in list_thread_ids(saver, f"{session_id}:task:"):
         parsed = parse_task_thread_id(thread_id)
@@ -118,6 +146,7 @@ def resume_task(
     graphs: Graphs, blocked: BlockedTask, decision: HumanDecision
 ) -> StateSnapshot:
     """Apply the human decision to the child thread and continue it isolated."""
+    _synchronize_halts(graphs, blocked.thread_id.split(":task:", 1)[0])
     config = thread_config(blocked.thread_id)
     if blocked.is_interrupt:
         graphs.task.update_state(config, {"human_decision": decision})
@@ -127,9 +156,13 @@ def resume_task(
             {"status": TaskStatus.FAILED, "summary": "Aborted by human"},
             as_node="finalize",
         )
-        return graphs.task.get_state(config)
+        snapshot = graphs.task.get_state(config)
+        _synchronize_halts(graphs, blocked.thread_id.split(":task:", 1)[0])
+        return snapshot
     contextvars.Context().run(graphs.task.invoke, None, config)
-    return graphs.task.get_state(config)
+    snapshot = graphs.task.get_state(config)
+    _synchronize_halts(graphs, blocked.thread_id.split(":task:", 1)[0])
+    return snapshot
 
 
 def apply_gate_decision(
@@ -139,7 +172,9 @@ def apply_gate_decision(
 
 
 def continue_master(graphs: Graphs, session_id: str) -> StateSnapshot:
+    _synchronize_halts(graphs, session_id)
     graphs.master.invoke(None, master_config(session_id))
+    _synchronize_halts(graphs, session_id)
     return master_snapshot(graphs, session_id)
 
 
@@ -311,3 +346,4 @@ def reset_task_worktree(
     )
     rt.worktrees.remove(worktree, delete_branch=branch)
     saver.delete_thread(task_thread_id(session_id, task_id))
+    rt.halts.clear(session_id, task_id)

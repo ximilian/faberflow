@@ -112,6 +112,16 @@ def pause_update(
     }
 
 
+def dependency_pause(state: TDDTaskState, reason: str) -> dict[str, Any]:
+    return {
+        "recovery": TaskRecovery(
+            kind=RecoveryKind.DEPENDENCY_MERGE,
+            resume_node="prepare_dependencies",
+        ),
+        **_blocked(reason),
+    }
+
+
 def operation_id(state: TDDTaskState, node: str) -> str:
     """Stable across replays of the same node: the counter is checkpointed."""
     return f"{state.session_id}:{state.task.task_id}:{node}:{state.agent_runs}"
@@ -123,6 +133,22 @@ def build_task_graph(
     limits = rt.limits
     runner = rt.test_runner()
 
+    def check_pause(
+        state: TDDTaskState, guarded: GuardedResult, node: TaskVerifyNode
+    ) -> dict[str, Any] | None:
+        paused = pause_update(guarded, node)
+        if paused is not None:
+            recovery = paused["recovery"]
+            if recovery.kind is RecoveryKind.INFRA:
+                rt.halts.halt(
+                    state.session_id,
+                    paused["blocker_reason"],
+                    state.task.task_id,
+                )
+        else:
+            rt.halts.clear(state.session_id, state.task.task_id)
+        return paused
+
     def hook(state: TDDTaskState, source: str) -> AuditHook:
         return agent_audit_hook(
             rt.audit(state.session_id),
@@ -131,6 +157,43 @@ def build_task_graph(
             state.task.task_id,
         )
 
+    def prepare_dependencies(state: TDDTaskState) -> dict[str, Any]:
+        """Merge completed dependency branches before any task agent runs."""
+        if not state.dependency_branches:
+            return {"route": "phase_red"}
+        worktree = Path(state.worktree_path)
+        if git.merge_in_progress(worktree):
+            return dependency_pause(
+                state,
+                "A dependency merge is still in progress. Resolve it in the "
+                "task worktree, commit the resolution, then resume.",
+            )
+        dirty = git.changed_paths(worktree)
+        if dirty:
+            return dependency_pause(
+                state,
+                "Dependency setup requires a clean task worktree. Commit or "
+                f"restore: {', '.join(dirty)}",
+            )
+        merging = ""
+        try:
+            for merging in state.dependency_branches:
+                git.merge_branch(
+                    worktree,
+                    merging,
+                    f"merge({merging}): dependency of {state.task.task_id}",
+                )
+        except git.GitError as exc:
+            # merge_branch aborted, so the user has to redo the merge.
+            return dependency_pause(
+                state,
+                f"Could not merge dependency branch {merging} (the merge "
+                "was aborted). In the task worktree run "
+                f"`git merge {merging}`, resolve the conflict and commit "
+                f"it, then resume.\n{exc}",
+            )
+        return {"route": "phase_red"}
+
     def run_agent(
         state: TDDTaskState,
         node: TaskAgentNode,
@@ -138,6 +201,19 @@ def build_task_graph(
         route: TaskVerifyNode,
     ) -> dict[str, Any]:
         """Run the phase agent once per operation; replays reuse its result."""
+        halted = rt.halts.reason(state.session_id)
+        if halted is not None:
+            rt.audit(state.session_id).task(
+                state.task.task_id, "task_halted", node=node, reason=halted
+            )
+            recovery = TaskRecovery(kind=RecoveryKind.HALTED, resume_node=node)
+            return {
+                "recovery": recovery,
+                **_blocked(
+                    "Stopped before calling the agent: another task could "
+                    f"not run tests.\n{halted}"
+                ),
+            }
         try:
             run, done = operations.run_once(
                 Path(state.worktree_path),
@@ -189,7 +265,7 @@ def build_task_graph(
             rt.driver.test_targets(state.task.test_files),
             hook(state, "verify_red"),
         )
-        paused = pause_update(guarded, "verify_red")
+        paused = check_pause(state, guarded, "verify_red")
         if paused is not None:
             return paused
         result = guarded.result
@@ -292,7 +368,7 @@ def build_task_graph(
             "syntax_error": None,
             "syntax_retries": 0,
         }
-        paused = pause_update(guarded, "verify_green")
+        paused = check_pause(state, guarded, "verify_green")
         if paused is not None:
             return {**update, **paused}
         if result.outcome is TestOutcome.PASSED:
@@ -381,6 +457,10 @@ def build_task_graph(
         )
         recovery = state.recovery
         if recovery is not None:
+            if recovery.kind is RecoveryKind.DEPENDENCY_MERGE:
+                if decision.action != "resume":
+                    return stay
+                return {**cleared, "route": recovery.resume_node}
             if recovery.kind is RecoveryKind.UNCERTAIN_OPERATION:
                 if decision.action != "retry":
                     return stay
@@ -397,19 +477,15 @@ def build_task_graph(
             if decision.action == "resume":
                 # Re-verify the same candidate; retry budgets are untouched.
                 return {**cleared, "route": recovery.resume_node}
-            if recovery.kind is RecoveryKind.INFRA:
+            if recovery.kind in (RecoveryKind.INFRA, RecoveryKind.HALTED):
                 # An agent cannot repair the environment.
                 return stay
         counters = {"red_retries": 0, "green_retries": 0, "syntax_retries": 0}
         red = state.phase is TDDPhase.RED
         if decision.action == "retry":
-            agent = (
-                AGENT_FOR[recovery.resume_node]
-                if recovery is not None
-                else "phase_red"
-                if red
-                else "phase_green"
-            )
+            agent = "phase_red" if red else "phase_green"
+            if recovery is not None:
+                agent = AGENT_FOR.get(recovery.resume_node, agent)
             return {
                 **cleared,
                 **counters,
@@ -456,7 +532,7 @@ def build_task_graph(
             )
         )
         if guarded is not None:
-            paused = pause_update(guarded, "verify_refactor")
+            paused = check_pause(state, guarded, "verify_refactor")
             if paused is not None:
                 return paused
         if guarded is None or not guarded.result.passed:
@@ -484,6 +560,7 @@ def build_task_graph(
 
     graph = StateGraph(TDDTaskState)
     nodes = {
+        "prepare_dependencies": prepare_dependencies,
         "phase_red": phase_red,
         "verify_red": verify_red,
         "phase_green": phase_green,
@@ -500,7 +577,10 @@ def build_task_graph(
     def by_route(state: TDDTaskState) -> str:
         return state.route
 
-    graph.add_edge(START, "phase_red")
+    graph.add_edge(START, "prepare_dependencies")
+    graph.add_conditional_edges(
+        "prepare_dependencies", by_route, ["phase_red", HUMAN_BLOCKER_GATE]
+    )
     for agent, verify in (
         ("phase_red", "verify_red"),
         ("phase_green", "verify_green"),
@@ -528,6 +608,7 @@ def build_task_graph(
         by_route,
         [
             "phase_red",
+            "prepare_dependencies",
             "phase_green",
             "syntax_recovery",
             "phase_refactor",

@@ -12,6 +12,7 @@ import questionary
 import typer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -33,6 +34,7 @@ from faberflow.graph import (
     build_graphs,
     thread_config,
 )
+from faberflow.graph.master_graph import environment_blocked
 from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import (
     InvalidIdentifierError,
@@ -258,12 +260,13 @@ def _render_plan(state: MasterState) -> None:
         )
     )
     table = Table(title="Technical tasks")
-    for column in ("Task", "Title", "Mutates (lock)", "Tests"):
+    for column in ("Task", "Title", "Depends on", "Mutates (lock)", "Tests"):
         table.add_column(column)
     for task in state.plan.tasks:
         table.add_row(
             task.task_id,
             task.title,
+            ", ".join(task.depends_on) or "-",
             "\n".join(task.mutates_modules),
             "\n".join(task.test_files),
         )
@@ -388,6 +391,30 @@ def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
     return None
 
 
+def _report_environment_block(state: MasterState) -> None:
+    infra = {
+        task_id: record.error
+        for task_id, record in state.tasks.items()
+        if record.recovery is RecoveryKind.INFRA
+    }
+    halted = [
+        task_id
+        for task_id, record in state.tasks.items()
+        if record.recovery is RecoveryKind.HALTED
+    ]
+    body = "\n\n".join(
+        f"[bold]{escape(t)}[/]: {escape(e)}" for t, e in infra.items()
+    )
+    if halted:
+        body += (
+            f"\n\nStopped before calling an agent: {escape(', '.join(halted))}"
+        )
+    body += "\n\nAfter fixing it, run [bold]faberflow run --resume[/]."
+    console.print(
+        Panel(body.strip(), title="Tests cannot run", border_style="red")
+    )
+
+
 def _drive(graphs: Graphs, session_id: str) -> None:
     synced = False
     while True:
@@ -426,6 +453,9 @@ def _drive(graphs: Graphs, session_id: str) -> None:
         elif node == GATE_BLOCKED_TASKS:
             if synced:
                 _print_tasks(graphs, state)
+                if environment_blocked(state.tasks):
+                    _report_environment_block(state)
+                    raise typer.Exit(1)
                 console.print(
                     "Some tasks are blocked. "
                     "Use [bold]faberflow run --resume[/] to unblock them."
@@ -439,6 +469,29 @@ def _drive(graphs: Graphs, session_id: str) -> None:
                 continue_master(graphs, session_id)
 
 
+_RESUME_ALL = "__resume_all__"
+_ENVIRONMENT_RECOVERIES = (RecoveryKind.INFRA, RecoveryKind.HALTED)
+
+
+def _resume_one(
+    graphs: Graphs, choice: BlockedTask, decision: HumanDecision
+) -> None:
+    try:
+        with console.status(f"Running task {choice.task_id}..."):
+            snapshot = resume_task(graphs, choice, decision)
+    except (
+        Exception
+    ) as exc:  # child thread keeps its checkpoint; let user retry
+        console.print(
+            f"[red]task {choice.task_id} failed again:[/] "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return
+    status = (snapshot.values or {}).get("status", "")
+    paused = f"(paused at {snapshot.next[0]})" if snapshot.next else ""
+    console.print(f"Task {choice.task_id}: {status} {paused}")
+
+
 def _resume_blocked(
     graphs: Graphs, saver: SqliteSaver, session_id: str
 ) -> None:
@@ -446,16 +499,35 @@ def _resume_blocked(
     if not blocked:
         console.print("No blocked tasks.")
         return
-    choice: BlockedTask | None = questionary.select(
-        "Select a blocked task:",
-        choices=[
+    environment = [b for b in blocked if b.recovery in _ENVIRONMENT_RECOVERIES]
+    choices = [
+        questionary.Choice(
+            title=f"{b.task_id} · {b.node} · {b.reason[:90]}", value=b
+        )
+        for b in blocked
+    ]
+    if len(environment) > 1:
+        choices.insert(
+            0,
             questionary.Choice(
-                title=f"{b.task_id} · {b.node} · {b.reason[:90]}", value=b
-            )
-            for b in blocked
-        ],
+                title=(
+                    f"Resume all {len(environment)} tasks paused by an "
+                    "environment error"
+                ),
+                value=_RESUME_ALL,
+            ),
+        )
+    choice: BlockedTask | str | None = questionary.select(
+        "Select a blocked task:", choices=choices
     ).ask()
     if choice is None:
+        return
+    if isinstance(choice, str):
+        # The tasks that hit the error re-verify first; the rest follow.
+        for task in sorted(
+            environment, key=lambda b: b.recovery is not RecoveryKind.INFRA
+        ):
+            _resume_one(graphs, task, HumanDecision(action="resume"))
         return
     action = questionary.select(
         f"Action for {choice.task_id} ({choice.retries}):",
@@ -468,22 +540,7 @@ def _resume_blocked(
         if action == "retry"
         else ""
     )
-    try:
-        with console.status(f"Running task {choice.task_id}..."):
-            snapshot = resume_task(
-                graphs, choice, HumanDecision(action=action, feedback=feedback)
-            )
-    except (
-        Exception
-    ) as exc:  # child thread keeps its checkpoint; let user retry
-        console.print(
-            f"[red]task {choice.task_id} failed again:[/] "
-            f"{type(exc).__name__}: {exc}"
-        )
-        return
-    status = (snapshot.values or {}).get("status", "")
-    paused = f"(paused at {snapshot.next[0]})" if snapshot.next else ""
-    console.print(f"Task {choice.task_id}: {status} {paused}")
+    _resume_one(graphs, choice, HumanDecision(action=action, feedback=feedback))
 
 
 @app.command(

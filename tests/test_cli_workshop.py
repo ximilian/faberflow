@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -9,14 +11,15 @@ import typer.main
 from rich.console import Console
 from typer.testing import CliRunner
 
-from faberflow import __version__
+from faberflow import __version__, cli
 from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.docs import extract_mermaid, render_document
+from faberflow.graph.runtime import HaltRegistry
 from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import ProjectPaths
 from faberflow.session import BlockedTask
-from faberflow.state import RecoveryKind
+from faberflow.state import MasterState, RecoveryKind, TaskRecord, TaskStatus
 from faberflow.workshop import (
     WorkshopClient,
     WorkshopError,
@@ -49,6 +52,8 @@ def test_init_scaffolds_everything(
         ".faberflow/state.db*" in gitignore
         and ".faberflow/worktrees/" in gitignore
     )
+    assert ".venv/" in gitignore
+    assert config.language.test_command.startswith("uv run python -m pytest")
 
     again = runner.invoke(app, ["init"])
     assert "exists" in again.output
@@ -586,12 +591,92 @@ def test_task_infra_pause_offers_only_reverification(
         },
     )
     result = runner.invoke(app, ["run", "-s", "cli-infra", "-o", "Add"])
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
+    assert "Tests cannot run" in result.output
+    assert "faberflow run --resume" in result.output
     result = runner.invoke(app, ["run", "--resume"])
     assert result.exit_code == 0, result.output
     assert "Session cli-infra finished" in result.output
     assert offered == ["resume", "abort"]
     assert asked[2] == "Action for t-add (red=0 green=0 syntax=0):"
+
+
+def test_resume_all_continues_every_environment_blocked_task(
+    project: ProjectPaths,
+    fake_suite,
+    runner_faults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _cli_suite(monkeypatch, project, fake_suite)
+    fake_suite.ops = ("add", "mul")
+    fake_suite.disjoint = True
+    fake_suite.register_in_registry = False
+    runner_faults.infra_on = {1}
+    halted = threading.Event()
+    halt = HaltRegistry.halt
+
+    def signalling_halt(
+        self, session_id: str, reason: str, task_id: str = ""
+    ) -> None:
+        halt(self, session_id, reason, task_id)
+        halted.set()
+
+    monkeypatch.setattr(HaltRegistry, "halt", signalling_halt)
+    original_red = fake_suite.phase_red
+
+    def red(task, contracts, feedback, config, audit=None):
+        if task.task_id == "t-mul":
+            # Let t-add fail first so t-mul stops at its next agent call.
+            assert halted.wait(30)
+        return original_red(task, contracts, feedback, config, audit)
+
+    fake_suite.phase_red = red
+    asked_choices: list[str] = []
+    _scripted_questionary(
+        monkeypatch,
+        {
+            "Approve the task plan?": "approve",
+            "Select a blocked task:": lambda choices: (
+                asked_choices.extend(c.title for c in choices),
+                choices[0].value,
+            )[1],
+            "Approve integration?": "approve",
+        },
+    )
+    result = runner.invoke(app, ["run", "-s", "cli-all", "-o", "Add"])
+    assert result.exit_code == 1, result.output
+    assert "Tests cannot run" in result.output
+
+    result = runner.invoke(app, ["run", "--resume"])
+    assert result.exit_code == 0, result.output
+    assert asked_choices[0].startswith("Resume all 2 tasks")
+    assert "Session cli-all finished" in result.output
+
+
+def test_environment_block_report_survives_markup_in_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sink = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=sink, width=120))
+    state = MasterState.model_construct(
+        tasks={
+            "t-add": TaskRecord(
+                task_id="t-add",
+                status=TaskStatus.BLOCKED,
+                recovery=RecoveryKind.INFRA,
+                error="[/oops] [notice] pytest is missing",
+            ),
+            "t-mul": TaskRecord(
+                task_id="t-mul",
+                status=TaskStatus.BLOCKED,
+                recovery=RecoveryKind.HALTED,
+            ),
+        }
+    )
+    cli._report_environment_block(state)
+    output = sink.getvalue()
+    assert "[/oops] [notice] pytest is missing" in output
+    assert "t-mul" in output
 
 
 def test_integration_infra_pause_is_presented_as_verification(

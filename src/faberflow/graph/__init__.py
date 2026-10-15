@@ -20,6 +20,7 @@ from faberflow.graph.task_graph import HUMAN_BLOCKER_GATE, build_task_graph
 
 @dataclass(frozen=True)
 class Graphs:
+    runtime: Runtime
     master: CompiledStateGraph
     task: CompiledStateGraph
 
@@ -28,7 +29,11 @@ def build_graphs(
     rt: Runtime, checkpointer: BaseCheckpointSaver | None
 ) -> Graphs:
     task = build_task_graph(rt, checkpointer)
-    return Graphs(master=build_master_graph(rt, task, checkpointer), task=task)
+    return Graphs(
+        runtime=rt,
+        master=build_master_graph(rt, task, checkpointer),
+        task=task,
+    )
 
 
 __all__ = [

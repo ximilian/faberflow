@@ -19,6 +19,7 @@ from pydantic import (
 from faberflow.paths import validate_identifier
 
 TaskVerifyNode = Literal["verify_red", "verify_green", "verify_refactor"]
+TaskSetupNode = Literal["prepare_dependencies"]
 TaskAgentNode = Literal[
     "phase_red", "phase_green", "syntax_recovery", "phase_refactor"
 ]
@@ -96,11 +97,22 @@ class TechnicalTask(_Model):
     acceptance_criteria: list[str] = Field(default_factory=list)
     signatures: list[str] = Field(default_factory=list)
     mock_behaviors: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Earlier task ids whose merged code this task needs at runtime."
+        ),
+    )
 
     @field_validator("task_id")
     @classmethod
     def _valid_id(cls, value: str) -> str:
         return validate_identifier(value, "task id")
+
+    @field_validator("depends_on")
+    @classmethod
+    def _unique_deps(cls, values: list[str]) -> list[str]:
+        return list(dict.fromkeys(values))
 
     @field_validator("mutates_modules", "test_files")
     @classmethod
@@ -199,6 +211,19 @@ class TaskStatus(StrEnum):
     FAILED = "failed"
 
 
+class RecoveryKind(StrEnum):
+    # The test command could not run: fix the environment, not the code.
+    INFRA = "infra"
+    # The test run changed the repository it was verifying.
+    TEST_MUTATION = "test_mutation"
+    # An agent run started but never completed; it may have left edits.
+    UNCERTAIN_OPERATION = "uncertain_operation"
+    # Dependency branches could not be integrated into a task worktree.
+    DEPENDENCY_MERGE = "dependency_merge"
+    # Stopped before an agent call because a sibling task hit an INFRA error.
+    HALTED = "halted"
+
+
 class TaskRecord(_Model):
     task_id: str
     status: TaskStatus = TaskStatus.PENDING
@@ -206,6 +231,8 @@ class TaskRecord(_Model):
     worktree_path: str = ""
     summary: str = ""
     error: str = ""
+    # Why a blocked task is paused, when the cause is not its own code.
+    recovery: RecoveryKind | None = None
     updated_at: str = Field(default_factory=utcnow)
 
 
@@ -215,18 +242,9 @@ class MergeConflict(_Model):
     details: str = ""
 
 
-class RecoveryKind(StrEnum):
-    # The test command could not run: fix the environment, not the code.
-    INFRA = "infra"
-    # The test run changed the repository it was verifying.
-    TEST_MUTATION = "test_mutation"
-    # An agent run started but never completed; it may have left edits.
-    UNCERTAIN_OPERATION = "uncertain_operation"
-
-
 class TaskRecovery(_Model):
     kind: RecoveryKind
-    resume_node: TaskVerifyNode | TaskAgentNode
+    resume_node: TaskSetupNode | TaskVerifyNode | TaskAgentNode
     operation: str = ""
     attempt: int = 0
 
@@ -254,6 +272,7 @@ class TDDTaskState(_Model):
     contracts: list[InterfaceContract] = Field(default_factory=list)
     worktree_path: str
     branch: str
+    dependency_branches: list[str] = Field(default_factory=list)
     phase: TDDPhase = TDDPhase.RED
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""
@@ -286,6 +305,8 @@ class TaskDispatch(_Model):
     task: TechnicalTask
     contracts: list[InterfaceContract] = Field(default_factory=list)
     base_commit: str
+    # Branches of completed `depends_on` tasks, merged into a fresh worktree.
+    dependency_branches: list[str] = Field(default_factory=list)
 
 
 class MasterPhase(StrEnum):
