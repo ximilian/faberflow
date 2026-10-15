@@ -11,6 +11,7 @@ from copilot.session_events import AssistantMessageData
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from faberflow.agents import StructuredOutputError
+from faberflow.agents.runner import LLMDeadlineError
 from faberflow.config import AgentName, LLMConfig
 from faberflow.providers import EngineRegistry
 from faberflow.providers.base import AgentSpec
@@ -84,6 +85,7 @@ class FakeSession:
         self.script = script
         self.prompts: list[str] = []
         self.schemas: list[dict | None] = []
+        self.timeouts: list[float] = []
         self.handlers: list[Any] = []
 
     async def __aenter__(self) -> FakeSession:
@@ -122,6 +124,7 @@ class FakeSession:
     ) -> Any:
         self.prompts.append(prompt)
         self.schemas.append(response_schema)
+        self.timeouts.append(timeout)
         return await self.script(self, len(self.prompts))
 
 
@@ -141,14 +144,29 @@ class FakeRuntime:
 
     def __init__(self, client: FakeClient) -> None:
         self.client = client
+        self.timeouts: list[float] = []
 
     def run(self, work: Any, timeout: float) -> Any:
+        self.timeouts.append(timeout)
         return asyncio.run(work(self.client))
 
 
-def _engine(script: Any) -> tuple[CopilotEngine, FakeClient]:
+def _engine(
+    script: Any,
+    *,
+    request_timeout_seconds: float = 30.0,
+    deadline_seconds: float = 900.0,
+) -> tuple[CopilotEngine, FakeClient]:
     client = FakeClient(script)
-    return CopilotEngine(FakeRuntime(client), "gpt-5", 30.0), client  # type: ignore[arg-type]
+    return (
+        CopilotEngine(
+            FakeRuntime(client),  # type: ignore[arg-type]
+            "gpt-5",
+            request_timeout_seconds,
+            deadline_seconds,
+        ),
+        client,
+    )
 
 
 def _spec(
@@ -320,6 +338,26 @@ def test_copilot_without_schema_returns_text_only(
     assert run.messages[-1].content == "plain answer"
 
 
+def test_copilot_engine_enforces_call_deadline(
+    tmp_path: Path, tool_config_for
+) -> None:
+    async def never_returns(_session: FakeSession, _turn: int) -> Any:
+        await asyncio.Event().wait()
+
+    client = FakeClient(never_returns)
+    runtime = FakeRuntime(client)
+    deadline_seconds = 0.01
+    engine = CopilotEngine(  # type: ignore[arg-type]
+        runtime, "gpt-5", 30.0, deadline_seconds
+    )
+
+    with pytest.raises(LLMDeadlineError, match=r"0\.01s deadline"):
+        engine.run(_spec(None, []), "go", tool_config_for(tmp_path))
+
+    assert client.sessions[0].timeouts == [deadline_seconds]
+    assert runtime.timeouts == [2 * deadline_seconds + 60]
+
+
 def _nodes(node: Any) -> list[dict]:
     """Every schema node (field names are not nodes)."""
     found: list[dict] = []
@@ -355,10 +393,14 @@ def test_strict_schema_is_closed_and_all_required() -> None:
 def test_copilot_provider_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp-test")
     config = LLMConfig.model_validate(
-        {"default": {"provider": "copilot", "model": "gpt-5"}}
+        {
+            "default": {"provider": "copilot", "model": "gpt-5"},
+            "call_deadline_seconds": 45,
+        }
     )
     with EngineRegistry(config) as registry:
         registry.preflight()
         first = registry.for_agent(AgentName.PHASE_RED)
         assert registry.for_agent(AgentName.PHASE_GREEN) is first
         assert isinstance(first, CopilotEngine)
+        assert first.deadline_seconds == 45

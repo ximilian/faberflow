@@ -44,4 +44,8 @@ class OpenAICompatibleProvider(Provider):
             timeout=self.llm.request_timeout_seconds,
             max_retries=3,
         )
-        return LangChainEngine(llm, self.structured_method())
+        return LangChainEngine(
+            llm,
+            self.structured_method(),
+            deadline_seconds=self.llm.call_deadline_seconds,
+        )

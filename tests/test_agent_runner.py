@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,11 @@ from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, Field
 
 from faberflow.agents import StructuredOutputError, ToolCallingAgent
-from faberflow.agents.runner import _drop_dangling_tool_calls
+from faberflow.agents.runner import (
+    LLMDeadlineError,
+    _drop_dangling_tool_calls,
+    invoke_with_deadline,
+)
 from faberflow.agents.suite import task_brief
 from faberflow.paths import ProjectPaths
 from faberflow.prompts import PROMPT_NAMES, PromptLibrary
@@ -442,3 +447,98 @@ def test_openai_provider_builds_chat_model(
         assert engine.llm.model_name == "m"  # type: ignore[attr-defined]
         assert engine.llm.seed == 3  # type: ignore[attr-defined]
         assert engine.structured_method is None  # type: ignore[attr-defined]
+
+
+class Plan(BaseModel):
+    overview: str
+    contracts: list[str] = []
+
+
+def _agent_with_answer(
+    answer: str, structured: Any = None
+) -> tuple[ToolCallingAgent, ScriptedChatModel]:
+    model = ScriptedChatModel(
+        responses=[AIMessage(content=answer)], structured=structured
+    )
+    agent = ToolCallingAgent(
+        model,
+        name="architect",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_RED),
+        max_iterations=3,
+        window=4,
+    )
+    return agent, model
+
+
+def test_final_json_answer_is_parsed_without_a_structured_call(
+    tool_config_for, tmp_path: Path
+) -> None:
+    answer = 'Done.\n```json\n{"overview": "o", "contracts": ["c1", "c2"]}\n```'
+    agent, model = _agent_with_answer(answer, structured=RuntimeError("no"))
+    events: list[tuple[str, dict]] = []
+    agent.audit = lambda e, f: events.append((e, f))
+
+    run = agent.run("plan", tool_config_for(tmp_path), Plan)
+
+    assert run.output == Plan(overview="o", contracts=["c1", "c2"])
+    assert len(model.seen) == 1  # no second, lossy, model call
+    (produced,) = [f for e, f in events if e == "structured_output"]
+    assert produced["source"] == "final_message"
+
+
+def test_schema_is_offered_to_a_tool_using_agent(
+    tool_config_for, tmp_path: Path
+) -> None:
+    agent, model = _agent_with_answer('{"overview": "o"}')
+    agent.run("plan", tool_config_for(tmp_path), Plan)
+    first = model.seen[0][-1].content
+    assert first.startswith("plan") and '"overview"' in first
+
+
+def test_invalid_final_json_is_rejected_with_actionable_errors(
+    tool_config_for, tmp_path: Path
+) -> None:
+    agent, model = _agent_with_answer(
+        '{"overview": "o", "contracts": [{"module": "x"}]}',
+        structured=Plan(overview="lossy"),
+    )
+    with pytest.raises(StructuredOutputError) as caught:
+        agent.run("plan", tool_config_for(tmp_path), Plan)
+    assert any("contracts" in e for e in caught.value.errors)
+    assert len(model.seen) == 1
+
+
+@pytest.mark.parametrize(
+    "answer", ["all done", '{"unrelated": 1}', "```json\n{broken\n```"]
+)
+def test_answers_without_matching_json_fall_back_to_structured_call(
+    answer: str, tool_config_for, tmp_path: Path
+) -> None:
+    agent, model = _agent_with_answer(answer, structured=Plan(overview="s"))
+    run = agent.run("plan", tool_config_for(tmp_path), Plan)
+    assert run.output == Plan(overview="s") and len(model.seen) == 2
+
+
+def test_hanging_model_call_hits_the_deadline() -> None:
+    release = threading.Event()
+
+    def hang(_messages: Any) -> Any:
+        release.wait(5)
+        return AIMessage(content="late")
+
+    with pytest.raises(LLMDeadlineError):
+        invoke_with_deadline(RunnableLambda(hang), [], {}, 0.05)
+    release.set()
+
+
+def test_deadline_passes_results_and_errors_through() -> None:
+    ok = RunnableLambda(lambda _m: "fine")
+    assert invoke_with_deadline(ok, [], {}, 5) == "fine"
+    assert invoke_with_deadline(ok, [], {}, None) == "fine"
+
+    def boom(_messages: Any) -> Any:
+        raise ConnectionError("down")
+
+    with pytest.raises(ConnectionError):
+        invoke_with_deadline(RunnableLambda(boom), [], {}, 5)

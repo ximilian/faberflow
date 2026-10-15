@@ -24,6 +24,7 @@ from pydantic import BaseModel, SecretStr
 
 from faberflow.agents.runner import (
     AgentRun,
+    LLMDeadlineError,
     StructuredOutputError,
     execute_tool_call,
     schema_errors,
@@ -166,11 +167,16 @@ def _reject_permission(_request: Any, _invocation: Any) -> Any:
 
 class CopilotEngine:
     def __init__(
-        self, runtime: CopilotRuntime, model: str, timeout_seconds: float
+        self,
+        runtime: CopilotRuntime,
+        model: str,
+        timeout_seconds: float,
+        deadline_seconds: float,
     ) -> None:
         self.runtime = runtime
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.deadline_seconds = deadline_seconds
 
     def run[T: BaseModel](
         self,
@@ -191,8 +197,14 @@ class CopilotEngine:
                 "tools": sorted(t.name for t in spec.tools),
             },
         )
-        # One send covers the whole tool loop; scale the per-request limit.
-        wait = self.timeout_seconds * spec.max_iterations
+        # One send covers the whole tool loop; never let it outlive a model
+        # call's wall-clock deadline.
+        wait = min(
+            self.timeout_seconds * spec.max_iterations,
+            self.deadline_seconds,
+        )
+        # Structured-output correction can make one additional model call.
+        outer_timeout = 2 * self.deadline_seconds + 60
         try:
             output, answer = self.runtime.run(
                 lambda client: self._session(
@@ -206,7 +218,7 @@ class CopilotEngine:
                     wait,
                     audit,
                 ),
-                timeout=2 * wait + 60,
+                timeout=outer_timeout,
             )
         finally:
             gate.close()
@@ -264,9 +276,18 @@ class CopilotEngine:
         async def ask(
             session: Any, prompt: str, response_schema: dict | None = None
         ) -> str:
-            reply = await session.send_and_wait(
-                prompt, timeout=wait, response_schema=response_schema
-            )
+            try:
+                reply = await asyncio.wait_for(
+                    session.send_and_wait(
+                        prompt, timeout=wait, response_schema=response_schema
+                    ),
+                    timeout=self.deadline_seconds,
+                )
+            except TimeoutError as exc:
+                raise LLMDeadlineError(
+                    "model call exceeded its "
+                    f"{self.deadline_seconds:g}s deadline"
+                ) from exc
             if reply is not None and isinstance(
                 reply.data, AssistantMessageData
             ):

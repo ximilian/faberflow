@@ -49,7 +49,10 @@ class CopilotProvider(Provider):
                 self._runtime = CopilotRuntime(self.credential())
             runtime = self._runtime
         return CopilotEngine(
-            runtime, choice.model, self.llm.request_timeout_seconds
+            runtime,
+            choice.model,
+            self.llm.request_timeout_seconds,
+            self.llm.call_deadline_seconds,
         )
 
     def close(self) -> None:

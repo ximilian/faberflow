@@ -12,10 +12,14 @@ from faberflow.providers.base import AgentSpec
 
 class LangChainEngine:
     def __init__(
-        self, llm: BaseChatModel, structured_method: str | None = None
+        self,
+        llm: BaseChatModel,
+        structured_method: str | None = None,
+        deadline_seconds: float | None = None,
     ) -> None:
         self.llm = llm
         self.structured_method = structured_method
+        self.deadline_seconds = deadline_seconds
 
     def run[T: BaseModel](
         self,
@@ -33,5 +37,6 @@ class LangChainEngine:
             window=spec.window,
             audit=spec.audit,
             structured_method=self.structured_method,
+            deadline_seconds=self.deadline_seconds,
         )
         return agent.run(instruction, config, output_schema)

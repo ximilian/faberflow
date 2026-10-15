@@ -136,6 +136,8 @@ class LLMConfig(_Strict):
     # Non-secret per-provider options; credentials come from the environment.
     options: dict[ProviderName, dict[str, Any]] = Field(default_factory=dict)
     request_timeout_seconds: float = Field(default=120.0, gt=0)
+    # Wall-clock cap per model call; HTTP timeouts reset on every received byte.
+    call_deadline_seconds: float = Field(default=900.0, gt=0)
     max_tool_iterations: int = Field(default=25, ge=1, le=200)
 
     def for_agent(self, agent: AgentName) -> ModelChoice:

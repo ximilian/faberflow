@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
+import json
+import re
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,7 +21,7 @@ from langchain_core.messages import (
     ToolCall,
     ToolMessage,
 )
-from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
@@ -40,6 +44,46 @@ class StructuredOutputError(ValueError):
         super().__init__(f"{schema} output was rejected: {'; '.join(errors)}")
         self.schema = schema
         self.errors = errors
+
+
+class LLMDeadlineError(TimeoutError):
+    """A model call outlived its wall-clock deadline and was abandoned."""
+
+
+def invoke_with_deadline(
+    runnable: Runnable[Any, Any],
+    messages: list[AnyMessage],
+    config: RunnableConfig,
+    deadline_seconds: float | None,
+) -> Any:
+    """Invoke `runnable`, giving up after `deadline_seconds` of wall clock.
+
+    The call runs on a daemon thread that is abandoned on timeout: a blocked
+    HTTP read cannot be cancelled, and the thread must not delay shutdown.
+    """
+    if deadline_seconds is None:
+        return runnable.invoke(messages, config=config)
+    box: dict[str, Any] = {}
+    context = contextvars.copy_context()
+
+    def work() -> None:
+        try:
+            box["result"] = context.run(
+                runnable.invoke, messages, config=config
+            )
+        except BaseException as exc:  # re-raised on the caller's thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=work, name="llm-call", daemon=True)
+    thread.start()
+    thread.join(deadline_seconds)
+    if thread.is_alive():
+        raise LLMDeadlineError(
+            f"model call exceeded its {deadline_seconds:g}s deadline"
+        )
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
 
 
 def schema_errors(exc: Exception) -> list[str]:
@@ -72,6 +116,70 @@ class AgentRun[T: BaseModel]:
     output: T | None
     messages: list[AnyMessage] = field(default_factory=list)
     tool_errors: list[str] = field(default_factory=list)
+
+
+_JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def _text_of(message: AIMessage) -> str:
+    content = message.content
+    if isinstance(content, str):
+        return content
+    return "\n".join(
+        part if isinstance(part, str) else str(part.get("text", ""))
+        for part in content
+    )
+
+
+def _json_objects(text: str) -> list[dict[str, Any]]:
+    """JSON objects in a final answer, last first: fenced blocks, then bare."""
+    spans = [m.group(1) for m in _JSON_FENCE.finditer(text)]
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        spans.append(text[start : end + 1])
+    objects: list[dict[str, Any]] = []
+    for span in reversed(spans):
+        try:
+            data = json.loads(span)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            objects.append(data)
+    return objects
+
+
+def parse_final_answer[T: BaseModel](
+    schema: type[T], messages: Sequence[AnyMessage]
+) -> T | None:
+    """Validate the model's own final JSON, which keeps every field it wrote.
+
+    Returns None when the answer holds no JSON shaped like `schema`, so the
+    caller can fall back to a structured-output request. JSON that targets the
+    schema but is invalid raises, with errors the model can act on.
+    """
+    final = messages[-1] if messages else None
+    if not isinstance(final, AIMessage) or final.tool_calls:
+        return None
+    fields = set(schema.model_fields)
+    for data in _json_objects(_text_of(final)):
+        if not fields & set(data):
+            continue
+        try:
+            return schema.model_validate(data)
+        except ValidationError as exc:
+            raise StructuredOutputError(
+                schema.__name__, schema_errors(exc)
+            ) from exc
+    return None
+
+
+def _schema_hint(schema: type[BaseModel]) -> str:
+    return (
+        "\n\nWhen your work is complete, end with a final message containing "
+        "one JSON object, in a ```json fence, that matches this "
+        f"`{schema.__name__}` JSON schema exactly (use these field names):\n"
+        f"{json.dumps(schema.model_json_schema())}"
+    )
 
 
 def execute_tool_call(
@@ -129,6 +237,7 @@ class ToolCallingAgent:
         window: int,
         audit: AuditHook | None = None,
         structured_method: str | None = None,
+        deadline_seconds: float | None = None,
     ) -> None:
         self.llm = llm
         self.name = name
@@ -138,6 +247,17 @@ class ToolCallingAgent:
         self.window = window
         self.audit = audit or (lambda _event, _fields: None)
         self.structured_method = structured_method
+        self.deadline_seconds = deadline_seconds
+
+    def _invoke(
+        self,
+        runnable: Runnable[Any, Any],
+        messages: list[AnyMessage],
+        config: RunnableConfig,
+    ) -> Any:
+        return invoke_with_deadline(
+            runnable, messages, _llm_config(config), self.deadline_seconds
+        )
 
     def _execute(self, call: ToolCall, config: RunnableConfig) -> ToolMessage:
         return execute_tool_call(
@@ -152,7 +272,11 @@ class ToolCallingAgent:
     ) -> AgentRun[T]:
         messages: list[AnyMessage] = [
             SystemMessage(self.system_prompt),
-            HumanMessage(instruction),
+            HumanMessage(
+                instruction + _schema_hint(output_schema)
+                if output_schema is not None and self.tools
+                else instruction
+            ),
         ]
         tool_errors: list[str] = []
         self.audit(
@@ -172,7 +296,7 @@ class ToolCallingAgent:
         if self.tools:
             for iteration in range(self.max_iterations):
                 sent = window_messages(messages, self.window)
-                reply = bound.invoke(sent, config=_llm_config(config))
+                reply = self._invoke(bound, sent, config)
                 messages.append(reply)
                 calls = reply.tool_calls if isinstance(reply, AIMessage) else []
                 self.audit(
@@ -198,6 +322,28 @@ class ToolCallingAgent:
 
         output: T | None = None
         if output_schema is not None:
+            try:
+                output = parse_final_answer(output_schema, messages)
+            except StructuredOutputError as exc:
+                self.audit(
+                    "structured_output",
+                    {
+                        "schema": output_schema.__name__,
+                        "source": "final_message",
+                        "errors": exc.errors,
+                    },
+                )
+                raise
+        if output is not None and output_schema is not None:
+            self.audit(
+                "structured_output",
+                {
+                    "schema": output_schema.__name__,
+                    "source": "final_message",
+                    "output": output,
+                },
+            )
+        elif output_schema is not None:
             structured = (
                 self.llm.with_structured_output(
                     output_schema, method=self.structured_method
@@ -213,9 +359,8 @@ class ToolCallingAgent:
                 sanitize_tool_history([*messages, final_prompt]), self.window
             )
             try:
-                result = structured.invoke(
-                    _drop_dangling_tool_calls(context),
-                    config=_llm_config(config),
+                result = self._invoke(
+                    structured, _drop_dangling_tool_calls(context), config
                 )
                 output = (
                     result
@@ -227,6 +372,7 @@ class ToolCallingAgent:
                     "structured_output",
                     {
                         "schema": output_schema.__name__,
+                        "source": "structured_call",
                         "messages_sent": len(context),
                         "errors": schema_errors(exc),
                         "detail": _rejection_detail(exc),
@@ -239,6 +385,7 @@ class ToolCallingAgent:
                 "structured_output",
                 {
                     "schema": output_schema.__name__,
+                    "source": "structured_call",
                     "messages_sent": len(context),
                     "output": output,
                 },
