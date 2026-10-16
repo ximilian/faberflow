@@ -372,9 +372,15 @@ def test_version_command_includes_commit_hash(
     commit = describe_revision(Path(__file__).resolve().parent.parent)
     assert commit
     assert __version__ == f"{_base_version}.{commit}"
+    sink = io.StringIO()
+    monkeypatch.setattr(
+        cli,
+        "console",
+        Console(file=sink, force_terminal=True, color_system="standard"),
+    )
     result = runner.invoke(app, ["version"])
     assert result.exit_code == 0, result.output
-    assert result.output.strip() == __version__
+    assert sink.getvalue() == f"\x1b[1;32m{__version__}\x1b[0m\n"
 
     assert describe_revision(git_repo) == head
     (git_repo / "calc" / "registry.py").write_text(" dirty\n")

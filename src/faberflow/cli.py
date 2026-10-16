@@ -860,7 +860,7 @@ def reset(
 @app.command()
 def version() -> None:
     """\\[any] Print the Faberflow version."""
-    console.print(__version__)
+    console.print(f"[bold green]{__version__}[/]", highlight=False)
 
 
 def _find_command(root: Any, words: list[str]) -> Any | None:
