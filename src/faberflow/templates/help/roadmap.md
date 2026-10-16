@@ -21,8 +21,8 @@ path.
 2. `faberflow roadmap check` validates it: unique ids, `depends_on` only naming *earlier* features,
    slugs short enough for session ids (`<milestone_id>-<feature_id>`). Fix what it reports.
 3. In the sandbox, `faberflow roadmap run` starts the first feature (or continues the one in
-   progress) and walks you through the gates (`faberflow help gates`). It runs **one feature per
-   call**.
+   progress) and walks you through the gates (`faberflow help gates`; `--resume` unblocks a paused
+   task in the active feature). It runs **one feature per call**.
 4. Merge the feature's integration branch into the base branch. A feature counts as merged once its
    approved commit is an ancestor of the base branch (a merge commit or fast-forward; a squash merge
    is not detected).

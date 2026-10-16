@@ -35,6 +35,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `roadmap check` (any) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to validate |
 | `roadmap status` (sandbox) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to report on |
 | `roadmap run` (sandbox) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap whose next feature runs |
+| | `--resume` | off | Unblock a paused task in the feature in progress (same as `faberflow run --resume`) |
 
 Exit codes: `0` success, `1` an expected error (configuration, session, git, provider, lock), `2`
 invalid usage.

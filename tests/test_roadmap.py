@@ -442,3 +442,53 @@ def test_cli_check_validates_the_default_file(
     other.write_text(yaml.safe_dump(bad))
     result = cli.invoke(app, ["roadmap", "check", str(other)])
     assert result.exit_code == 1 and "'ghost'" in result.output
+
+
+def test_cli_roadmap_run_resume_unblocks_the_active_feature(
+    project: ProjectPaths,
+    fake_suite: FakeSuite,
+    runner_faults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_cli_workshop import _NoEngines, _scripted_questionary
+
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
+    monkeypatch.setattr(
+        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
+    fake_suite.ops = ("add",)
+    project.roadmap_file.write_text(
+        yaml.safe_dump(
+            {
+                "milestone_id": "ms",
+                "title": "Calc",
+                "goal": "Operations",
+                "features": [_feature("add-op")],
+            }
+        )
+    )
+
+    no_active = cli.invoke(app, ["roadmap", "run", "--resume"])
+    assert no_active.exit_code == 0, no_active.output
+    assert "No feature is in progress." in no_active.output
+    assert project.read_current_session() is None
+
+    runner_faults.infra_on = {2}
+    _scripted_questionary(
+        monkeypatch,
+        {
+            "Approve the task plan?": "approve",
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-add": "resume",
+            "Approve integration?": "approve",
+        },
+    )
+    paused = cli.invoke(app, ["roadmap", "run"])
+    assert paused.exit_code == 1, paused.output
+    assert "Tests cannot run" in paused.output
+
+    resumed = cli.invoke(app, ["roadmap", "run", "--resume"])
+    assert resumed.exit_code == 0, resumed.output
+    assert "Session ms-add-op finished" in resumed.output
+    assert "Merge" in resumed.output

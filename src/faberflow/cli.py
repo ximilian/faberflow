@@ -557,6 +557,14 @@ def _resume_blocked(
     _resume_one(graphs, choice, HumanDecision(action=action, feedback=feedback))
 
 
+ResumeOpt = Annotated[
+    bool,
+    typer.Option(
+        "--resume", help="Unblock a paused task thread interactively."
+    ),
+]
+
+
 @app.command(
     epilog=(
         'Example: faberflow run -s invoice-export -o "Export an invoice as '
@@ -571,12 +579,7 @@ def run(
             "--objective", "-o", help="Feature objective for a new session."
         ),
     ] = None,
-    resume: Annotated[
-        bool,
-        typer.Option(
-            "--resume", help="Unblock a paused task thread interactively."
-        ),
-    ] = False,
+    resume: ResumeOpt = False,
 ) -> None:
     """\\[sandbox] Start or continue a session; --resume unblocks tasks."""
     with _cli_errors():
@@ -1023,21 +1026,30 @@ def roadmap_status(file: RoadmapFile = None) -> None:
 
 
 @roadmap_app.command("run")
-def roadmap_run(file: RoadmapFile = None) -> None:
+def roadmap_run(
+    file: RoadmapFile = None,
+    resume: ResumeOpt = False,
+) -> None:
     """\\[sandbox] Continue the milestone: one feature per invocation."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         roadmap = _load_roadmap(paths, file)
-        with _open(paths, with_llm=True, mutating=True) as (rt, graphs, _saver):
+        with _open(paths, with_llm=True, mutating=True) as (rt, graphs, saver):
             base = rt.config.git.base_branch
             progress = roadmap_progress(rt, graphs, roadmap)
             target = next_feature(progress)
-            if target is None:
+            if target is None or (
+                resume and target.status is not FeatureStatus.IN_PROGRESS
+            ):
+                if resume:
+                    console.print("No feature is in progress.")
                 _print_next(progress, base)
                 return
             session_id = target.session_id
             paths.write_current_session(session_id)
-            if target.status is FeatureStatus.NOT_STARTED:
+            if resume:
+                _resume_blocked(graphs, saver, session_id)
+            elif target.status is FeatureStatus.NOT_STARTED:
                 feature = target.feature
                 rt.audit(session_id).master(
                     "roadmap_feature_start",
