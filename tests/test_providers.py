@@ -213,6 +213,7 @@ def test_copilot_engine_runs_tools_and_structured_output(
     assert run.messages[1].tool_calls[0]["name"] == "read_file"  # type: ignore[union-attr]
     assert events == [
         "agent_start",
+        "tool_start",
         "tool_call",
         "llm_turn",
         "structured_output",

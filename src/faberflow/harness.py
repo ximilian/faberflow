@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Protocol
 
 from faberflow import git
-from faberflow.audit import AuditHook
+from faberflow.audit import Activity, AuditHook
 from faberflow.drivers.test_profiles import TestProfile
 from faberflow.execution import (
     DEFAULT_MAX_OUTPUT_BYTES,
@@ -204,6 +204,7 @@ def run_guarded(
                 "output": result.output,
                 "raw_output": result.raw_output,
                 "tree_changes": guarded.changes.describe(),
+                "activity": Activity(detail=f"🧪 Tests: {result.outcome}"),
             },
         )
     if result.raw_output:

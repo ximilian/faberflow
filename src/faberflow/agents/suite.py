@@ -9,6 +9,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel
 
 from faberflow.agents.runner import AgentRun, AuditHook
+from faberflow.audit import Activity
 from faberflow.config import AgentName, LimitsConfig, LLMConfig
 from faberflow.prompts import PromptLibrary
 from faberflow.providers import AgentSpec, EngineSource
@@ -152,6 +153,7 @@ class LLMAgentSuite:
         instruction: str,
         config: RunnableConfig,
         schema: type[T],
+        activity: Activity,
     ) -> AgentRun[T]:
         spec = AgentSpec(
             name=agent.value,
@@ -160,6 +162,7 @@ class LLMAgentSuite:
             max_iterations=self.llm_config.max_tool_iterations,
             window=self.limits.message_window,
             audit=audit,
+            activity=activity,
         )
         return self.engines.for_agent(agent).run(
             spec, instruction, config, schema
@@ -185,6 +188,7 @@ class LLMAgentSuite:
             f"# Project context\n{context_brief(context)}",
             {},
             Requirements,
+            Activity("📋", "Analyzing requirements"),
         )
         return self._require(run, "business_analyst")
 
@@ -214,6 +218,7 @@ class LLMAgentSuite:
             instruction,
             config,
             ArchitecturePlan,
+            Activity("🏛️", "Designing architecture & task plan"),
         )
         return self._require(run, "software_architect")
 
@@ -235,6 +240,7 @@ class LLMAgentSuite:
             instruction,
             config,
             AgentReport,
+            Activity("🔴", "Writing failing tests"),
         )
 
     def phase_green(
@@ -262,6 +268,7 @@ class LLMAgentSuite:
             instruction,
             config,
             AgentReport,
+            Activity("🟢", "Implementing solution"),
         )
 
     def syntax_recovery(
@@ -285,6 +292,7 @@ class LLMAgentSuite:
             instruction,
             config,
             AgentReport,
+            Activity("🛠️", "Fixing syntax error"),
         )
 
     def phase_refactor(
@@ -300,6 +308,7 @@ class LLMAgentSuite:
             task_brief(task, []),
             config,
             AgentReport,
+            Activity("✨", "Refactoring implementation"),
         )
 
     def reconciliation(
@@ -324,6 +333,7 @@ class LLMAgentSuite:
             instruction,
             config,
             AgentReport,
+            Activity("🩹", "Reconciling integration seams"),
         )
 
     def technical_writer(
@@ -362,4 +372,5 @@ class LLMAgentSuite:
             instruction,
             config,
             AgentReport,
+            Activity("📚", "Updating architecture documentation"),
         )

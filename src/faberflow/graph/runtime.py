@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from faberflow import git
 from faberflow.agents import AgentSuite
-from faberflow.audit import AuditHook, AuditLog
+from faberflow.audit import Activity, ActivitySink, AuditHook, AuditLog
 from faberflow.config import FaberflowConfig, LimitsConfig
 from faberflow.drivers import LanguageDriver, get_driver
 from faberflow.harness import TestRunner
@@ -83,6 +83,7 @@ class Runtime:
     paths: ProjectPaths
     config: FaberflowConfig
     suite: AgentSuite
+    on_event: ActivitySink | None = None
     driver: LanguageDriver = field(init=False)
     worktrees: WorktreeManager = field(init=False)
     prompts: PromptLibrary = field(init=False)
@@ -100,7 +101,7 @@ class Runtime:
         return self.config.limits
 
     def audit(self, session_id: str) -> AuditLog:
-        return AuditLog(self.paths.session_logs(session_id))
+        return AuditLog(self.paths.session_logs(session_id), self.on_event)
 
     def tool_config(
         self, worktree: Path | str, policy: AccessPolicy
@@ -192,14 +193,22 @@ def _logged[S: BaseModel](
     fn: Callable[[S], dict[str, Any]],
     emitter: Callable[[AuditLog, S], Callable[..., None]],
     worktree: Callable[[S], str | None],
+    activity: Activity | None = None,
 ) -> Callable[..., dict[str, Any]]:
+    node_activity = activity or Activity("⚙️", f"Running {name}")
+
     @wraps(fn)
     def wrapper(state: S) -> dict[str, Any]:
         emit = emitter(rt.audit(state.session_id), state)  # type: ignore[attr-defined]
         where = worktree(state)
         context = {"node": name, **_run_context()}
         started = time.monotonic()
-        emit("node_start", head=_head(where), **context)
+        emit(
+            "node_start",
+            activity=node_activity,
+            head=_head(where),
+            **context,
+        )
         try:
             update = fn(state)
         except Exception as exc:
@@ -224,7 +233,10 @@ def _logged[S: BaseModel](
 
 
 def logged_master_node[S: BaseModel](
-    rt: Runtime, name: str, fn: Callable[[S], dict[str, Any]]
+    rt: Runtime,
+    name: str,
+    fn: Callable[[S], dict[str, Any]],
+    activity: Activity | None = None,
 ) -> Callable[..., dict[str, Any]]:
     return _logged(
         rt,
@@ -232,11 +244,15 @@ def logged_master_node[S: BaseModel](
         fn,
         lambda log, _state: log.master,
         lambda state: getattr(state, "integration_path", None),
+        activity,
     )
 
 
 def logged_task_node[S: BaseModel](
-    rt: Runtime, name: str, fn: Callable[[S], dict[str, Any]]
+    rt: Runtime,
+    name: str,
+    fn: Callable[[S], dict[str, Any]],
+    activity: Activity | None = None,
 ) -> Callable[..., dict[str, Any]]:
     return _logged(
         rt,
@@ -244,4 +260,5 @@ def logged_task_node[S: BaseModel](
         fn,
         lambda log, state: partial(log.task, state.task.task_id),  # type: ignore[attr-defined]
         lambda state: getattr(state, "worktree_path", None),
+        activity,
     )

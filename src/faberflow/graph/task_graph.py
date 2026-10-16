@@ -13,7 +13,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from faberflow import git, operations
 from faberflow.agents import AgentRun
-from faberflow.audit import AuditHook
+from faberflow.audit import Activity, AuditHook
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
 from faberflow.harness import GuardedResult, evaluate_red, run_guarded
@@ -560,19 +560,49 @@ def build_task_graph(
 
     graph = StateGraph(TDDTaskState)
     nodes = {
-        "prepare_dependencies": prepare_dependencies,
-        "phase_red": phase_red,
-        "verify_red": verify_red,
-        "phase_green": phase_green,
-        "verify_green": verify_green,
-        "syntax_recovery": syntax_recovery,
-        HUMAN_BLOCKER_GATE: human_blocker_gate,
-        "phase_refactor": phase_refactor,
-        "verify_refactor": verify_refactor,
-        "finalize": finalize,
+        "prepare_dependencies": (
+            prepare_dependencies,
+            Activity("🔗", "Merging dependency branches"),
+        ),
+        "phase_red": (
+            phase_red,
+            Activity("🔴", "Writing failing tests"),
+        ),
+        "verify_red": (
+            verify_red,
+            Activity("🧪", "Verifying red phase tests"),
+        ),
+        "phase_green": (
+            phase_green,
+            Activity("🟢", "Implementing solution"),
+        ),
+        "verify_green": (
+            verify_green,
+            Activity("🧪", "Verifying green phase tests"),
+        ),
+        "syntax_recovery": (
+            syntax_recovery,
+            Activity("🛠️", "Fixing syntax error"),
+        ),
+        HUMAN_BLOCKER_GATE: (
+            human_blocker_gate,
+            Activity("🚦", "Applying human decision"),
+        ),
+        "phase_refactor": (
+            phase_refactor,
+            Activity("✨", "Refactoring implementation"),
+        ),
+        "verify_refactor": (
+            verify_refactor,
+            Activity("🧪", "Verifying refactor tests"),
+        ),
+        "finalize": (
+            finalize,
+            Activity("🏁", "Completing task"),
+        ),
     }
-    for name, fn in nodes.items():
-        graph.add_node(name, logged_task_node(rt, name, fn))
+    for name, (fn, activity) in nodes.items():
+        graph.add_node(name, logged_task_node(rt, name, fn, activity))
 
     def by_route(state: TDDTaskState) -> str:
         return state.route

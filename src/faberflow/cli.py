@@ -48,6 +48,7 @@ from faberflow.persistence import (
     open_checkpointer,
     project_lock,
 )
+from faberflow.progress import LiveActivity, format_node, format_task
 from faberflow.prompts import PromptLibrary
 from faberflow.providers import EngineRegistry, ProviderError
 from faberflow.roadmap import (
@@ -462,7 +463,11 @@ def _drive(graphs: Graphs, session_id: str) -> None:
             apply_gate_decision(
                 graphs, session_id, GATE_DECISION_FIELD[node], decision
             )
-            with console.status(f"Running after {node}..."):
+            with LiveActivity(
+                console,
+                graphs.runtime,
+                f"Running after {format_node(node)}...",
+            ):
                 continue_master(graphs, session_id)
         elif node == GATE_BLOCKED_TASKS:
             if synced:
@@ -476,10 +481,14 @@ def _drive(graphs: Graphs, session_id: str) -> None:
                 )
                 return
             synced = True
-            with console.status("Synchronising task threads..."):
+            with LiveActivity(
+                console, graphs.runtime, "Synchronising task threads..."
+            ):
                 continue_master(graphs, session_id)
         else:
-            with console.status(f"Resuming at {node}..."):
+            with LiveActivity(
+                console, graphs.runtime, f"Resuming at {format_node(node)}..."
+            ):
                 continue_master(graphs, session_id)
 
 
@@ -491,7 +500,11 @@ def _resume_one(
     graphs: Graphs, choice: BlockedTask, decision: HumanDecision
 ) -> None:
     try:
-        with console.status(f"Running task {choice.task_id}..."):
+        with LiveActivity(
+            console,
+            graphs.runtime,
+            f"Running task {format_task(choice.task_id)}...",
+        ):
             snapshot = resume_task(graphs, choice, decision)
     except (
         Exception
@@ -605,8 +618,10 @@ def run(
                     raise SessionError(
                         "an objective is required to start a session"
                     )
-                with console.status(
-                    "Planning (context → analyst → architect)..."
+                with LiveActivity(
+                    console,
+                    graphs.runtime,
+                    "Planning (context → analyst → architect)...",
                 ):
                     start_master(graphs, session_id, objective)
             _drive(graphs, session_id)
@@ -1057,9 +1072,11 @@ def roadmap_run(
                     feature=feature.feature_id,
                     depends_on=feature.depends_on,
                 )
-                with console.status(
-                    f"Planning {feature.feature_id} "
-                    "(context → analyst → architect)..."
+                with LiveActivity(
+                    console,
+                    graphs.runtime,
+                    f"Planning {format_task(feature.feature_id)} "
+                    "(context → analyst → architect)...",
                 ):
                     start_master(
                         graphs,

@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+
+from faberflow.agents import AgentRun, LLMAgentSuite
+from faberflow.audit import Activity, AuditLog
+from faberflow.config import default_config
+from faberflow.paths import ProjectPaths
+from faberflow.progress import (
+    ActivityTracker,
+    LiveActivity,
+    format_node,
+    format_task,
+)
+from faberflow.prompts import PromptLibrary
+from faberflow.providers import AgentSpec
+from faberflow.state import (
+    AgentReport,
+    ArchitecturePlan,
+    ProjectContext,
+    Requirements,
+    SyntaxIssue,
+)
+from faberflow.tools import ALL_TOOLS, describe_tool_call
+from tests.conftest import add_task
+
+
+class _CapturingEngines:
+    def __init__(self) -> None:
+        self.specs: list[AgentSpec] = []
+
+    def for_agent(self, _agent: Any) -> _CapturingEngines:
+        return self
+
+    def run(
+        self,
+        spec: AgentSpec,
+        _instruction: str,
+        _config: Any,
+        schema: Any = None,
+    ) -> AgentRun[Any]:
+        self.specs.append(spec)
+        if schema is Requirements:
+            return AgentRun(output=Requirements(summary="ok"))
+        if schema is ArchitecturePlan:
+            return AgentRun(
+                output=ArchitecturePlan(
+                    overview="ok", tasks=[add_task("t-add", "add")]
+                )
+            )
+        return AgentRun(output=AgentReport(summary="ok"))
+
+
+def test_every_agent_and_tool_defines_activity_presentation(
+    project: ProjectPaths,
+) -> None:
+    cfg = default_config("python", "demo")
+    engines = _CapturingEngines()
+    suite = LLMAgentSuite(
+        engines,
+        PromptLibrary(project),
+        cfg.llm,
+        cfg.limits,
+    )
+    ctx = ProjectContext(language="python")
+    req = suite.business_analyst("obj", ctx)
+    plan = suite.software_architect("obj", ctx, req, "", {})
+    task = plan.tasks[0]
+    suite.phase_red(task, [], "", {})
+    suite.phase_green(task, [], {}, "", {})
+    suite.syntax_recovery(
+        task, SyntaxIssue(filepath="calc/add.py", message="err"), 1, 3, {}
+    )
+    suite.phase_refactor(task, {})
+    suite.reconciliation([task], "failed", {})
+    suite.technical_writer(plan, req, {})
+
+    assert len(engines.specs) == 8
+    for spec in engines.specs:
+        assert spec.activity.emoji and spec.activity.emoji != "🤖"
+        assert spec.activity.description
+
+    for tool_name in ALL_TOOLS:
+        desc = describe_tool_call(
+            tool_name, {"filepath": "src/a.py", "query": "x"}
+        )
+        assert desc and not desc.startswith("🛠️ Running ")
+
+
+def test_describe_tool_call_variants() -> None:
+    assert "📖" in describe_tool_call("read_file", {"filepath": "calc/add.py"})
+    assert "calc/add.py" in describe_tool_call(
+        "read_file", {"filepath": "calc/add.py"}
+    )
+    assert "🔍" in describe_tool_call("search_codebase", {"query": "def add"})
+    assert "'def add'" in describe_tool_call(
+        "search_codebase", {"query": "def add"}
+    )
+    assert "Searching codebase" in describe_tool_call("search_codebase", {})
+    assert "🔎" in describe_tool_call(
+        "inspect_ast_exports", {"filepath": "calc/add.py"}
+    )
+    assert "Calc.add in calc/add.py" in describe_tool_call(
+        "replace_ast_node",
+        {
+            "filepath": "calc/add.py",
+            "parent_class": "Calc",
+            "target_identifier": "add",
+        },
+    )
+    assert "Replacing AST node in calc/add.py" in describe_tool_call(
+        "replace_ast_node", {"filepath": "calc/add.py"}
+    )
+    assert "Replacing AST node" in describe_tool_call("replace_ast_node", {})
+    assert "Inserting into Calc in calc/add.py" in describe_tool_call(
+        "insert_ast_node",
+        {"filepath": "calc/add.py", "target_class": "Calc"},
+    )
+    assert "Inserting AST node in calc/add.py" in describe_tool_call(
+        "insert_ast_node", {"filepath": "calc/add.py"}
+    )
+    assert "Inserting AST node" in describe_tool_call("insert_ast_node", {})
+    assert "Updating __all__ in calc/add.py" in describe_tool_call(
+        "upsert_module_statement",
+        {"filepath": "calc/add.py", "variable_name": "__all__"},
+    )
+    assert "Updating statement in calc/add.py" in describe_tool_call(
+        "upsert_module_statement", {"filepath": "calc/add.py"}
+    )
+    assert "Updating module statement" in describe_tool_call(
+        "upsert_module_statement", {}
+    )
+    assert "📥" in describe_tool_call("add_import", {"filepath": "calc/add.py"})
+    assert "📝" in describe_tool_call(
+        "write_whole_file", {"filepath": "tests/test_add.py"}
+    )
+    assert "🛠️ Running custom" in describe_tool_call("custom")
+    long_path = "a/" * 40 + "file.py"
+    assert "…" in describe_tool_call("read_file", {"filepath": long_path})
+
+
+def test_activity_tracker_consumes_delegated_fields() -> None:
+    changes = 0
+
+    def on_change() -> None:
+        nonlocal changes
+        changes += 1
+
+    tracker = ActivityTracker(
+        f"Running after {format_node('gate_human_task_approval')}...",
+        on_change=on_change,
+    )
+    assert tracker.lines() == []
+
+    # Fallback when node_start has no Activity
+    tracker.handle_event(None, "node_start", {"node": "custom_node"})
+    assert "⚙️" in tracker.lines()[0]
+    assert "Running custom_node" in tracker.lines()[0]
+
+    # Agent start overrides emoji, description, and detail via Activity
+    tracker.handle_event(
+        None,
+        "agent_start",
+        {
+            "agent": "software_architect",
+            "activity": Activity(
+                "🏛️",
+                "Designing architecture & task plan",
+                "💭 Thinking…",
+            ),
+        },
+    )
+    line = tracker.lines()[0]
+    assert "🏛️" in line
+    assert "Designing architecture & task plan" in line
+    assert "💭 Thinking…" in line
+
+    tracker.handle_event(
+        None,
+        "tool_start",
+        {"activity": Activity(detail="📖 Reading README.md")},
+    )
+    assert "📖 Reading README.md" in tracker.lines()[0]
+
+    tracker.handle_event(
+        None,
+        "tool_call",
+        {"activity": Activity(detail="💭 Thinking…")},
+    )
+    assert "💭 Thinking…" in tracker.lines()[0]
+
+    tracker.handle_event(
+        None, "llm_turn", {"activity": Activity(detail="📦 Validating output…")}
+    )
+    assert "📦 Validating output…" in tracker.lines()[0]
+
+    tracker.handle_event(
+        None,
+        "operation_reused",
+        {"activity": Activity(detail="♻️ Reusing completed operation")},
+    )
+    assert "♻️ Reusing completed operation" in tracker.lines()[0]
+
+    tracker.handle_event(
+        None, "test_run", {"activity": Activity(detail="🧪 Tests: passed")}
+    )
+    assert "🧪 Tests: passed" in tracker.lines()[0]
+
+    # Unrelated node_end does not clear current node
+    tracker.handle_event(None, "node_end", {"node": "other"})
+    assert len(tracker.lines()) == 1
+
+    tracker.handle_event(None, "node_end", {"node": "custom_node"})
+    assert tracker.lines() == []
+    assert changes >= 7
+
+
+def test_activity_tracker_parallel_tasks() -> None:
+    tracker = ActivityTracker("Running...")
+    tracker.handle_event(
+        None,
+        "task_dispatch",
+        {
+            "task_id": "t-mul",
+            "activity": Activity("🚀", "Starting task worktree"),
+        },
+    )
+    tracker.handle_event(
+        None,
+        "task_dispatch",
+        {
+            "task_id": "t-add",
+            "activity": Activity("🚀", "Starting task worktree"),
+        },
+    )
+
+    lines = tracker.lines()
+    assert len(lines) == 2
+    assert format_task("t-add") in lines[0]
+    assert format_task("t-mul") in lines[1]
+    assert "🚀" in lines[0]
+
+    tracker.handle_event(
+        "t-add",
+        "node_start",
+        {
+            "node": "phase_red",
+            "activity": Activity("🔴", "Writing failing tests"),
+        },
+    )
+    tracker.handle_event(
+        "t-add",
+        "tool_start",
+        {"activity": Activity(detail="📝 Writing tests/test_add.py")},
+    )
+    tracker.handle_event(
+        "t-mul",
+        "node_start",
+        {
+            "node": "verify_green",
+            "activity": Activity("🧪", "Verifying green phase tests"),
+        },
+    )
+
+    lines = tracker.lines()
+    assert "🔴" in lines[0] and "phase_red" in lines[0]
+    assert "📝 Writing tests/test_add.py" in lines[0]
+    assert "🧪" in lines[1] and "verify_green" in lines[1]
+
+    # Finalize node_end clears the task line
+    tracker.handle_event(
+        "t-add",
+        "node_start",
+        {"node": "finalize", "activity": Activity("🏁", "Completing task")},
+    )
+    tracker.handle_event("t-add", "node_end", {"node": "finalize"})
+    assert len(tracker.lines()) == 1
+    assert "t-mul" in tracker.lines()[0]
+
+    # task_settled clears remaining task
+    tracker.handle_event(None, "task_settled", {"task_id": "t-mul"})
+    assert tracker.lines() == []
+
+
+def test_live_activity_binds_and_restores_runtime_sink(
+    tmp_path: Path,
+) -> None:
+    seen: list[tuple[str | None, str]] = []
+
+    def prev_sink(tid: str | None, ev: str, _f: dict[str, Any]) -> None:
+        seen.append((tid, ev))
+
+    class DummyRuntime:
+        on_event: Any = staticmethod(prev_sink)
+
+    rt = DummyRuntime()
+    previous = rt.on_event
+    sink = io.StringIO()
+    con = Console(file=sink, force_terminal=False, width=100)
+
+    with LiveActivity(
+        con, rt, f"Running after {format_node('gate_human_task_approval')}..."
+    ) as live:
+        log = AuditLog(tmp_path, rt.on_event)
+        log.master(
+            "node_start",
+            node="phase_setup",
+            activity=Activity("🧱", "Committing interface contract stubs"),
+        )
+        log.task(
+            "t-add",
+            "node_start",
+            node="phase_green",
+            activity=Activity("🟢", "Implementing solution"),
+        )
+        log.task(
+            "t-add",
+            "tool_start",
+            activity=Activity(detail="🔧 Replacing add in calc/add.py"),
+        )
+        active = live.tracker.lines()
+        assert len(active) == 1
+        assert "🟢" in active[0]
+        assert "🔧 Replacing add in calc/add.py" in active[0]
+
+    assert rt.on_event is previous
+    assert (None, "node_start") in seen
+    assert ("t-add", "tool_start") in seen

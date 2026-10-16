@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
@@ -24,8 +26,81 @@ POLICY_KEY = "access_policy"
 MAX_READ_BYTES = 256_000
 MAX_SEARCH_LINES = 200
 MAX_SEARCH_BYTES = 1024 * 1024
+MAX_ARG_CHARS = 48
 # Runtime state and local secrets are never exposed to agents.
 _UNREADABLE_DIRS = frozenset({".git", ".faberflow"})
+
+TOOL_EMOJI: dict[str, str] = {
+    "read_file": "📖",
+    "search_codebase": "🔍",
+    "inspect_ast_exports": "🔎",
+    "replace_ast_node": "🔧",
+    "insert_ast_node": "➕",
+    "upsert_module_statement": "✏️",
+    "add_import": "📥",
+    "write_whole_file": "📝",
+}
+
+
+def _clip(value: object, limit: int = MAX_ARG_CHARS) -> str:
+    text = str(value).replace("\n", " ").strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def describe_tool_call(
+    tool_name: str, args: Mapping[str, Any] | None = None
+) -> str:
+    """Format a concise emoji + summary of an agent tool invocation."""
+    params = args or {}
+    emoji = TOOL_EMOJI.get(tool_name, "🛠️")
+    filepath = _clip(params.get("filepath", ""))
+    match tool_name:
+        case "read_file" if filepath:
+            detail = f"Reading {filepath}"
+        case "search_codebase":
+            query = _clip(params.get("query", ""))
+            detail = (
+                f"Searching codebase ({query!r})"
+                if query
+                else "Searching codebase"
+            )
+        case "inspect_ast_exports" if filepath:
+            detail = f"Inspecting AST exports ({filepath})"
+        case "replace_ast_node":
+            target = _clip(params.get("target_identifier", ""))
+            parent = _clip(params.get("parent_class", ""))
+            symbol = f"{parent}.{target}" if parent and target else target
+            if symbol and filepath:
+                detail = f"Replacing {symbol} in {filepath}"
+            elif filepath:
+                detail = f"Replacing AST node in {filepath}"
+            else:
+                detail = "Replacing AST node"
+        case "insert_ast_node":
+            target_cls = _clip(params.get("target_class", ""))
+            if target_cls and filepath:
+                detail = f"Inserting into {target_cls} in {filepath}"
+            elif filepath:
+                detail = f"Inserting AST node in {filepath}"
+            else:
+                detail = "Inserting AST node"
+        case "upsert_module_statement":
+            var = _clip(params.get("variable_name", ""))
+            if var and filepath:
+                detail = f"Updating {var} in {filepath}"
+            elif filepath:
+                detail = f"Updating statement in {filepath}"
+            else:
+                detail = "Updating module statement"
+        case "add_import" if filepath:
+            detail = f"Adding import to {filepath}"
+        case "write_whole_file" if filepath:
+            detail = f"Writing {filepath}"
+        case _:
+            detail = f"Running {tool_name}"
+    return f"{emoji} {detail}"
 
 
 class PathSecurityError(PermissionError):

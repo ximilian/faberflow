@@ -17,7 +17,7 @@ from langgraph.types import Send
 
 from faberflow import __version__, git, operations
 from faberflow.agents import StructuredOutputError
-from faberflow.audit import AuditHook
+from faberflow.audit import Activity, AuditHook
 from faberflow.graph.runtime import (
     Runtime,
     agent_audit_hook,
@@ -476,7 +476,12 @@ def build_master_graph(
         )
         thread_id = task_thread_id(dispatch.session_id, task_id)
         config: RunnableConfig = thread_config(thread_id)
-        log.master("task_dispatch", task_id=task_id, thread_id=thread_id)
+        log.master(
+            "task_dispatch",
+            task_id=task_id,
+            thread_id=thread_id,
+            activity=Activity("🚀", "Starting task worktree"),
+        )
         try:
             snapshot = task_graph.get_state(config)
             if snapshot.values and snapshot.next == (HUMAN_BLOCKER_GATE,):
@@ -932,26 +937,77 @@ def build_master_graph(
 
     graph = StateGraph(MasterState)
     nodes = {
-        "context_resolver": context_resolver,
-        "business_analyst": business_analyst,
-        "software_architect": software_architect,
-        "phase_setup": phase_setup,
-        GATE_TASK_APPROVAL: gate_human_task_approval,
-        "task_barrier": task_barrier,
-        GATE_BLOCKED_TASKS: gate_blocked_tasks,
-        "prepare_reconciliation": prepare_reconciliation,
-        "task_fan_in": task_fan_in,
-        "structural_merge": structural_merge_node,
-        "run_unit_tests": run_unit_tests,
-        "reconciliation_agent": reconciliation_agent,
-        GATE_MERGE_CONFLICT: gate_human_merge_conflict,
-        GATE_INTEGRATION: gate_human_integration,
-        "technical_writer": technical_writer,
-        "final_verification": final_verification,
-        "finalize": finalize,
+        "context_resolver": (
+            context_resolver,
+            Activity("🧭", "Inspecting repository context"),
+        ),
+        "business_analyst": (
+            business_analyst,
+            Activity("📋", "Analyzing requirements"),
+        ),
+        "software_architect": (
+            software_architect,
+            Activity("🏛️", "Designing architecture & task plan"),
+        ),
+        "phase_setup": (
+            phase_setup,
+            Activity("🧱", "Committing interface contract stubs"),
+        ),
+        GATE_TASK_APPROVAL: (
+            gate_human_task_approval,
+            Activity("🚦", "Applying task approval"),
+        ),
+        "task_barrier": (
+            task_barrier,
+            Activity("🔄", "Synchronising task wave"),
+        ),
+        GATE_BLOCKED_TASKS: (
+            gate_blocked_tasks,
+            Activity("⏸️", "Checking blocked tasks"),
+        ),
+        "prepare_reconciliation": (
+            prepare_reconciliation,
+            Activity("📦", "Preparing integration worktree"),
+        ),
+        "task_fan_in": (
+            task_fan_in,
+            Activity("🔀", "Selecting next task to integrate"),
+        ),
+        "structural_merge": (
+            structural_merge_node,
+            Activity("🔀", "Merging task branch into integration"),
+        ),
+        "run_unit_tests": (
+            run_unit_tests,
+            Activity("🧪", "Running integration unit tests"),
+        ),
+        "reconciliation_agent": (
+            reconciliation_agent,
+            Activity("🩹", "Reconciling integration seams"),
+        ),
+        GATE_MERGE_CONFLICT: (
+            gate_human_merge_conflict,
+            Activity("🚦", "Applying conflict resolution"),
+        ),
+        GATE_INTEGRATION: (
+            gate_human_integration,
+            Activity("🚦", "Applying integration approval"),
+        ),
+        "technical_writer": (
+            technical_writer,
+            Activity("📚", "Updating architecture documentation"),
+        ),
+        "final_verification": (
+            final_verification,
+            Activity("✅", "Running final verification suite"),
+        ),
+        "finalize": (
+            finalize,
+            Activity("🏁", "Finalizing session"),
+        ),
     }
-    for name, fn in nodes.items():
-        graph.add_node(name, logged_master_node(rt, name, fn))
+    for name, (fn, activity) in nodes.items():
+        graph.add_node(name, logged_master_node(rt, name, fn, activity))
     graph.add_node("run_task", run_task)
 
     def by_route(state: MasterState) -> str:

@@ -12,7 +12,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ConfigDict, SecretStr
 
-from faberflow.audit import AuditHook
+from faberflow.audit import Activity, AuditHook
 
 if TYPE_CHECKING:
     from faberflow.agents.runner import AgentRun
@@ -27,6 +27,9 @@ class NoOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+_DEFAULT_AGENT_ACTIVITY = Activity("🤖")
+
+
 @dataclass(frozen=True)
 class AgentSpec:
     name: str
@@ -35,6 +38,7 @@ class AgentSpec:
     max_iterations: int
     window: int
     audit: AuditHook | None = None
+    activity: Activity = _DEFAULT_AGENT_ACTIVITY
 
 
 class AgentEngine(Protocol):

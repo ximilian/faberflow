@@ -29,7 +29,7 @@ from faberflow.agents.runner import (
     execute_tool_call,
     schema_errors,
 )
-from faberflow.audit import AuditHook
+from faberflow.audit import Activity, AuditHook
 from faberflow.providers.base import AgentSpec
 from faberflow.providers.schema import strict_schema
 
@@ -192,6 +192,12 @@ class CopilotEngine:
             "agent_start",
             {
                 "agent": spec.name,
+                "activity": Activity(
+                    emoji=spec.activity.emoji or "🤖",
+                    description=spec.activity.description
+                    or f"Running {spec.name}",
+                    detail="💭 Thinking…",
+                ),
                 "system_prompt": spec.system_prompt,
                 "instruction": instruction,
                 "tools": sorted(t.name for t in spec.tools),
@@ -261,6 +267,7 @@ class CopilotEngine:
             data = event.data
             if event.agent_id or not isinstance(data, AssistantMessageData):
                 return
+            has_calls = bool(data.tool_requests)
             audit(
                 "llm_turn",
                 {
@@ -269,6 +276,13 @@ class CopilotEngine:
                     "tool_calls": len(data.tool_requests or []),
                     "usage": {"output_tokens": data.output_tokens},
                     "model": data.model,
+                    **(
+                        {}
+                        if has_calls
+                        else {
+                            "activity": Activity(detail="📦 Validating output…")
+                        }
+                    ),
                 },
             )
             turn += 1

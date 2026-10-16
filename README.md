@@ -117,6 +117,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
 | `audit.py` | JSONL debug trail (`faberflow help logs`): one master file and one file per task |
+| `progress.py` | Live terminal activity display for active master nodes, parallel task threads and agent tools |
 | `roadmap.py` | Milestone roadmap schema (ordered features, explicit `depends_on`), validation and per-feature status |
 | `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt) |
 | `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol, guarded runs that detect repository changes |

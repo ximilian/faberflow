@@ -20,7 +20,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from faberflow import git
-from faberflow.audit import AuditHook
+from faberflow.audit import Activity, AuditHook
 
 JOURNAL_NAME = "faberflow-ops.json"
 
@@ -149,6 +149,7 @@ def run_once[T](
                 "operation": operation,
                 "attempt": previous.attempt,
                 "result": previous.result,
+                "activity": Activity(detail="♻️ Reusing completed operation"),
             },
         )
         return None, previous.result

@@ -10,6 +10,7 @@ import json
 import threading
 import uuid
 from collections.abc import Callable
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,27 @@ from faberflow.paths import validate_identifier
 from faberflow.state import utcnow
 
 AuditHook = Callable[[str, dict[str, Any]], None]
+ActivitySink = Callable[[str | None, str, dict[str, Any]], None]
+
+
+@dataclass(frozen=True)
+class Activity:
+    """User-facing status of a node, agent or sub-step."""
+
+    emoji: str = ""
+    description: str = ""
+    detail: str = ""
+
+    def with_detail(self, detail: str) -> Activity:
+        return replace(self, detail=detail)
+
+    def merge(self, update: Activity) -> Activity:
+        return Activity(
+            emoji=update.emoji or self.emoji,
+            description=update.description or self.description,
+            detail=update.detail if update.detail else self.detail,
+        )
+
 
 # One per process, so records of a crashed run and of its resumption differ.
 INVOCATION = uuid.uuid4().hex[:12]
@@ -30,6 +52,8 @@ _locks_guard = threading.Lock()
 def _encode(value: Any) -> Any:
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
     return str(value)
 
 
@@ -39,8 +63,11 @@ def _lock_for(path: Path) -> threading.Lock:
 
 
 class AuditLog:
-    def __init__(self, session_dir: Path) -> None:
+    def __init__(
+        self, session_dir: Path, on_event: ActivitySink | None = None
+    ) -> None:
         self.session_dir = session_dir
+        self._on_event = on_event
 
     @property
     def master_path(self) -> Path:
@@ -53,14 +80,23 @@ class AuditLog:
         )
 
     def master(self, event: str, **fields: Any) -> None:
-        self._append(self.master_path, event, fields)
+        self._append(self.master_path, None, event, fields)
 
     def task(self, task_id: str, event: str, **fields: Any) -> None:
         self._append(
-            self.task_path(task_id), event, {"task_id": task_id, **fields}
+            self.task_path(task_id),
+            task_id,
+            event,
+            {"task_id": task_id, **fields},
         )
 
-    def _append(self, path: Path, event: str, fields: dict[str, Any]) -> None:
+    def _append(
+        self,
+        path: Path,
+        task_id: str | None,
+        event: str,
+        fields: dict[str, Any],
+    ) -> None:
         record = {
             "ts": utcnow(),
             "invocation": INVOCATION,
@@ -72,3 +108,5 @@ class AuditLog:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
+        if self._on_event is not None:
+            self._on_event(task_id, event, fields)

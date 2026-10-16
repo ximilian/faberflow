@@ -25,13 +25,14 @@ from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
-from faberflow.audit import AuditHook
+from faberflow.audit import Activity, AuditHook
 from faberflow.sanitize import (
     RECEIPT_KEY,
     make_receipt,
     sanitize_tool_history,
     window_messages,
 )
+from faberflow.tools import describe_tool_call
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
 MAX_ERROR_CHARS = 300
@@ -191,6 +192,19 @@ def execute_tool_call(
 ) -> ToolMessage:
     """Run one tool call; failures are reported to the model, never raised."""
     name, args, call_id = call["name"], call.get("args", {}), call["id"]
+    audit(
+        "tool_start",
+        {
+            "tool": name,
+            "call_id": call_id,
+            "args": args,
+            "activity": Activity(
+                detail=describe_tool_call(
+                    name, args if isinstance(args, Mapping) else None
+                )
+            ),
+        },
+    )
     tool = tools.get(name)
     if tool is None:
         content, is_error = (
@@ -214,6 +228,7 @@ def execute_tool_call(
             "error": is_error,
             "output": content,
             "receipt": receipt,
+            "activity": Activity(detail="💭 Thinking…"),
         },
     )
     return ToolMessage(
@@ -238,6 +253,7 @@ class ToolCallingAgent:
         audit: AuditHook | None = None,
         structured_method: str | None = None,
         deadline_seconds: float | None = None,
+        activity: Activity | None = None,
     ) -> None:
         self.llm = llm
         self.name = name
@@ -248,6 +264,12 @@ class ToolCallingAgent:
         self.audit = audit or (lambda _event, _fields: None)
         self.structured_method = structured_method
         self.deadline_seconds = deadline_seconds
+        base = activity or Activity()
+        self.activity = Activity(
+            emoji=base.emoji or "🤖",
+            description=base.description or f"Running {name}",
+            detail=base.detail,
+        )
 
     def _invoke(
         self,
@@ -283,6 +305,7 @@ class ToolCallingAgent:
             "agent_start",
             {
                 "agent": self.name,
+                "activity": self.activity.with_detail("💭 Thinking…"),
                 "system_prompt": self.system_prompt,
                 "instruction": instruction,
                 "tools": sorted(self.tools),
@@ -307,6 +330,15 @@ class ToolCallingAgent:
                         "content": reply.content,
                         "tool_calls": calls,
                         **_reply_metadata(reply),
+                        **(
+                            {}
+                            if calls
+                            else {
+                                "activity": Activity(
+                                    detail="📦 Validating output…"
+                                )
+                            }
+                        ),
                     },
                 )
                 if not calls:
