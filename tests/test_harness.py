@@ -44,6 +44,21 @@ FAILED tests/test_add.py::test_add - assert 0 == 5
 """
 
 PY_NOT_IMPL = "FAILED tests/test_add.py::test_add - NotImplementedError\n1 failed in 0.01s\n"
+PY_NOT_IMPL_TRUNCATED = """FFFFFFFF                                                                 [100%]
+=================================== FAILURES ===================================
+_____________________ test_round_trip_preserves_field[0] _______________________
+
+    def test_round_trip_preserves_field():
+>       create_budget()
+E       NotImplementedError: epic_budgets.create_budget is not implemented
+
+tests/test_budget.py:10: NotImplementedError
+=========================== short test summary info ============================
+FAILED tests/test_budget.py::test_round_trip_preserves_field[0]
+FAILED tests/test_budget.py::test_upsert_inserts_unseen_key - Not...
+FAILED tests/test_budget.py::test_delete_removes_budget - NotImpl...
+3 failed in 0.01s
+"""
 PY_MIXED = (
     "FAILED t.py::a - assert 1 == 2\nFAILED t.py::b - TypeError: bad operand\n"
 )
@@ -60,6 +75,7 @@ UV_FAILURE = "error: Failed to spawn: `python`\n  Caused by: No such file\n"
         (5, "no tests ran", TestOutcome.NO_TESTS),
         (1, PY_ASSERT, TestOutcome.ASSERTION_FAILURE),
         (1, PY_NOT_IMPL, TestOutcome.NOT_IMPLEMENTED),
+        (1, PY_NOT_IMPL_TRUNCATED, TestOutcome.NOT_IMPLEMENTED),
         (1, PY_MIXED, TestOutcome.RUNTIME_ERROR),
         (2, PY_COLLECT, TestOutcome.COMPILATION_ERROR),
         (1, PY_COLLECT, TestOutcome.COMPILATION_ERROR),

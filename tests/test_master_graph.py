@@ -343,6 +343,25 @@ def test_invalid_plans_are_sent_back_to_the_architect(
     assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
 
 
+def test_unstubbed_new_modules_in_plan_are_sent_back_to_the_architect(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    original = fake_suite.software_architect
+
+    def unstubbed_architect(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        if len(fake_suite.calls) > 2:
+            return plan
+        return plan.model_copy(update={"contracts": []})
+
+    fake_suite.software_architect = unstubbed_architect  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    feedback = [c[1] for c in fake_suite.calls if c[0] == "software_architect"]
+    assert len(feedback) == 2 and "no InterfaceContract stub" in feedback[1]
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+
+
 def test_blocked_task_does_not_stop_siblings_and_resumes(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:

@@ -15,14 +15,20 @@ Hard rules (invalid plans are sent back to you):
   language's test-file naming, and never appear in `mutates_modules`.
 - Build, dependency and CI configuration (`pyproject.toml`, `go.mod`, hidden directories, ...) is
   human-owned: never list it in a task.
-- Every function, method, class or struct shared between tasks MUST appear in `contracts` with
+- Every function, method, class, struct or constant that a task's `PhaseRed` tests will import or
+  call—whether shared between tasks or belonging to a single task—MUST appear in `contracts` with
   compilable `stub_code` whose body only signals "not implemented"
   (Python: `raise NotImplementedError`; Go: `panic("not implemented")`), in a module that some
-  task owns. Use `Type.method` as `symbol` for methods.
+  task owns. In particular, every new module in `mutates_modules` that does not yet exist in the
+  repository (and is not created by an earlier `depends_on` task) MUST have at least one
+  `InterfaceContract` stub in `contracts`, because `PhaseRed` can only write `test_files` and runs
+  against the pre-stubbed tree. Use `Type.method` as `symbol` for methods.
 - Provide explicit `signatures` and `mock_behaviors` per task so tests can be written against stubs.
 - `depends_on` lists earlier tasks (by `task_id`, listed before the dependant) whose merged code a
-  task needs to run, not just to compile: the task starts only after they complete, from a tree
-  that contains their work. Tasks that only call each other through `contracts` stay independent
-  and run in parallel; do not add a dependency where a contract and a mock are enough.
+  task needs on disk to run (for example, a foundation/core task that creates shared modules/types
+  or a facade/`__init__.py` task that re-exports submodules created by other tasks): the task starts
+  only after they complete, from a tree that contains their work. Tasks that only call each other
+  through pre-stubbed `contracts` stay independent and run in parallel; do not add a dependency
+  where a contract and a mock are enough.
 - `task_id` values are short slugs (letters, digits, `-`, `_`).
 - Paths are repository-relative, using `/`.

@@ -10,8 +10,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from faberflow.drivers import LanguageDriver
-from faberflow.state import ArchitecturePlan
+from faberflow.drivers import ASTParseError, LanguageDriver
+from faberflow.state import ArchitecturePlan, InterfaceContract, TechnicalTask
 
 # Build, dependency and test-runner configuration stays human-owned.
 PROTECTED_NAMES = frozenset(
@@ -69,11 +69,53 @@ class AccessPolicy:
         return cls(role, docs=True)
 
 
-def plan_errors(plan: ArchitecturePlan, driver: LanguageDriver) -> list[str]:
+def _transitive_dependencies(
+    task_id: str, by_id: dict[str, TechnicalTask]
+) -> set[str]:
+    seen: set[str] = set()
+    stack = list(by_id[task_id].depends_on) if task_id in by_id else []
+    while stack:
+        dep = stack.pop()
+        if dep in seen or dep not in by_id:
+            continue
+        seen.add(dep)
+        stack.extend(by_id[dep].depends_on)
+    return seen
+
+
+def _check_contract_stub(
+    contract: InterfaceContract, driver: LanguageDriver
+) -> str | None:
+    code = contract.stub_code.strip()
+    if not code:
+        return f"contract {contract.symbol}: stub_code is empty"
+    source = (
+        f"package stub\n\n{code}\n"
+        if driver.name == "go" and not code.startswith("package ")
+        else f"{code}\n"
+    )
+    try:
+        driver.check_syntax(source, contract.module_path)
+    except ASTParseError as exc:
+        return (
+            f"contract {contract.symbol} ({contract.module_path}): "
+            f"invalid stub_code syntax: {exc.message}"
+        )
+    return None
+
+
+def plan_errors(
+    plan: ArchitecturePlan,
+    driver: LanguageDriver,
+    existing_files: Iterable[str] | None = None,
+) -> list[str]:
     """Ownership problems the scheduler and write policy cannot recover."""
     errors: list[str] = []
     earlier: set[str] = set()
     known = {t.task_id for t in plan.tasks}
+    by_id = {t.task_id: t for t in plan.tasks}
+    contract_modules = {c.module_path for c in plan.contracts}
+    existing = set(existing_files) if existing_files is not None else None
     for task in plan.tasks:
         for dep in task.depends_on:
             if dep == task.task_id:
@@ -104,6 +146,28 @@ def plan_errors(plan: ArchitecturePlan, driver: LanguageDriver) -> list[str]:
         for rel in (*task.mutates_modules, *task.test_files):
             if is_protected(rel):
                 errors.append(f"{task.task_id}: {rel} is human-owned")
+        if existing is not None:
+            dep_modules = {
+                m
+                for dep_id in _transitive_dependencies(task.task_id, by_id)
+                for m in by_id[dep_id].mutates_modules
+            }
+            for rel in task.mutates_modules:
+                if (
+                    driver.handles(rel)
+                    and not driver.is_test_file(rel)
+                    and not is_protected(rel)
+                    and rel not in existing
+                    and rel not in contract_modules
+                    and rel not in dep_modules
+                ):
+                    errors.append(
+                        f"{task.task_id}: new module {rel} has no "
+                        "InterfaceContract stub in `contracts` (PhaseRed "
+                        "cannot create production files; add a contract stub "
+                        f"for {rel} or list the task that creates it in "
+                        "`depends_on`)"
+                    )
     owned = {m for t in plan.tasks for m in t.mutates_modules}
     for contract in plan.contracts:
         if contract.module_path not in owned:
@@ -113,4 +177,8 @@ def plan_errors(plan: ArchitecturePlan, driver: LanguageDriver) -> list[str]:
             )
         if is_protected(contract.module_path):
             errors.append(f"contract {contract.symbol}: path is human-owned")
+        if driver.handles(contract.module_path):
+            stub_err = _check_contract_stub(contract, driver)
+            if stub_err is not None:
+                errors.append(stub_err)
     return errors

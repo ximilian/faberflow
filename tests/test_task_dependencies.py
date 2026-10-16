@@ -143,6 +143,61 @@ def test_plan_rejects_bad_dependencies(
     assert any(message in e for e in errors), errors
 
 
+def test_plan_requires_contracts_for_new_modules_unless_dependency_creates_them(
+    runtime: Runtime,
+) -> None:
+    plan = ArchitecturePlan(
+        overview="o",
+        contracts=[],
+        tasks=[
+            add_task("t-add", "add", registry=False),
+            add_task("t-mul", "mul", registry=False),
+        ],
+    )
+    errors = plan_errors(
+        plan, runtime.driver, existing_files=["calc/__init__.py"]
+    )
+    assert any("t-add: new module calc/add.py" in e for e in errors)
+    assert any("t-mul: new module calc/mul.py" in e for e in errors)
+
+    # An existing module or a module created by a depends_on task needs no
+    # contract on the dependant task.
+    valid = ArchitecturePlan(
+        overview="o",
+        contracts=[contract("add")],
+        tasks=[
+            add_task("t-add", "add", registry=False),
+            add_task("t-mul", "mul", registry=True).model_copy(
+                update={
+                    "mutates_modules": ["calc/add.py", "calc/registry.py"],
+                    "depends_on": ["t-add"],
+                }
+            ),
+        ],
+    )
+    assert (
+        plan_errors(
+            valid,
+            runtime.driver,
+            existing_files=["calc/__init__.py", "calc/registry.py"],
+        )
+        == []
+    )
+
+
+def test_plan_rejects_invalid_contract_stub_syntax(runtime: Runtime) -> None:
+    bad_contract = contract("add").model_copy(
+        update={"stub_code": "def add(a: int, b: int) ->\n"}
+    )
+    plan = ArchitecturePlan(
+        overview="o",
+        contracts=[bad_contract],
+        tasks=[add_task("t-add", "add", registry=False)],
+    )
+    errors = plan_errors(plan, runtime.driver, existing_files=[])
+    assert any("invalid stub_code syntax" in e for e in errors), errors
+
+
 # ------------------------------------------------------------ scheduling
 
 

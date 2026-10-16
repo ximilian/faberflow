@@ -36,6 +36,7 @@ from faberflow.tools import describe_tool_call
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
 MAX_ERROR_CHARS = 300
+STRUCTURED_OUTPUT_ATTEMPTS = 2
 
 
 class StructuredOutputError(ValueError):
@@ -376,20 +377,55 @@ class ToolCallingAgent:
                 },
             )
         elif output_schema is not None:
-            structured = (
-                self.llm.with_structured_output(
-                    output_schema, method=self.structured_method
-                )
-                if self.structured_method
-                else self.llm.with_structured_output(output_schema)
+            output = self._invoke_structured(output_schema, messages, config)
+        self.audit(
+            "agent_end", {"agent": self.name, "tool_errors": len(tool_errors)}
+        )
+        return AgentRun(
+            output=output,
+            messages=sanitize_tool_history(messages),
+            tool_errors=tool_errors,
+        )
+
+    def _invoke_structured[T: BaseModel](
+        self,
+        output_schema: type[T],
+        messages: list[AnyMessage],
+        config: RunnableConfig,
+    ) -> T:
+        structured = (
+            self.llm.with_structured_output(
+                output_schema, method=self.structured_method
             )
-            final_prompt = HumanMessage(
-                f"Produce the final `{output_schema.__name__}` result "
-                "for this work as structured output."
+            if self.structured_method
+            else self.llm.with_structured_output(output_schema)
+        )
+        base_prompt = (
+            f"Produce the final `{output_schema.__name__}` result "
+            "for this work as structured output."
+        )
+        last_exc: Exception | None = None
+        last_sent = 0
+        for attempt in range(STRUCTURED_OUTPUT_ATTEMPTS):
+            reason = (
+                "; ".join(schema_errors(last_exc))
+                if last_exc
+                else "empty response"
+            )
+            prompt = (
+                base_prompt
+                if attempt == 0
+                else (
+                    f"{base_prompt} Your previous response could not be "
+                    f"validated ({reason}). "
+                    f"Respond with a valid `{output_schema.__name__}` object."
+                )
             )
             context = window_messages(
-                sanitize_tool_history([*messages, final_prompt]), self.window
+                sanitize_tool_history([*messages, HumanMessage(prompt)]),
+                self.window,
             )
+            last_sent = len(context)
             try:
                 result = self._invoke(
                     structured, _drop_dangling_tool_calls(context), config
@@ -400,36 +436,32 @@ class ToolCallingAgent:
                     else output_schema.model_validate(result)
                 )
             except (ValidationError, OutputParserException) as exc:
-                self.audit(
-                    "structured_output",
-                    {
-                        "schema": output_schema.__name__,
-                        "source": "structured_call",
-                        "messages_sent": len(context),
-                        "errors": schema_errors(exc),
-                        "detail": _rejection_detail(exc),
-                    },
-                )
-                raise StructuredOutputError(
-                    output_schema.__name__, schema_errors(exc)
-                ) from exc
+                last_exc = exc
+                continue
             self.audit(
                 "structured_output",
                 {
                     "schema": output_schema.__name__,
                     "source": "structured_call",
-                    "messages_sent": len(context),
+                    "messages_sent": last_sent,
                     "output": output,
                 },
             )
+            return output
+        assert last_exc is not None
         self.audit(
-            "agent_end", {"agent": self.name, "tool_errors": len(tool_errors)}
+            "structured_output",
+            {
+                "schema": output_schema.__name__,
+                "source": "structured_call",
+                "messages_sent": last_sent,
+                "errors": schema_errors(last_exc),
+                "detail": _rejection_detail(last_exc),
+            },
         )
-        return AgentRun(
-            output=output,
-            messages=sanitize_tool_history(messages),
-            tool_errors=tool_errors,
-        )
+        raise StructuredOutputError(
+            output_schema.__name__, schema_errors(last_exc)
+        ) from last_exc
 
 
 def _llm_config(config: RunnableConfig) -> RunnableConfig:

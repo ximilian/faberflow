@@ -38,6 +38,12 @@ def _classify_python_message(message: str) -> TestOutcome:
     return TestOutcome.RUNTIME_ERROR
 
 
+def _is_truncated_summary(message: str) -> bool:
+    return message.endswith(("...", "…")) and (
+        _classify_python_message(message) is TestOutcome.RUNTIME_ERROR
+    )
+
+
 def _aggregate(outcomes: list[TestOutcome]) -> TestOutcome:
     for candidate in (
         TestOutcome.COMPILATION_ERROR,
@@ -71,11 +77,21 @@ class PythonTestProfile(TestProfile):
         if exit_code in (2, 3, 4) or _PY_COLLECTION.search(output):
             return TestOutcome.COMPILATION_ERROR
         summaries = _PY_SUMMARY.findall(output)
-        messages = [
-            msg for _, _, msg in summaries if msg
-        ] or _PY_E_LINE.findall(output)
+        summary_msgs = [
+            msg.strip()
+            for _, _, msg in summaries
+            if msg and not _is_truncated_summary(msg.strip())
+        ]
+        incomplete = any(
+            not msg or _is_truncated_summary(msg.strip())
+            for _, _, msg in summaries
+        )
+        e_msgs = (
+            [m.strip() for m in _PY_E_LINE.findall(output)]
+            if not summary_msgs or incomplete
+            else []
+        )
+        messages = summary_msgs + e_msgs
         if not messages:
             return TestOutcome.RUNTIME_ERROR
-        return _aggregate(
-            [_classify_python_message(m.strip()) for m in messages]
-        )
+        return _aggregate([_classify_python_message(m) for m in messages])

@@ -56,11 +56,16 @@ class ScriptedChatModel(BaseChatModel):
     ) -> RunnableLambda:  # type: ignore[override]
         def produce(messages: Any) -> Any:
             self.seen.append(list(messages))
-            if isinstance(self.structured, BaseException):
-                raise self.structured
-            if isinstance(self.structured, dict) and schema in self.structured:
-                return self.structured[schema]
-            return self.structured
+            item = (
+                self.structured.pop(0)
+                if isinstance(self.structured, list)
+                else self.structured
+            )
+            if isinstance(item, BaseException):
+                raise item
+            if isinstance(item, dict) and schema in item:
+                return item[schema]
+            return item
 
         return RunnableLambda(produce)
 
@@ -263,6 +268,29 @@ def test_rejected_structured_output_is_traced_with_the_raw_input() -> None:
     assert any("summary" in e for e in rejected["errors"])
     assert "x" * 100 in str(rejected["detail"])  # unlike the feedback errors
     assert "output" not in rejected
+
+
+def test_structured_output_retries_once_when_first_attempt_returns_none() -> (
+    None
+):
+    model = ScriptedChatModel(
+        responses=[],
+        structured=[None, AgentReport(summary="recovered on retry")],
+    )
+    agent = ToolCallingAgent(
+        model,
+        name="phase_red",
+        system_prompt="s",
+        tools=[],
+        max_iterations=3,
+        window=4,
+    )
+    run = agent.run("q", {}, AgentReport)
+    assert run.output == AgentReport(summary="recovered on retry")
+    assert len(model.seen) == 2
+    assert (
+        "previous response could not be validated" in model.seen[1][-1].content
+    )
 
 
 @pytest.mark.parametrize(

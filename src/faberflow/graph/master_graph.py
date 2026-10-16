@@ -301,7 +301,7 @@ def build_master_graph(
                 )
             except StructuredOutputError as exc:
                 return {"errors": exc.errors}
-            errors = plan_errors(plan, rt.driver)
+            errors = plan_errors(plan, rt.driver, context.file_tree)
             if errors:
                 return {"errors": errors}
             return {"plan": plan.model_dump(mode="json")}
