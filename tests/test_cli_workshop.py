@@ -17,6 +17,7 @@ from faberflow import (
     _base_version,
     _resolve_version,
     cli,
+    format_version,
 )
 from faberflow.cli import app
 from faberflow.config import load_config
@@ -336,7 +337,7 @@ def test_bootstrap_installs_a_source_checkout_as_a_wheel(
         "bash -lc 'faberflow version'"
     ]
     assert any(
-        f"faberflow {__version__} is available in the sandbox" in m
+        f"faberflow {format_version()} is available in the sandbox" in m
         for m in messages
     )
 
@@ -376,7 +377,12 @@ def test_version_command_includes_commit_hash(
     monkeypatch.setattr(
         cli,
         "console",
-        Console(file=sink, force_terminal=True, color_system="standard"),
+        Console(
+            file=sink,
+            force_terminal=True,
+            color_system="standard",
+            highlight=False,
+        ),
     )
     result = runner.invoke(app, ["version"])
     assert result.exit_code == 0, result.output
@@ -463,7 +469,7 @@ def test_install_only_touches_the_installed_faberflow(
     assert not client.sandbox_commands("apt-get")
     assert client.sandbox_commands("uv tool install")
     assert any(
-        f"faberflow {__version__} is available in the sandbox" in m
+        f"faberflow {format_version()} is available in the sandbox" in m
         for m in messages
     )
 

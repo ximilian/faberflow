@@ -33,3 +33,8 @@ def _resolve_version() -> str:
 
 
 __version__ = _resolve_version()
+
+
+def format_version(value: str = __version__) -> str:
+    """Rich-formatted version string."""
+    return f"[bold green]{value}[/]"

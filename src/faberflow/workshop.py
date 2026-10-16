@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from faberflow import COMMIT_METADATA_FILE, __version__
+from faberflow import COMMIT_METADATA_FILE, __version__, format_version
 from faberflow.config import FaberflowConfig
 from faberflow.git import describe_revision
 from faberflow.paths import ProjectPaths
@@ -256,7 +256,10 @@ def install_faberflow(
     )
     # A login shell is what `workshop shell` opens.
     version = client.exec(name, "bash -lc 'faberflow version'").strip()
-    report(f"faberflow {version} is available in the sandbox ({origin})")
+    report(
+        f"faberflow {format_version(version)} is available in the sandbox "
+        f"({origin})"
+    )
 
 
 def bootstrap(

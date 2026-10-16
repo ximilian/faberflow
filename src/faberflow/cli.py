@@ -16,7 +16,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from faberflow import __version__
+from faberflow import format_version
 from faberflow.agents import LLMAgentSuite
 from faberflow.config import ConfigError, load_config
 from faberflow.docs import render_document
@@ -102,7 +102,7 @@ app = typer.Typer(
         "`faberflow help workflow` for a step-by-step runbook."
     ),
 )
-console = Console()
+console = Console(highlight=False)
 
 _EXPECTED_ERRORS = (
     ConfigError,
@@ -860,7 +860,7 @@ def reset(
 @app.command()
 def version() -> None:
     """\\[any] Print the Faberflow version."""
-    console.print(f"[bold green]{__version__}[/]", highlight=False)
+    console.print(format_version())
 
 
 def _find_command(root: Any, words: list[str]) -> Any | None:
