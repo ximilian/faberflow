@@ -26,6 +26,7 @@ from faberflow.workshop import (
     bootstrap,
     build_wheel,
     find_source_checkout,
+    install_into_sandbox,
     preflight_orphan_check,
     project_state_slug,
 )
@@ -368,6 +369,37 @@ def test_bootstrap_requires_workshop(project: ProjectPaths) -> None:
 
     with pytest.raises(WorkshopError, match="not installed"):
         bootstrap(project, load_config(project), print, Missing(project.root))
+
+
+def test_install_requires_a_running_sandbox(project: ProjectPaths) -> None:
+    client = FakeWorkshop(project.root)
+    with pytest.raises(WorkshopError, match=r"not running.*bootstrap"):
+        install_into_sandbox(
+            project, load_config(project), print, client, fake_builder
+        )
+    assert [c[0] for c in client.commands] == ["info"]
+
+
+def test_install_only_touches_the_installed_faberflow(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "faberflow.workshop.find_source_checkout",
+        lambda: tmp_path / "faberflow-src",
+    )
+    client = FakeWorkshop(project.root, status="Ready")
+    messages: list[str] = []
+    install_into_sandbox(
+        project, load_config(project), messages.append, client, fake_builder
+    )
+    verbs = {c[0] for c in client.commands}
+    assert verbs <= {"info", "exec"}
+    assert not client.sandbox_commands("apt-get")
+    assert client.sandbox_commands("uv tool install")
+    assert any(
+        f"faberflow {__version__} is available in the sandbox" in m
+        for m in messages
+    )
 
 
 def test_state_slug_separates_same_named_projects(tmp_path: Path) -> None:

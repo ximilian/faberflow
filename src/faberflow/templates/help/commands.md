@@ -2,7 +2,7 @@
 
 `faberflow --help` and `faberflow <command> --help` print the same options. Commands marked *host*
 run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mutating commands
-(`run`, `gc`, `reset-worktree`, `roadmap run`) take the project lock; a second one fails with a
+(`run`, `gc`, `reset`, `reset-worktree`, `roadmap run`) take the project lock; a second one fails with a
 "project busy" error.
 
 `--session/-s <id>` is shared by several commands: a session id (letters, digits, `-`, `_`; at most
@@ -14,6 +14,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `--name <name>` | directory name | Project name for the config and README |
 | | `--force` | off | Overwrite existing Faberflow files (config, style guide, prompts, docs, README); `.gitignore` entries are added either way |
 | `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, install Faberflow in the sandbox (`faberflow help environment`), report orphaned worktrees. Safe to repeat; re-run it to push a newer Faberflow into the sandbox |
+| `install` (host) | none | | Install this Faberflow build into a running sandbox only; no launch, mounts, apt or state linking. Fails if the sandbox is not running (run `bootstrap` first) |
 | `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
 | | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
 | | `--resume` | off | List blocked task threads and resume / retry / abort one; with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |
@@ -25,6 +26,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch and thread are wiped |
 | | `-s, --session <id>` | last session | Session the task belongs to |
 | | `-y, --yes` | off | Skip the confirmation prompt |
+| `reset` (sandbox) | `-y, --yes` | off | Erase all sessions: worktrees, their `faberflow/*` branches, `state.db` (with WAL/SHM), logs and the session pointer, so the next `run` starts fresh. Keeps config, roadmap, prompts, the base branch and the `state.db` link. Asks for confirmation unless `--yes` |
 | `version` (any) | none | | Print the version |
 | `help` (any) | `[topic or command...]` | overview | Show this guide; a topic name shows that topic, a command name shows its `--help`. Topics win over command names (`help roadmap` is the topic; use `roadmap --help` for the group) |
 | `roadmap init` (any) | `[file]` | `.faberflow/roadmap.yaml` | Where to write the template |

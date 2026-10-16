@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,7 @@ from faberflow.graph import (
     thread_config,
 )
 from faberflow.paths import (
+    ProjectPaths,
     parse_task_thread_id,
     task_branch,
     task_thread_id,
@@ -34,7 +36,7 @@ from faberflow.state import (
     TaskRecovery,
     TaskStatus,
 )
-from faberflow.worktree import WorktreeDir
+from faberflow.worktree import WorktreeDir, WorktreeManager
 
 
 class SessionError(RuntimeError):
@@ -347,3 +349,86 @@ def reset_task_worktree(
     rt.worktrees.remove(worktree, delete_branch=branch)
     saver.delete_thread(task_thread_id(session_id, task_id))
     rt.halts.clear(session_id, task_id)
+
+
+# ----------------------------------------------------------------- reset
+
+
+@dataclass(frozen=True)
+class ResetPlan:
+    worktrees: list[WorktreeDir]
+    branches: list[str]
+    state_files: list[Path]
+    logs: bool
+    session_pointer: bool
+
+    @property
+    def empty(self) -> bool:
+        return not (
+            self.worktrees
+            or self.branches
+            or self.state_files
+            or self.logs
+            or self.session_pointer
+        )
+
+
+def require_sandbox_state(paths: ProjectPaths) -> None:
+    """`state.db` links into sandbox storage that only the sandbox reaches."""
+    link = paths.state_db
+    if link.is_symlink() and not link.resolve().parent.is_dir():
+        raise SessionError(
+            "state.db points to sandbox-local storage that is not reachable "
+            "here; run this inside the workshop sandbox"
+        )
+
+
+def reset_plan(
+    paths: ProjectPaths, branch_prefix: str, base_branch: str
+) -> ResetPlan:
+    """Everything a project reset would erase; the base branch is excluded."""
+    db = paths.state_db.resolve()
+    refs = git.run_git(
+        paths.root,
+        "for-each-ref",
+        "--format=%(refname)",
+        f"refs/heads/{branch_prefix}/",
+    )
+    branches = [ref.removeprefix("refs/heads/") for ref in refs.splitlines()]
+    return ResetPlan(
+        worktrees=WorktreeManager(paths).list_dirs(),
+        branches=[name for name in branches if name != base_branch],
+        state_files=[
+            path
+            for path in (
+                db,
+                db.with_name(db.name + "-wal"),
+                db.with_name(db.name + "-shm"),
+            )
+            if path.exists()
+        ],
+        logs=paths.logs_dir.exists(),
+        session_pointer=paths.session_file.exists(),
+    )
+
+
+def reset_project(paths: ProjectPaths, plan: ResetPlan) -> None:
+    """Erase all sessions so the next run starts as on a fresh project.
+
+    The caller holds the project lock. The config, roadmap, vendored wheel and
+    the `state.db` link itself are kept.
+    """
+    manager = WorktreeManager(paths)
+    for wt in plan.worktrees:
+        manager.remove(wt.path)
+    manager.prune()
+    if paths.worktrees_dir.exists():
+        shutil.rmtree(paths.worktrees_dir)
+    for branch in plan.branches:
+        git.run_git(paths.root, "branch", "-D", branch)
+    if paths.logs_dir.exists():
+        shutil.rmtree(paths.logs_dir)
+    paths.session_file.unlink(missing_ok=True)
+    for path in plan.state_files:
+        path.unlink(missing_ok=True)
+    manager.prune()

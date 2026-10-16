@@ -300,3 +300,26 @@ def bootstrap(
                 f".git/worktrees/{meta}"
             )
         report("run `faberflow gc` inside the sandbox to clean up")
+
+
+def install_into_sandbox(
+    paths: ProjectPaths,
+    config: FaberflowConfig,
+    report: Reporter,
+    client: WorkshopClient | None = None,
+    builder: WheelBuilder = build_wheel,
+) -> None:
+    """Install Faberflow into a running sandbox; nothing else is changed."""
+    client = client or WorkshopClient(paths.root)
+    name = config.sandbox.name
+    if not client.available():
+        raise WorkshopError(
+            "the `workshop` CLI is not installed (snap install workshop)"
+        )
+    status = client.status(name)
+    if status is None or status.lower() not in ("ready", "waiting"):
+        raise WorkshopError(
+            f"workshop {name!r} is not running ({status or 'missing'}); "
+            "run `faberflow bootstrap` first"
+        )
+    install_faberflow(paths, config, client, report, builder)

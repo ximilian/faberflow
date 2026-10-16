@@ -74,6 +74,9 @@ from faberflow.session import (
     list_blocked_tasks,
     master_snapshot,
     purge_orphans,
+    require_sandbox_state,
+    reset_plan,
+    reset_project,
     reset_task_worktree,
     resume_task,
     roadmap_progress,
@@ -86,7 +89,7 @@ from faberflow.state import (
     TaskStatus,
     TDDTaskState,
 )
-from faberflow.workshop import WorkshopError
+from faberflow.workshop import WorkshopError, install_into_sandbox
 from faberflow.workshop import bootstrap as run_bootstrap
 from faberflow.worktree import WorktreeSafetyError
 
@@ -246,6 +249,17 @@ def bootstrap() -> None:
             "[bold]faberflow roadmap init[/] (lorem ipsum template at "
             f"{paths.roadmap_file.relative_to(paths.root)}), edit it, then "
             "[bold]faberflow roadmap check[/]."
+        )
+
+
+@app.command(epilog="Next: workshop shell <sandbox.name>, then faberflow run.")
+def install() -> None:
+    """\\[host] Install this Faberflow build into the running sandbox only."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        config = load_config(paths)
+        install_into_sandbox(
+            paths, config, lambda msg: console.print(f"• {msg}")
         )
 
 
@@ -788,6 +802,56 @@ def reset_worktree(
             f"Task {task_id} reset. "
             "Run [bold]faberflow run[/] to re-dispatch it."
         )
+
+
+@app.command(
+    epilog=(
+        "Keeps config, roadmap and the base branch. "
+        'Next: faberflow run -s <id> -o "<objective>".'
+    )
+)
+def reset(
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Skip confirmation.")
+    ] = False,
+) -> None:
+    """\\[sandbox] Erase all sessions: worktrees, branches, state, logs."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        config = load_config(paths)
+        require_sandbox_state(paths)
+        with project_lock(paths.state_db):
+            plan = reset_plan(
+                paths, config.git.branch_prefix, config.git.base_branch
+            )
+            if plan.empty:
+                console.print("Nothing to reset.")
+                return
+            table = Table(title="Faberflow state to erase")
+            table.add_column("Kind")
+            table.add_column("Items")
+            table.add_row("worktrees", str(len(plan.worktrees)))
+            table.add_row("branches", "\n".join(plan.branches) or "0")
+            table.add_row("state files", str(len(plan.state_files)))
+            table.add_row("logs", "yes" if plan.logs else "no")
+            table.add_row(
+                "session pointer", "yes" if plan.session_pointer else "no"
+            )
+            console.print(table)
+            if (
+                not yes
+                and not questionary.confirm(
+                    "Erase all Faberflow state in this project? "
+                    "Uncommitted worktree changes will be lost.",
+                    default=False,
+                ).ask()
+            ):
+                console.print("Aborted.")
+                return
+            reset_project(paths, plan)
+    console.print(
+        "Faberflow state erased. The next `faberflow run` starts fresh."
+    )
 
 
 @app.command()

@@ -22,9 +22,9 @@ faberflow run -s invoice-export -o "Export an invoice as CSV, one row per line i
 
 | Command | Purpose |
 | --- | --- |
-| `init`, `bootstrap` | Set up a project and its Workshop sandbox (host) |
+| `init`, `bootstrap`, `install` | Set up a project and its Workshop sandbox, or only reinstall Faberflow into it (host) |
 | `run`, `run --resume`, `status` | Run, unblock and inspect a session (sandbox) |
-| `docs`, `gc`, `reset-worktree` | Render docs, clean up and restart tasks (sandbox) |
+| `docs`, `gc`, `reset-worktree`, `reset` | Render docs, clean up, restart a task, or erase all sessions for a fresh start (sandbox) |
 | `roadmap init\|schema\|check\|status\|run` | Plan and run a milestone of features |
 | `help`, `version` | The user guide and the version |
 

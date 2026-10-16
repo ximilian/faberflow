@@ -12,6 +12,7 @@ integration branch that you merge yourself.
 | ------- | ----------------------------------- | --------------------------------------------------------- |
 | host    | `faberflow init`                    | Scaffold `.faberflow/` (config, style guide, prompts, docs) |
 | host    | `faberflow bootstrap`               | Create the Workshop, link sandbox-local state, install Faberflow in it |
+| host    | `faberflow install`                 | Reinstall this Faberflow build into the running sandbox only |
 | sandbox | `faberflow run -s <id> -o "<goal>"` | Plan, approve, run TDD, merge, verify                     |
 | sandbox | `faberflow status`                  | Active node, pending approvals, per-task table            |
 | sandbox | `faberflow run --resume`            | Unblock a paused task                                     |
