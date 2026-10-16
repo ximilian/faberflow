@@ -11,10 +11,17 @@ import typer.main
 from rich.console import Console
 from typer.testing import CliRunner
 
-from faberflow import __version__, cli
+from faberflow import (
+    COMMIT_METADATA_FILE,
+    __version__,
+    _base_version,
+    _resolve_version,
+    cli,
+)
 from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.docs import extract_mermaid, render_document
+from faberflow.git import describe_revision
 from faberflow.graph.runtime import HaltRegistry
 from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import ProjectPaths
@@ -23,6 +30,7 @@ from faberflow.state import MasterState, RecoveryKind, TaskRecord, TaskStatus
 from faberflow.workshop import (
     WorkshopClient,
     WorkshopError,
+    _stamp_wheel_commit,
     bootstrap,
     build_wheel,
     find_source_checkout,
@@ -355,6 +363,58 @@ def test_bootstrap_installs_a_release_when_not_a_checkout(
 
 def test_find_source_checkout_is_this_repository() -> None:
     assert find_source_checkout() == Path(__file__).resolve().parent.parent
+
+
+def test_version_command_includes_commit_hash(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head = git(git_repo, "rev-parse", "--short", "HEAD").strip()
+    commit = describe_revision(Path(__file__).resolve().parent.parent)
+    assert commit
+    assert __version__ == f"{_base_version}.{commit}"
+    result = runner.invoke(app, ["version"])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == __version__
+
+    assert describe_revision(git_repo) == head
+    (git_repo / "calc" / "registry.py").write_text(" dirty\n")
+    assert describe_revision(git_repo) == f"{head}-dirty"
+    assert describe_revision(git_repo.parent) == ""
+
+    class _Dist:
+        def __init__(self, text: str | None) -> None:
+            self._text = text
+
+        def read_text(self, name: str) -> str | None:
+            assert name == COMMIT_METADATA_FILE
+            return self._text
+
+    monkeypatch.setattr(
+        "faberflow.distribution", lambda _name: _Dist("abc1234\n")
+    )
+    assert _resolve_version() == f"{_base_version}.abc1234"
+
+    monkeypatch.setattr("faberflow.distribution", lambda _name: _Dist(None))
+    monkeypatch.setattr("faberflow.describe_revision", lambda _repo: "")
+    assert _resolve_version() == _base_version
+
+
+def test_stamp_wheel_commit_writes_dist_info_and_record(tmp_path: Path) -> None:
+    import zipfile
+
+    wheel = tmp_path / "faberflow-0.1.0-py3-none-any.whl"
+    dist_info = "faberflow-0.1.0.dist-info"
+    with zipfile.ZipFile(wheel, "w") as zf:
+        zf.writestr("faberflow/__init__.py", b"")
+        zf.writestr(f"{dist_info}/RECORD", b"faberflow/__init__.py,sha256=,0\n")
+    _stamp_wheel_commit(wheel, "deadbeef")
+    with zipfile.ZipFile(wheel, "r") as zf:
+        assert (
+            zf.read(f"{dist_info}/{COMMIT_METADATA_FILE}").decode()
+            == "deadbeef\n"
+        )
+        record = zf.read(f"{dist_info}/RECORD").decode()
+    assert f"{dist_info}/{COMMIT_METADATA_FILE},sha256=" in record
 
 
 def test_build_wheel_reports_failures(tmp_path: Path) -> None:

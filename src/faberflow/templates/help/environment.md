@@ -34,5 +34,6 @@ on `PATH`. Which build is installed depends on how the host Faberflow was instal
 
 The `copilot` extra is added when any agent in `llm` uses the `copilot` provider. The host needs
 `uv` to build the wheel; the sandbox needs network access for the index and for the dependencies.
-The wheel is rebuilt and reinstalled on every `bootstrap` (the version number does not change
-between development builds). Nothing is installed into your project's environment.
+The wheel is rebuilt and reinstalled on every `bootstrap` or `install` and stamped with the git
+commit hash (`faberflow version` prints `0.1.0.<hash>`). Nothing is installed into your project's
+environment.

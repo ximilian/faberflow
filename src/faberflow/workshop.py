@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import shlex
 import shutil
 import subprocess
 import tomllib
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-from faberflow import __version__
+from faberflow import COMMIT_METADATA_FILE, __version__
 from faberflow.config import FaberflowConfig
+from faberflow.git import describe_revision
 from faberflow.paths import ProjectPaths
 
 Reporter = Callable[[str], None]
@@ -177,6 +180,30 @@ def find_source_checkout() -> Path | None:
     return root if data.get("project", {}).get("name") == "faberflow" else None
 
 
+def _stamp_wheel_commit(wheel: Path, commit: str) -> None:
+    """Record `commit` in the wheel's `.dist-info/` for the sandbox."""
+    data = f"{commit}\n".encode()
+    digest = (
+        base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    tmp = wheel.with_suffix(".whl.tmp")
+    with (
+        zipfile.ZipFile(wheel, "r") as zin,
+        zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+    ):
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename.endswith(".dist-info/RECORD"):
+                dist_info = item.filename.split("/", 1)[0]
+                entry = f"{dist_info}/{COMMIT_METADATA_FILE}"
+                zout.writestr(entry, data)
+                raw += f"{entry},sha256={digest},{len(data)}\n".encode()
+            zout.writestr(item, raw)
+    tmp.replace(wheel)
+
+
 def build_wheel(source: Path, out_dir: Path) -> Path:
     """Build the single Faberflow wheel of `source` into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -195,6 +222,8 @@ def build_wheel(source: Path, out_dir: Path) -> Path:
     if proc.returncode != 0 or len(wheels) != 1:
         output = (proc.stderr or proc.stdout).strip()
         raise WorkshopError(f"uv build failed: {output}")
+    if commit := describe_revision(source):
+        _stamp_wheel_commit(wheels[0], commit)
     return wheels[0]
 
 

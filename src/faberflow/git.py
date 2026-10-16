@@ -57,6 +57,23 @@ def head_commit(cwd: Path) -> str:
     return run_git(cwd, "rev-parse", "HEAD").strip()
 
 
+def describe_revision(cwd: Path) -> str:
+    """Short commit hash of `cwd` (with `-dirty` if modified), or ''."""
+    if not (cwd / ".git").exists():
+        return ""
+    try:
+        return run_git(
+            cwd,
+            "describe",
+            "--always",
+            "--dirty",
+            "--exclude=*",
+            check=False,
+        ).strip()
+    except OSError:
+        return ""
+
+
 def resolve_commit(cwd: Path, ref: str) -> str:
     return run_git(cwd, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
 
