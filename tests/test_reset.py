@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from faberflow import operations
 from faberflow.cli import app
 from faberflow.config import load_config
 from faberflow.paths import ProjectPaths
@@ -26,6 +27,7 @@ def _seed_session(project: ProjectPaths) -> None:
     project.state_db.parent.mkdir(parents=True, exist_ok=True)
     project.state_db.write_bytes(b"db")
     (project.state_db.parent / "state.db-wal").write_bytes(b"wal")
+    operations.record(project.root, "s1:business_analyst:0", {"summary": "ok"})
     project.logs_dir.mkdir(parents=True, exist_ok=True)
     (project.logs_dir / "run.log").write_text("entry\n")
     project.write_current_session("s1")
@@ -57,6 +59,8 @@ def test_reset_erases_sessions_and_keeps_project_setup(
     assert not project.logs_dir.exists()
     assert not project.state_db.exists()
     assert not (project.state_db.parent / "state.db-wal").exists()
+    assert not operations.journal_path(project.root).exists()
+    assert operations.completed(project.root, "s1:business_analyst:0") is None
     assert not project.session_file.exists()
     assert "faberflow/s1/tasks/t1" not in _branches(project)
     assert config.git.base_branch in _branches(project)

@@ -12,7 +12,7 @@ from typing import Any
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import StateSnapshot
 
-from faberflow import git
+from faberflow import git, operations
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
     HUMAN_BLOCKER_GATE,
@@ -404,6 +404,7 @@ def reset_plan(
                 db,
                 db.with_name(db.name + "-wal"),
                 db.with_name(db.name + "-shm"),
+                operations.journal_path(paths.root),
             )
             if path.exists()
         ],

@@ -26,7 +26,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch and thread are wiped |
 | | `-s, --session <id>` | last session | Session the task belongs to |
 | | `-y, --yes` | off | Skip the confirmation prompt |
-| `reset` (sandbox) | `-y, --yes` | off | Erase all sessions: worktrees, their `faberflow/*` branches, `state.db` (with WAL/SHM), logs and the session pointer, so the next `run` starts fresh. Keeps config, roadmap, prompts, the base branch and the `state.db` link. Asks for confirmation unless `--yes` |
+| `reset` (sandbox) | `-y, --yes` | off | Erase all sessions: worktrees, their `faberflow/*` branches, `state.db` (with WAL/SHM), the operation journal, logs and the session pointer, so the next `run` starts fresh. Keeps config, roadmap, prompts, the base branch and the `state.db` link. Asks for confirmation unless `--yes` |
 | `version` (any) | none | | Print the version (with the git commit hash on development builds) |
 | `help` (any) | `[topic or command...]` | overview | Show this guide; a topic name shows that topic, a command name shows its `--help`. Topics win over command names (`help roadmap` is the topic; use `roadmap --help` for the group) |
 | `roadmap init` (any) | `[file]` | `.faberflow/roadmap.yaml` | Where to write the template |

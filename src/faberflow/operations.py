@@ -53,7 +53,7 @@ class Entry(BaseModel):
 _ENTRIES = TypeAdapter(dict[str, Entry])
 
 
-def _journal(worktree: Path) -> Path:
+def journal_path(worktree: Path) -> Path:
     git_dir = git.run_git(worktree, "rev-parse", "--absolute-git-dir").strip()
     return Path(git_dir) / JOURNAL_NAME
 
@@ -92,14 +92,14 @@ def _save(path: Path, entries: dict[str, Entry]) -> None:
 
 
 def _put(worktree: Path, operation: str, entry: Entry) -> None:
-    path = _journal(worktree)
+    path = journal_path(worktree)
     entries = _load(path)
     entries[operation] = entry
     _save(path, entries)
 
 
 def completed(worktree: Path, operation: str) -> dict[str, Any] | None:
-    entry = _load(_journal(worktree)).get(operation)
+    entry = _load(journal_path(worktree)).get(operation)
     return entry.result if entry and entry.state == "completed" else None
 
 
@@ -114,7 +114,7 @@ def authorize_retry(worktree: Path, operation: str, attempt: int) -> bool:
 
     Idempotent: a replayed or stale authorization changes nothing.
     """
-    path = _journal(worktree)
+    path = journal_path(worktree)
     entries = _load(path)
     entry = entries.get(operation)
     if entry is None or entry.state != "started" or entry.attempt != attempt:
@@ -140,7 +140,7 @@ def run_once[T](
     unless the agent is `read_only` (nothing to inspect).
     """
     emit = audit or (lambda _event, _fields: None)
-    previous = _load(_journal(worktree)).get(operation)
+    previous = _load(journal_path(worktree)).get(operation)
     if previous is not None and previous.state == "completed":
         assert previous.result is not None
         emit(
