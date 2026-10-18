@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from faberflow.agents import StructuredOutputError, ToolCallingAgent
 from faberflow.agents.runner import (
+    MAX_TOOL_CALLS_PER_TURN,
     LLMDeadlineError,
     _drop_dangling_tool_calls,
     invoke_with_deadline,
@@ -173,6 +174,122 @@ def test_written_file_content_reaches_the_trail(
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)), AgentReport)
     (call,) = [f for e, f in events if e == "tool_call"]
     assert call["args"]["content"] == "VALUE = 1\n"
+
+
+def test_duplicate_tool_calls_in_same_turn_are_deduplicated(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "test_a.py").write_text("VALUE = 1\n")
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "read_file",
+                        "args": {"filepath": "test_a.py"},
+                        "id": "r1",
+                    },
+                    {
+                        "name": "read_file",
+                        "args": {"filepath": "test_a.py"},
+                        "id": "r2",
+                    },
+                    {
+                        "name": "write_whole_file",
+                        "args": {
+                            "filepath": "test_a.py",
+                            "content": "VALUE = 2\n",
+                        },
+                        "id": "w1",
+                    },
+                    {
+                        "name": "read_file",
+                        "args": {"filepath": "test_a.py"},
+                        "id": "r3",
+                    },
+                ],
+            ),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_red",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_RED),
+        max_iterations=5,
+        window=12,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path, writable=("test_a.py",)), AgentReport)
+    # Only r1, w1, and r3 (after mutation cleared the turn cache) actually ran.
+    executed = [f["call_id"] for e, f in events if e == "tool_call"]
+    assert executed == ["r1", "w1", "r3"]
+    # The second LLM call saw all 4 tool_call_ids answered, with r2 deduplicated
+    # and r3 reflecting the updated file content.
+    second_turn_tools = [m for m in model.seen[1] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in second_turn_tools] == [
+        "r1",
+        "r2",
+        "w1",
+        "r3",
+    ]
+    assert "VALUE = 1" in second_turn_tools[0].content
+    assert (
+        "Duplicate tool call in the same turn" in second_turn_tools[1].content
+    )
+    assert "VALUE = 2" in second_turn_tools[3].content
+    assert not run.tool_errors
+
+
+def test_tool_calls_exceeding_per_turn_cap_are_rejected(
+    tmp_path: Path, tool_config_for
+) -> None:
+    total = MAX_TOOL_CALLS_PER_TURN + 3
+    for i in range(total):
+        (tmp_path / f"f{i}.py").write_text(f"X = {i}\n")
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "read_file",
+                        "args": {"filepath": f"f{i}.py"},
+                        "id": f"c{i}",
+                    }
+                    for i in range(total)
+                ],
+            ),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+        window=12,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path), AgentReport)
+    executed = [f["call_id"] for e, f in events if e == "tool_call"]
+    assert len(executed) == MAX_TOOL_CALLS_PER_TURN
+    assert len(run.tool_errors) == 3
+    assert all(
+        "too many tool calls in a single turn" in e for e in run.tool_errors
+    )
+    second_turn_tools = [m for m in model.seen[1] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in second_turn_tools] == [
+        f"c{i}" for i in range(total)
+    ]
+    assert all(
+        m.status == "error" for m in second_turn_tools[MAX_TOOL_CALLS_PER_TURN:]
+    )
 
 
 def test_agent_stops_at_max_iterations_and_cleans_dangling_calls(

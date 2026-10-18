@@ -35,8 +35,28 @@ from faberflow.sanitize import (
 from faberflow.tools import describe_tool_call
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
+# Cap and deduplicate tool calls inside a single AIMessage turn:
+# 1. Models can enter token-repetition loops inside `tool_calls` and emit
+#    thousands of duplicate `read_file` calls in one response.
+# 2. `sanitize_tool_history` keeps the current turn expanded and
+#    `window_messages` never orphans ToolMessages from their AIMessage, so an
+#    unbounded batch of tool calls in one turn bypasses `message_window` and
+#    overflows the provider's context limit on the next turn.
+# 3. Chat-completions APIs require every `tool_call["id"]` in `AIMessage` to
+#    have a matching `ToolMessage`, so duplicate or excess calls must receive
+#    short synthetic `ToolMessage`s rather than being silently dropped.
+MAX_TOOL_CALLS_PER_TURN = 16
 MAX_ERROR_CHARS = 300
 STRUCTURED_OUTPUT_ATTEMPTS = 2
+_MUTATING_TOOLS = frozenset(
+    {
+        "replace_ast_node",
+        "insert_ast_node",
+        "upsert_module_statement",
+        "add_import",
+        "write_whole_file",
+    }
+)
 
 
 class StructuredOutputError(ValueError):
@@ -241,6 +261,39 @@ def execute_tool_call(
     )
 
 
+def _tool_call_key(call: ToolCall) -> tuple[str, str]:
+    args = call.get("args", {})
+    try:
+        canonical = json.dumps(args, sort_keys=True, default=str)
+    except TypeError:
+        canonical = str(args)
+    return call["name"], canonical
+
+
+def _synthetic_tool_message(
+    call: ToolCall, content: str, *, is_error: bool
+) -> ToolMessage:
+    name = call["name"]
+    args = call.get("args", {})
+    receipt = (
+        make_receipt(
+            name,
+            args if isinstance(args, Mapping) else {},
+            content,
+            is_error=True,
+        )
+        if is_error
+        else content
+    )
+    return ToolMessage(
+        content=content,
+        tool_call_id=call["id"] or "",
+        name=name,
+        status="error" if is_error else "success",
+        additional_kwargs={RECEIPT_KEY: receipt},
+    )
+
+
 class ToolCallingAgent:
     def __init__(
         self,
@@ -344,8 +397,33 @@ class ToolCallingAgent:
                 )
                 if not calls:
                     break
+                seen_in_turn: set[tuple[str, str]] = set()
+                executed_in_turn = 0
                 for call in calls:
-                    result = self._execute(call, config)
+                    key = _tool_call_key(call)
+                    if key in seen_in_turn:
+                        result = _synthetic_tool_message(
+                            call,
+                            f"[Duplicate tool call in the same turn: see the "
+                            f"earlier {call['name']} output above]",
+                            is_error=False,
+                        )
+                    elif executed_in_turn >= MAX_TOOL_CALLS_PER_TURN:
+                        result = _synthetic_tool_message(
+                            call,
+                            "ERROR: too many tool calls in a single turn "
+                            f"(max {MAX_TOOL_CALLS_PER_TURN}); continue in "
+                            "the next turn",
+                            is_error=True,
+                        )
+                    else:
+                        executed_in_turn += 1
+                        result = self._execute(call, config)
+                        if result.status != "error":
+                            if call["name"] in _MUTATING_TOOLS:
+                                seen_in_turn.clear()
+                            else:
+                                seen_in_turn.add(key)
                     if result.status == "error":
                         tool_errors.append(str(result.content))
                     messages.append(result)
