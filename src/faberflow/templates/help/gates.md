@@ -14,8 +14,9 @@ Nothing is written to the repository before this gate. Check that:
   `<prefix>/<session>/setup` branch after approval);
 - no build, dependency or CI file is touched (those are human-owned).
 
-`reject` asks the architect again with your feedback; `abort` ends the session. After three invalid
-plans the gate offers `retry` (with guidance) or `abort`.
+`reject` asks the architect again with your feedback; `abort` ends the session. Plans with missing
+contract stubs or stubs that would fail to import are sent back to the architect automatically; after
+three invalid plans the gate offers `retry` (with guidance) or `abort`.
 
 ## 2. Blocked tasks (TDD runs unattended until then)
 
