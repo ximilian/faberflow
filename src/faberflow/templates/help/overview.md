@@ -17,6 +17,8 @@ integration branch that you merge yourself.
 | sandbox | `faberflow sessions`                | List all sessions and their phase                         |
 | sandbox | `faberflow status`                  | Active node, pending approvals, per-task table            |
 | sandbox | `faberflow run --resume`            | Unblock a paused task                                     |
+| sandbox | `faberflow reset-worktree <task>`   | Wipe and restart a single blocked task (keeps the plan)   |
+| sandbox | `faberflow reset -s <id>`           | Erase one session (or omit `-s` to erase all sessions)    |
 | host    | `git merge --no-ff <prefix>/<id>/integration` | Land the result yourself                        |
 | sandbox | `faberflow gc -y`                   | Drop worktrees of finished sessions                       |
 

@@ -32,4 +32,6 @@ path.
    work.
 
 An aborted feature's session id cannot be reused as-is: run `faberflow reset -s <session>` (or
-rename its `feature_id` in the roadmap) to run it again.
+rename its `feature_id` in the roadmap) to run that feature again from planning. If only one task
+inside the active feature needs a clean restart while keeping the approved plan, use
+`faberflow reset-worktree <task_id> -s <session>` and then `faberflow roadmap run`.

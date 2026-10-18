@@ -65,3 +65,12 @@ resolve as usual.
 Look at the session logs (`faberflow help logs`): `jq` for `node_error`, failing `test_run` events,
 or one agent's `operation`. A "project busy" error means another mutating command is running; a
 shared-state error means `state.db` is not sandbox-local (run `bootstrap`).
+
+To recover or start over at the right granularity:
+
+| Goal | Command |
+| --- | --- |
+| Unblock / retry a paused task in place | `faberflow run --resume` (or `faberflow roadmap run --resume`) |
+| Wipe and restart one blocked task from scratch (keeps the session's plan and other tasks) | `faberflow reset-worktree <task_id> [-s <session>]` |
+| Erase one entire session and re-plan it from `business_analyst` | `faberflow reset -s <session>` |
+| Erase all sessions in the project | `faberflow reset` |

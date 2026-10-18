@@ -517,7 +517,9 @@ def _drive(graphs: Graphs, session_id: str) -> None:
                     raise typer.Exit(1)
                 console.print(
                     "Some tasks are blocked. "
-                    "Use [bold]faberflow run --resume[/] to unblock them."
+                    "Use [bold]faberflow run --resume[/] to unblock them, or "
+                    "[bold]faberflow reset-worktree <task_id>[/] to restart "
+                    "one from scratch."
                 )
                 return
             synced = True

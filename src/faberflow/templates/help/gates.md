@@ -37,7 +37,10 @@ Infrastructure pauses are rebuilt from child checkpoints when you restart Faberf
 sibling therefore remains paused until every task whose test command could not run has been
 re-verified.
 
-`faberflow reset-worktree <task>` wipes a task and restarts it. An aborted task aborts the session.
+To discard a blocked task's worktree, branch and thread and re-run that task from scratch without
+losing the session's approved plan or other tasks, run `faberflow reset-worktree <task_id> [-s <session>]`
+and then `faberflow run`. (By contrast, `faberflow reset -s <session>` erases the whole session and
+restarts from `business_analyst`.) An aborted task aborts the session.
 
 ## 3. Merge-conflict gate
 
