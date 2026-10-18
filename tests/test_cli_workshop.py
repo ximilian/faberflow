@@ -553,7 +553,33 @@ def test_status_gc_and_reset_commands(
         "gate_blocked_tasks" in result.output
         and "blocked" in result.output
         and "completed" in result.output
+        and "Usage" in result.output
     )
+
+    from faberflow.audit import AuditLog
+    from faberflow.config import dump_config
+
+    log = AuditLog(project.session_logs("cli-s"))
+    log.master(
+        "llm_turn",
+        usage={"input_tokens": 1200, "output_tokens": 200, "cost": 0.005},
+    )
+    log.task(
+        "t-add",
+        "llm_turn",
+        usage={"input_tokens": 2400, "output_tokens": 300, "cost": 0.01},
+    )
+    result = runner.invoke(app, ["status"])
+    assert result.exit_code == 0, result.output
+    assert "$0.0150" in result.output and "$0.0100" in result.output
+
+    config.llm.show_usage = False
+    project.config_file.write_text(dump_config(config), encoding="utf-8")
+    result = runner.invoke(app, ["status"])
+    assert result.exit_code == 0, result.output
+    assert "Usage" not in result.output and "$0.0150" not in result.output
+    config.llm.show_usage = True
+    project.config_file.write_text(dump_config(config), encoding="utf-8")
 
     result = runner.invoke(app, ["gc", "--yes"])
     assert result.exit_code == 0, result.output

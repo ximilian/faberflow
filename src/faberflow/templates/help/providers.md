@@ -37,7 +37,9 @@ the provider exactly as written (there are no aliases).
 Uses the OpenAI-compatible gateway; models are `vendor/model` slugs. Structured output defaults to
 tool calling (`structured_method: function_calling`) because it is routable on most endpoints.
 `require_parameters: true` restricts routing to endpoints supporting every request parameter, so
-combine it with `seed` only for models that accept it.
+combine it with `seed` only for models that accept it. OpenRouter requests include usage accounting
+(`usage: {include: true}`), reporting exact per-call USD cost and token counts when `llm.show_usage`
+is enabled.
 
 ## Copilot
 
@@ -50,4 +52,6 @@ A Copilot session runs the whole tool loop itself: Faberflow registers only its 
 `AccessPolicy` still decides every write. Final answers use the SDK's strict structured output; the
 full model validation still runs locally with one corrective retry. Context management is the SDK's,
 so Faberflow's message windowing and tool-output receipts apply to other providers only. One agent
-run costs one Copilot prompt, and `max_tool_iterations` caps its tool calls.
+run costs one Copilot prompt, and `max_tool_iterations` caps its tool calls. Per-call token counts
+and native premium-request multipliers from `assistant.usage` events are recorded in the audit trail
+and shown when `llm.show_usage` is enabled.

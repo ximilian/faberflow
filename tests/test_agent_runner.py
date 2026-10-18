@@ -688,3 +688,107 @@ def test_deadline_passes_results_and_errors_through() -> None:
 
     with pytest.raises(ConnectionError):
         invoke_with_deadline(RunnableLambda(boom), [], {}, 5)
+
+
+def test_agent_tracks_openrouter_cost_and_structured_raw_usage(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n")
+    turn_msg = _call("read_file", "c1", filepath="a.py")
+    turn_msg.usage_metadata = {
+        "input_tokens": 1200,
+        "output_tokens": 80,
+        "total_tokens": 1280,
+        "input_token_details": {"cache_read": 600},
+    }
+    turn_msg.response_metadata = {
+        "model_name": "anthropic/claude-sonnet-4.5",
+        "finish_reason": "tool_calls",
+        "token_usage": {
+            "prompt_tokens": 1200,
+            "completion_tokens": 80,
+            "total_tokens": 1280,
+            "cost": 0.0042,
+            "cost_details": {"upstream_inference_cost": 0.0042},
+        },
+    }
+    final_turn = AIMessage(
+        content="all done",
+        usage_metadata={
+            "input_tokens": 1500,
+            "output_tokens": 40,
+            "total_tokens": 1540,
+            "input_token_details": {"cache_read": 1000},
+        },
+        response_metadata={
+            "model_name": "anthropic/claude-sonnet-4.5",
+            "finish_reason": "stop",
+            "token_usage": {"cost": 0.0031},
+        },
+    )
+    raw_struct_fail = AIMessage(
+        content="",
+        usage_metadata={
+            "input_tokens": 500,
+            "output_tokens": 20,
+            "total_tokens": 520,
+        },
+        response_metadata={"token_usage": {"cost": 0.001}},
+    )
+    raw_struct_ok = AIMessage(
+        content="",
+        usage_metadata={
+            "input_tokens": 550,
+            "output_tokens": 25,
+            "total_tokens": 575,
+        },
+        response_metadata={"token_usage": {"cost": 0.0012}},
+    )
+    model = ScriptedChatModel(
+        responses=[turn_msg, final_turn],
+        structured=[
+            {
+                "raw": raw_struct_fail,
+                "parsed": None,
+                "parsing_error": OutputParserException("bad json"),
+            },
+            {
+                "raw": raw_struct_ok,
+                "parsed": AgentReport(summary="done"),
+                "parsing_error": None,
+            },
+        ],
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    agent = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+        window=12,
+        audit=lambda e, f: events.append((e, f)),
+    )
+    run = agent.run("go", tool_config_for(tmp_path), AgentReport)
+
+    assert run.output == AgentReport(summary="done")
+    assert run.usage.calls == 4
+    assert run.usage.input_tokens == 3750
+    assert run.usage.output_tokens == 165
+    assert run.usage.cached_tokens == 1600
+    assert run.usage.cost_usd == pytest.approx(0.0095)
+    assert (
+        run.usage.format_compact()
+        == "$0.0095 · 3.8k in (1.6k cached) / 165 out"
+    )
+    turns = [f for e, f in events if e == "llm_turn"]
+    assert turns[0]["usage"]["cost"] == 0.0042
+    assert turns[0]["usage"]["cost_details"] == {
+        "upstream_inference_cost": 0.0042
+    }
+    (retry_usage,) = [f for e, f in events if e == "llm_usage"]
+    assert retry_usage["usage"]["cost"] == 0.001
+    (produced,) = [f for e, f in events if e == "structured_output"]
+    assert produced["usage"]["cost"] == 0.0012
+    (ended,) = [f for e, f in events if e == "agent_end"]
+    assert ended["usage"] == run.usage

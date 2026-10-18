@@ -18,6 +18,7 @@ from rich.table import Table
 
 from faberflow import format_version
 from faberflow.agents import LLMAgentSuite
+from faberflow.audit import session_usage, task_usage
 from faberflow.config import ConfigError, FaberflowConfig, load_config
 from faberflow.docs import render_document
 from faberflow.drivers import LANGUAGES, detect_language
@@ -283,11 +284,20 @@ def install() -> None:
 # ------------------------------------------------------- sandbox commands
 
 
-def _render_plan(state: MasterState) -> None:
+def _session_usage_text(rt: Runtime | None, session_id: str) -> str:
+    if rt is None or not rt.config.llm.show_usage:
+        return ""
+    return session_usage(rt.paths.session_logs(session_id)).format_compact()
+
+
+def _render_plan(state: MasterState, usage: str = "") -> None:
     assert state.plan is not None
     console.print(
         Panel(
-            state.plan.overview, title="Architecture plan", border_style="cyan"
+            state.plan.overview,
+            title="Architecture plan",
+            subtitle=f"[dim]{escape(usage)}[/]" if usage else None,
+            border_style="cyan",
         )
     )
     table = Table(title="Technical tasks")
@@ -316,13 +326,16 @@ def _ask_feedback(prompt: str) -> str:
     return questionary.text(prompt).ask() or ""
 
 
-def _ask_task_approval(state: MasterState) -> HumanDecision | None:
+def _ask_task_approval(
+    state: MasterState, usage: str = ""
+) -> HumanDecision | None:
     if state.plan is None:
         console.print(
             Panel(
                 f"The architect produced {state.plan_attempts} invalid "
                 f"plans:\n{state.plan_diagnostics}",
                 title="Planning failed",
+                subtitle=f"[dim]{escape(usage)}[/]" if usage else None,
                 border_style="red",
             )
         )
@@ -337,7 +350,7 @@ def _ask_task_approval(state: MasterState) -> HumanDecision | None:
             else ""
         )
         return HumanDecision(action=action, feedback=feedback)
-    _render_plan(state)
+    _render_plan(state, usage=usage)
     action = questionary.select(
         "Approve the task plan?", choices=["approve", "reject", "abort"]
     ).ask()
@@ -411,14 +424,18 @@ def _ask_merge_conflict(state: MasterState) -> HumanDecision | None:
     return HumanDecision(action=action) if action else None
 
 
-def _ask_integration(state: MasterState) -> HumanDecision | None:
+def _ask_integration(
+    state: MasterState, usage: str = ""
+) -> HumanDecision | None:
+    usage_line = f"Usage: {escape(usage)}\n" if usage else ""
     console.print(
         Panel(
             f"Integration branch: [bold]{state.integration_branch}[/]\n"
             f"Worktree: {state.integration_path}\n"
             f"Verified commit: [bold]{state.verified_commit[:12]}[/] "
             "(docs updated, full suite passed)\n"
-            f"Merged tasks: {', '.join(state.merged) or '-'}\n\n"
+            f"Merged tasks: {', '.join(state.merged) or '-'}\n"
+            f"{usage_line}\n"
             "Run your manual end-to-end checks in the integration "
             "worktree before approving. Any change re-runs verification.",
             title="Human integration gate",
@@ -431,13 +448,15 @@ def _ask_integration(state: MasterState) -> HumanDecision | None:
     return HumanDecision(action=action) if action else None
 
 
-def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
+def _ask_gate(
+    node: str, state: MasterState, usage: str = ""
+) -> HumanDecision | None:
     if node == GATE_TASK_APPROVAL:
-        return _ask_task_approval(state)
+        return _ask_task_approval(state, usage=usage)
     if node == GATE_MERGE_CONFLICT:
         return _ask_merge_conflict(state)
     if node == GATE_INTEGRATION:
-        return _ask_integration(state)
+        return _ask_integration(state, usage=usage)
     return None
 
 
@@ -465,7 +484,9 @@ def _report_environment_block(state: MasterState) -> None:
     )
 
 
-def _report_finished(session_id: str, state: MasterState) -> None:
+def _report_finished(
+    session_id: str, state: MasterState, usage: str = ""
+) -> None:
     console.print(
         f"[bold green]Session {session_id} finished[/] — phase: {state.phase}"
     )
@@ -477,12 +498,15 @@ def _report_finished(session_id: str, state: MasterState) -> None:
         console.print(
             f"Integration branch: [bold]{state.integration_branch}[/]"
         )
+    if usage:
+        console.print(f"Usage: {escape(usage)}")
 
 
 def _drive_gate(
     graphs: Graphs, session_id: str, node: str, state: MasterState
 ) -> bool:
-    decision = _ask_gate(node, state)
+    usage = _session_usage_text(graphs.runtime, session_id)
+    decision = _ask_gate(node, state, usage=usage)
     if decision is None:
         console.print("Paused. Re-run [bold]faberflow run[/] to continue.")
         return False
@@ -503,7 +527,8 @@ def _drive(graphs: Graphs, session_id: str) -> None:
         if state is None:
             return
         if not pending:
-            _report_finished(session_id, state)
+            usage = _session_usage_text(graphs.runtime, session_id)
+            _report_finished(session_id, state, usage=usage)
             return
         node = pending[0]
         if node in GATE_DECISION_FIELD:
@@ -689,15 +714,19 @@ def run(
 
 
 def _print_tasks(graphs: Graphs, state: MasterState) -> None:
+    rt = graphs.runtime
+    show_usage = bool(rt and rt.config.llm.show_usage)
     table = Table(title=f"Tasks · {state.session_id}")
-    for column in (
+    columns = [
         "Task",
         "Status",
         "Node",
         "Phase",
         "Retries r/g/s",
+        *(("Usage",) if show_usage else ()),
         "Blocker / error",
-    ):
+    ]
+    for column in columns:
         table.add_column(column)
     for task_id, record in state.tasks.items():
         snapshot = graphs.task.get_state(
@@ -713,19 +742,29 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
                 f"/{child.syntax_retries}"
             )
         style = _STATUS_STYLE.get(record.status, "")
+        usage_col: tuple[str, ...] = ()
+        if show_usage:
+            usage_str = task_usage(
+                rt.paths.session_logs(state.session_id), task_id
+            ).format_compact()
+            usage_col = (usage_str or "-",)
         table.add_row(
             task_id,
             f"[{style}]{record.status}[/]",
             node,
             phase,
             retries,
+            *usage_col,
             (record.error or "")[:120],
         )
     console.print(table)
 
 
 def _print_status_summary(
-    session_id: str, state: MasterState, pending: tuple[str, ...]
+    session_id: str,
+    state: MasterState,
+    pending: tuple[str, ...],
+    usage: str = "",
 ) -> None:
     summary = Table.grid(padding=(0, 2))
     summary.add_row("Session", session_id)
@@ -740,6 +779,8 @@ def _print_status_summary(
             "Integration",
             f"{state.integration_branch} (merged: {merged})",
         )
+    if usage:
+        summary.add_row("Usage", escape(usage))
     console.print(Panel(summary, title="Faberflow status"))
 
 
@@ -749,11 +790,12 @@ def status(session: SessionOpt = None) -> None:
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _resolve_session(paths, session)
-        with _open(paths, with_llm=False) as (_rt, graphs, _saver):
+        with _open(paths, with_llm=False) as (rt, graphs, _saver):
             state, pending = _master_state(graphs, session_id)
             if state is None:
                 raise SessionError(f"session {session_id!r} not found")
-            _print_status_summary(session_id, state, pending)
+            usage = _session_usage_text(rt, session_id)
+            _print_status_summary(session_id, state, pending, usage=usage)
             if state.tasks:
                 _print_tasks(graphs, state)
 
@@ -1133,17 +1175,39 @@ def _load_roadmap(paths: ProjectPaths, file: Path | None) -> Roadmap:
     return load_roadmap(file or paths.roadmap_file)
 
 
-def _print_progress(roadmap: Roadmap, progress: list[FeatureProgress]) -> None:
+def _print_progress(
+    roadmap: Roadmap,
+    progress: list[FeatureProgress],
+    *,
+    paths: ProjectPaths | None = None,
+    show_usage: bool = False,
+) -> None:
+    with_usage = show_usage and paths is not None
     table = Table(title=f"Milestone {roadmap.milestone_id} · {roadmap.title}")
-    for column in ("Feature", "Session", "Status", "Depends on", "Detail"):
+    columns = [
+        "Feature",
+        "Session",
+        "Status",
+        "Depends on",
+        *(("Usage",) if with_usage else ()),
+        "Detail",
+    ]
+    for column in columns:
         table.add_column(column)
     for item in progress:
         style = _FEATURE_STYLE[item.status]
+        usage_col: tuple[str, ...] = ()
+        if with_usage and paths is not None:
+            usage_str = session_usage(
+                paths.session_logs(item.session_id)
+            ).format_compact()
+            usage_col = (usage_str or "-",)
         table.add_row(
             item.feature.feature_id,
             item.session_id,
             f"[{style}]{item.status}[/]",
             ", ".join(item.feature.depends_on) or "-",
+            *usage_col,
             item.detail[:100],
         )
     console.print(table)
@@ -1222,7 +1286,8 @@ def roadmap_status(file: RoadmapFile = None) -> None:
         with _open(paths, with_llm=False) as (rt, graphs, _saver):
             progress = roadmap_progress(rt, graphs, roadmap)
             base = rt.config.git.base_branch
-        _print_progress(roadmap, progress)
+            show_usage = rt.config.llm.show_usage
+        _print_progress(roadmap, progress, paths=paths, show_usage=show_usage)
         _print_next(progress, base)
 
 

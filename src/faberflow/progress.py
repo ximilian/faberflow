@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from rich.console import Console, Group, RenderableType
@@ -16,7 +16,9 @@ from rich.live import Live
 from rich.markup import escape
 from rich.spinner import Spinner
 
-from faberflow.audit import Activity, ActivitySink
+from faberflow.audit import Activity, ActivitySink, UsageTotals
+
+_USAGE_EVENTS = frozenset({"llm_turn", "llm_usage", "structured_output"})
 
 
 def format_node(node: str) -> str:
@@ -47,6 +49,7 @@ def _coerce_activity(value: Any) -> Activity | None:
 class _ActiveLine:
     node: str
     activity: Activity
+    usage: UsageTotals = field(default_factory=UsageTotals)
 
     @classmethod
     def from_fields(
@@ -73,13 +76,24 @@ class _ActiveLine:
         self.activity = merged
         return True
 
-    def format_markup(self, prefix: str = "") -> str:
+    def add_usage(self, delta: UsageTotals) -> bool:
+        if delta.empty:
+            return False
+        self.usage = self.usage + delta
+        return True
+
+    def format_markup(
+        self, prefix: str = "", *, show_usage: bool = True
+    ) -> str:
         node = format_node(self.node)
         emoji = self.activity.emoji or "⚙️"
         desc = escape(self.activity.description or f"Running {self.node}")
         head = f"{prefix}{emoji} {node} [dim]—[/] {desc}"
         if self.activity.detail:
-            return f"{head} [dim]·[/] {escape(self.activity.detail)}"
+            head = f"{head} [dim]·[/] {escape(self.activity.detail)}"
+        if show_usage and not self.usage.empty:
+            usage_str = escape(self.usage.format_compact())
+            head = f"{head} [dim]({usage_str})[/]"
         return head
 
 
@@ -90,26 +104,41 @@ class ActivityTracker:
         self,
         header: str,
         on_change: Callable[[], None] | None = None,
+        *,
+        show_usage: bool = True,
     ) -> None:
         self.header = header
+        self.show_usage = show_usage
         self._on_change = on_change
         self._lock = threading.Lock()
         self._master: _ActiveLine | None = None
         self._tasks: dict[str, _ActiveLine] = {}
+        self.usage = UsageTotals()
 
     def handle_event(
         self, task_id: str | None, event: str, fields: dict[str, Any]
     ) -> None:
         changed = False
         with self._lock:
+            delta = (
+                UsageTotals.from_usage(fields.get("usage"))
+                if event in _USAGE_EVENTS
+                else UsageTotals()
+            )
+            if not delta.empty:
+                self.usage = self.usage + delta
+                changed = True
             if task_id is None:
-                changed = self._handle_master(event, fields)
-            else:
-                changed = self._handle_task(task_id, event, fields)
+                if self._handle_master(event, fields, delta):
+                    changed = True
+            elif self._handle_task(task_id, event, fields, delta):
+                changed = True
         if changed and self._on_change is not None:
             self._on_change()
 
-    def _handle_master(self, event: str, fields: dict[str, Any]) -> bool:
+    def _handle_master(
+        self, event: str, fields: dict[str, Any], delta: UsageTotals
+    ) -> bool:
         match event:
             case "node_start":
                 self._master = _ActiveLine.from_fields(fields)
@@ -133,15 +162,25 @@ class ActivityTracker:
                 return self._tasks.pop(tid, None) is not None
             case _:
                 if self._master is not None:
-                    return self._master.update(fields)
+                    updated = self._master.update(fields)
+                    used = self._master.add_usage(delta)
+                    return updated or used
                 return False
 
     def _handle_task(
-        self, task_id: str, event: str, fields: dict[str, Any]
+        self,
+        task_id: str,
+        event: str,
+        fields: dict[str, Any],
+        delta: UsageTotals,
     ) -> bool:
         match event:
             case "node_start":
-                self._tasks[task_id] = _ActiveLine.from_fields(fields)
+                prev = self._tasks.get(task_id)
+                line = _ActiveLine.from_fields(fields)
+                if prev is not None:
+                    line.usage = prev.usage
+                self._tasks[task_id] = line
                 return True
             case "node_end" | "node_error":
                 node = str(fields.get("node", ""))
@@ -157,28 +196,43 @@ class ActivityTracker:
             case _:
                 current = self._tasks.get(task_id)
                 if current is not None:
-                    return current.update(fields)
+                    updated = current.update(fields)
+                    used = current.add_usage(delta)
+                    return updated or used
                 return False
+
+    def _header_text(self) -> str:
+        with self._lock:
+            if self.show_usage and not self.usage.empty:
+                summary = escape(self.usage.format_compact())
+                return f"{self.header} [dim]· {summary}[/]"
+            return self.header
 
     def lines(self) -> list[str]:
         """Return formatted Rich markup lines currently active."""
         with self._lock:
             result: list[str] = []
             if self._master is not None and not self._tasks:
-                result.append(self._master.format_markup())
+                result.append(
+                    self._master.format_markup(show_usage=self.show_usage)
+                )
             for task_id in sorted(self._tasks):
                 line = self._tasks[task_id]
                 result.append(
-                    line.format_markup(prefix=f"{format_task(task_id)} ")
+                    line.format_markup(
+                        prefix=f"{format_task(task_id)} ",
+                        show_usage=self.show_usage,
+                    )
                 )
             return result
 
     def renderable(self) -> RenderableType:
+        header = self._header_text()
         active = self.lines()
         if not active:
-            return Spinner("dots", text=self.header)
+            return Spinner("dots", text=header)
         rows: list[RenderableType] = [
-            Spinner("dots", text=self.header),
+            Spinner("dots", text=header),
             *(Spinner("dots", text=f"  {row}") for row in active),
         ]
         return Group(*rows)
@@ -195,7 +249,12 @@ class LiveActivity:
     ) -> None:
         self.console = console
         self.runtime = runtime
-        self.tracker = ActivityTracker(header, on_change=self._refresh)
+        config = getattr(runtime, "config", None)
+        llm_cfg = getattr(config, "llm", None)
+        show_usage = getattr(llm_cfg, "show_usage", True)
+        self.tracker = ActivityTracker(
+            header, on_change=self._refresh, show_usage=bool(show_usage)
+        )
         self._live = Live(
             self.tracker.renderable(),
             console=console,

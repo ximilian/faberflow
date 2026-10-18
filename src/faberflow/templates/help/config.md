@@ -18,6 +18,7 @@ llm:
     seed: 7                          # omit for the provider default (not supported by copilot)
   agents: {}                         # per-agent overrides, see `faberflow help providers`
   options: {}                        # non-secret per-provider options, see `faberflow help providers`
+  show_usage: true                   # show LLM token and cost totals in live progress, gates and status
   request_timeout_seconds: 120       # HTTP timeout; resets whenever the server sends bytes
   call_deadline_seconds: 900         # wall-clock cap per model call, then the step pauses (copilot: per agent run)
   max_tool_iterations: 25            # tool-loop turns per agent run

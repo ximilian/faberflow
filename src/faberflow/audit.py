@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,174 @@ from faberflow.state import utcnow
 
 AuditHook = Callable[[str, dict[str, Any]], None]
 ActivitySink = Callable[[str | None, str, dict[str, Any]], None]
+
+_USAGE_EVENTS = frozenset({"llm_turn", "llm_usage", "structured_output"})
+
+
+def _int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 0
+    return int(value)
+
+
+def _float(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 0.0
+    return float(value)
+
+
+def _format_tokens(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def _format_usd(amount: float) -> str:
+    if amount >= 0.1:
+        return f"${amount:.2f}"
+    return f"${amount:.4f}"
+
+
+def _format_prem(requests: float) -> str:
+    text = f"{requests:.2f}".rstrip("0").rstrip(".")
+    return f"{text} prem req"
+
+
+@dataclass(frozen=True)
+class UsageTotals:
+    """Normalized LLM token and cost totals across providers."""
+
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_usd: float = 0.0
+    premium_requests: float = 0.0
+
+    @property
+    def empty(self) -> bool:
+        return (
+            self.calls == 0
+            and self.input_tokens == 0
+            and self.output_tokens == 0
+            and self.cached_tokens == 0
+            and self.reasoning_tokens == 0
+            and self.cost_usd == 0.0
+            and self.premium_requests == 0.0
+        )
+
+    def __add__(self, other: UsageTotals) -> UsageTotals:
+        return UsageTotals(
+            calls=self.calls + other.calls,
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cached_tokens=self.cached_tokens + other.cached_tokens,
+            reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
+            cost_usd=self.cost_usd + other.cost_usd,
+            premium_requests=self.premium_requests + other.premium_requests,
+        )
+
+    @classmethod
+    def from_usage(cls, raw: Any) -> UsageTotals:
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, Mapping):
+            return cls()
+        in_details = raw.get("input_token_details")
+        if not isinstance(in_details, Mapping):
+            in_details = {}
+        out_details = raw.get("output_token_details")
+        if not isinstance(out_details, Mapping):
+            out_details = {}
+        inp = _int(raw.get("input_tokens") or raw.get("prompt_tokens"))
+        out = _int(raw.get("output_tokens") or raw.get("completion_tokens"))
+        cached = _int(
+            raw.get("cached_tokens")
+            or raw.get("cache_read_tokens")
+            or in_details.get("cache_read")
+        )
+        reasoning = _int(
+            raw.get("reasoning_tokens") or out_details.get("reasoning")
+        )
+        cost = _float(raw.get("cost_usd") or raw.get("cost"))
+        prem = _float(raw.get("premium_requests"))
+        calls = _int(raw.get("calls"))
+        if calls == 0 and (inp or out or cached or reasoning or cost or prem):
+            calls = 1
+        return cls(
+            calls=calls,
+            input_tokens=inp,
+            output_tokens=out,
+            cached_tokens=cached,
+            reasoning_tokens=reasoning,
+            cost_usd=cost,
+            premium_requests=prem,
+        )
+
+    def format_compact(self) -> str:
+        """Compact summary with provider-native cost and token counts."""
+        if self.empty:
+            return ""
+        parts: list[str] = []
+        costs: list[str] = []
+        if self.cost_usd > 0:
+            costs.append(_format_usd(self.cost_usd))
+        if self.premium_requests > 0:
+            costs.append(_format_prem(self.premium_requests))
+        if costs:
+            parts.append(" + ".join(costs))
+        if self.input_tokens or self.output_tokens or self.cached_tokens:
+            inp = f"{_format_tokens(self.input_tokens)} in"
+            if self.cached_tokens > 0:
+                inp += f" ({_format_tokens(self.cached_tokens)} cached)"
+            out = f"{_format_tokens(self.output_tokens)} out"
+            parts.append(f"{inp} / {out}")
+        elif self.calls > 0:
+            noun = "call" if self.calls == 1 else "calls"
+            parts.append(f"{self.calls} {noun}")
+        return " · ".join(parts)
+
+
+def file_usage(path: Path) -> UsageTotals:
+    """Aggregate LLM usage recorded in a single JSONL audit log file."""
+    if not path.is_file():
+        return UsageTotals()
+    totals = UsageTotals()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return totals
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            isinstance(record, Mapping)
+            and record.get("event") in _USAGE_EVENTS
+            and "usage" in record
+        ):
+            totals = totals + UsageTotals.from_usage(record["usage"])
+    return totals
+
+
+def task_usage(session_dir: Path, task_id: str) -> UsageTotals:
+    """Aggregate LLM usage recorded for one task thread."""
+    safe_id = validate_identifier(task_id, "task id")
+    return file_usage(session_dir / f"task_{safe_id}.jsonl")
+
+
+def session_usage(session_dir: Path) -> UsageTotals:
+    """Aggregate LLM usage across master and all task logs in a session."""
+    if not session_dir.is_dir():
+        return UsageTotals()
+    totals = file_usage(session_dir / "master.jsonl")
+    for path in sorted(session_dir.glob("task_*.jsonl")):
+        totals = totals + file_usage(path)
+    return totals
 
 
 @dataclass(frozen=True)

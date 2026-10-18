@@ -7,7 +7,11 @@ from typing import Any
 
 import pytest
 from copilot import ToolInvocation
-from copilot.session_events import AssistantMessageData
+from copilot.session_events import (
+    AssistantMessageData,
+    AssistantUsageCopilotUsage,
+    AssistantUsageData,
+)
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from faberflow.agents import StructuredOutputError
@@ -51,7 +55,8 @@ def test_openrouter_provider_configures_gateway(
     assert llm.openai_api_base == BASE_URL
     assert llm.default_headers == {"X-OpenRouter-Title": "Faberflow"}
     assert llm.extra_body == {
-        "provider": {"require_parameters": True, "data_collection": "deny"}
+        "usage": {"include": True},
+        "provider": {"require_parameters": True, "data_collection": "deny"},
     }
     assert llm.seed == 2
     assert engine.structured_method == "function_calling"
@@ -67,7 +72,7 @@ def test_openrouter_without_options_sends_no_routing(
     with EngineRegistry(config) as registry:
         engine = registry.for_agent(AgentName.PHASE_RED)
     assert isinstance(engine, LangChainEngine)
-    assert engine.llm.extra_body is None  # type: ignore[attr-defined]
+    assert engine.llm.extra_body == {"usage": {"include": True}}  # type: ignore[attr-defined]
 
 
 # ------------------------------------------------------------- Copilot
@@ -101,6 +106,30 @@ class FakeSession:
     def emit(self, content: str, tool_requests: list | None = None) -> None:
         data = AssistantMessageData(
             content=content, message_id="m", tool_requests=tool_requests
+        )
+        for handler in self.handlers:
+            handler(SimpleNamespace(agent_id=None, data=data))
+
+    def emit_usage(
+        self,
+        *,
+        input_tokens: int = 100,
+        output_tokens: int = 20,
+        cache_read_tokens: int | None = None,
+        cost: float | None = 1.0,
+        nano_aiu: float | None = None,
+    ) -> None:
+        data = AssistantUsageData(
+            model="gpt-5",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cost=cost,
+            copilot_usage=(
+                AssistantUsageCopilotUsage(total_nano_aiu=nano_aiu)
+                if nano_aiu is not None
+                else None
+            ),
         )
         for handler in self.handlers:
             handler(SimpleNamespace(agent_id=None, data=data))
@@ -405,3 +434,55 @@ def test_copilot_provider_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
         assert registry.for_agent(AgentName.PHASE_GREEN) is first
         assert isinstance(first, CopilotEngine)
         assert first.deadline_seconds == 45
+
+
+def test_copilot_engine_captures_assistant_usage_events(
+    tmp_path: Path, tool_config_for
+) -> None:
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    async def script(session: FakeSession, _turn: int) -> Any:
+        session.emit_usage(
+            input_tokens=1200,
+            output_tokens=150,
+            cache_read_tokens=800,
+            cost=0.33,
+            nano_aiu=42.0,
+        )
+        session.emit("done", tool_requests=[])
+        # Second usage without a trailing AssistantMessageData is flushed on ask()
+        session.emit_usage(
+            input_tokens=300,
+            output_tokens=50,
+            cache_read_tokens=100,
+            cost=1.0,
+        )
+        return _reply('{"summary": "ok"}')
+
+    spec = AgentSpec(
+        name="phase_green",
+        system_prompt="sys",
+        tools=[],
+        max_iterations=5,
+        window=8,
+        audit=lambda ev, fields: recorded.append((ev, fields)),
+    )
+    engine, _ = _engine(script)
+    run = engine.run(spec, "go", tool_config_for(tmp_path), AgentReport)
+
+    assert run.usage.calls == 2
+    assert run.usage.input_tokens == 1500
+    assert run.usage.output_tokens == 200
+    assert run.usage.cached_tokens == 900
+    assert run.usage.premium_requests == pytest.approx(1.33)
+    assert (
+        run.usage.format_compact()
+        == "1.33 prem req · 1.5k in (900 cached) / 200 out"
+    )
+    (turn_event,) = [f for e, f in recorded if e == "llm_turn"]
+    assert turn_event["usage"]["premium_requests"] == 0.33
+    assert turn_event["usage"]["total_nano_aiu"] == 42.0
+    (flushed,) = [f for e, f in recorded if e == "llm_usage"]
+    assert flushed["usage"]["premium_requests"] == 1.0
+    (end_event,) = [f for e, f in recorded if e == "agent_end"]
+    assert end_event["usage"] == run.usage

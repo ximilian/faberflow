@@ -116,8 +116,8 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
-| `audit.py` | JSONL debug trail (`faberflow help logs`): one master file and one file per task |
-| `progress.py` | Live terminal activity display for active master nodes, parallel task threads and agent tools |
+| `audit.py` | JSONL debug trail (`faberflow help logs`) and normalized LLM usage/cost aggregation (`UsageTotals`) |
+| `progress.py` | Live terminal activity display for active master nodes, parallel task threads, agent tools and running LLM usage |
 | `roadmap.py` | Milestone roadmap schema (ordered features, explicit `depends_on`), validation and per-feature status |
 | `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt) |
 | `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol, guarded runs that detect repository changes |
@@ -162,6 +162,12 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   call when it holds no matching JSON. Model calls have a wall-clock deadline
   (`llm.call_deadline_seconds`; on Copilot one send covers the tool loop, so it caps the whole agent run).
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
+- **LLM usage & cost tracking.** Every model call records token counts (input, output, cached,
+  reasoning) and provider-native cost metrics (USD on OpenRouter via `usage.include: true`, premium
+  request multipliers on Copilot via `assistant.usage` events) in the JSONL audit trail. When
+  `llm.show_usage: true` (the default), cumulative usage is shown in the live activity spinner, at
+  human gates, on session completion, and in `faberflow status` and `faberflow roadmap status`; set
+  `llm.show_usage: false` in `.faberflow/config.yaml` to hide it from CLI output.
 - **Base branch safety.** Planning is read-only and the base branch is never written: after
   approval, stubs are committed on `<prefix>/<session>/setup` (task branches are
   `<prefix>/<session>/tasks/<id>`, integration is `<prefix>/<session>/integration`). The setup

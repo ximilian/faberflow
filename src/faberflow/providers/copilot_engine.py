@@ -29,13 +29,33 @@ from faberflow.agents.runner import (
     execute_tool_call,
     schema_errors,
 )
-from faberflow.audit import Activity, AuditHook
+from faberflow.audit import Activity, AuditHook, UsageTotals
 from faberflow.providers.base import AgentSpec
 from faberflow.providers.schema import strict_schema
 
 
 def _no_audit(_event: str, _fields: dict[str, Any]) -> None:
     return None
+
+
+def _copilot_usage_dict(data: Any) -> dict[str, Any]:
+    usage: dict[str, Any] = {}
+    if getattr(data, "input_tokens", None) is not None:
+        usage["input_tokens"] = data.input_tokens
+    if getattr(data, "output_tokens", None) is not None:
+        usage["output_tokens"] = data.output_tokens
+    if getattr(data, "cache_read_tokens", None) is not None:
+        usage["cached_tokens"] = data.cache_read_tokens
+    if getattr(data, "cache_write_tokens", None) is not None:
+        usage["cache_write_tokens"] = data.cache_write_tokens
+    if getattr(data, "reasoning_tokens", None) is not None:
+        usage["reasoning_tokens"] = data.reasoning_tokens
+    if getattr(data, "cost", None) is not None:
+        usage["premium_requests"] = data.cost
+    cu = getattr(data, "copilot_usage", None)
+    if cu is not None and getattr(cu, "total_nano_aiu", None) is not None:
+        usage["total_nano_aiu"] = cu.total_nano_aiu
+    return usage
 
 
 class CopilotRuntime:
@@ -212,7 +232,7 @@ class CopilotEngine:
         # Structured-output correction can make one additional model call.
         outer_timeout = 2 * self.deadline_seconds + 60
         try:
-            output, answer = self.runtime.run(
+            output, answer, run_usage = self.runtime.run(
                 lambda client: self._session(
                     client,
                     spec,
@@ -235,10 +255,18 @@ class CopilotEngine:
             if isinstance(m, ToolMessage) and m.status == "error"
         ]
         audit(
-            "agent_end", {"agent": spec.name, "tool_errors": len(tool_errors)}
+            "agent_end",
+            {
+                "agent": spec.name,
+                "tool_errors": len(tool_errors),
+                "usage": None if run_usage.empty else run_usage,
+            },
         )
         return AgentRun(
-            output=output, messages=messages, tool_errors=tool_errors
+            output=output,
+            messages=messages,
+            tool_errors=tool_errors,
+            usage=run_usage,
         )
 
     async def _session[T: BaseModel](
@@ -252,8 +280,11 @@ class CopilotEngine:
         transcript: _Transcript,
         wait: float,
         audit: AuditHook,
-    ) -> tuple[T | None, str]:
-        from copilot.session_events import AssistantMessageData
+    ) -> tuple[T | None, str, UsageTotals]:
+        from copilot.session_events import (
+            AssistantMessageData,
+            AssistantUsageData,
+        )
 
         tools = {t.name: t for t in spec.tools}
         sdk_tools = [
@@ -261,20 +292,46 @@ class CopilotEngine:
             for t in spec.tools
         ]
         turn = 0
+        run_usage = UsageTotals()
+        pending_usage: dict[str, Any] | None = None
+
+        def flush_usage() -> None:
+            nonlocal pending_usage, run_usage
+            if pending_usage is None:
+                return
+            usage, pending_usage = pending_usage, None
+            run_usage = run_usage + UsageTotals.from_usage(usage)
+            audit("llm_usage", {"usage": usage})
 
         def on_event(event: Any) -> None:
-            nonlocal turn
+            nonlocal turn, pending_usage, run_usage
+            if event.agent_id:
+                return
             data = event.data
-            if event.agent_id or not isinstance(data, AssistantMessageData):
+            if isinstance(data, AssistantUsageData):
+                flush_usage()
+                pending_usage = _copilot_usage_dict(data)
+                return
+            if not isinstance(data, AssistantMessageData):
                 return
             has_calls = bool(data.tool_requests)
+            if pending_usage is not None:
+                usage, pending_usage = pending_usage, None
+                if (
+                    usage.get("output_tokens") is None
+                    and data.output_tokens is not None
+                ):
+                    usage["output_tokens"] = data.output_tokens
+            else:
+                usage = {"output_tokens": data.output_tokens}
+            run_usage = run_usage + UsageTotals.from_usage(usage)
             audit(
                 "llm_turn",
                 {
                     "iteration": turn,
                     "content": data.content,
                     "tool_calls": len(data.tool_requests or []),
-                    "usage": {"output_tokens": data.output_tokens},
+                    "usage": usage,
                     "model": data.model,
                     **(
                         {}
@@ -302,6 +359,8 @@ class CopilotEngine:
                     "model call exceeded its "
                     f"{self.deadline_seconds:g}s deadline"
                 ) from exc
+            finally:
+                flush_usage()
             if reply is not None and isinstance(
                 reply.data, AssistantMessageData
             ):
@@ -319,7 +378,7 @@ class CopilotEngine:
         ) as session:
             session.on(on_event)
             if schema is None:
-                return None, await ask(session, instruction)
+                return None, await ask(session, instruction), run_usage
             wire_schema = strict_schema(schema)
             answer = await ask(session, instruction, wire_schema)
             for attempt in (1, 2):
@@ -347,7 +406,7 @@ class CopilotEngine:
                         "structured_output",
                         {"schema": schema.__name__, "output": result},
                     )
-                    return result, answer
+                    return result, answer, run_usage
         raise AssertionError("unreachable")
 
     @staticmethod

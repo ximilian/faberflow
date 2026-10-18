@@ -51,8 +51,11 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         return _HEADERS
 
     def extra_body(self) -> dict[str, Any] | None:
+        body: dict[str, Any] = {"usage": {"include": True}}
         routing = self._options().routing()
-        return {"provider": routing} if routing else None
+        if routing:
+            body["provider"] = routing
+        return body
 
     def structured_method(self) -> str:
         return self._options().structured_method

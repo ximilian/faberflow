@@ -330,3 +330,92 @@ def test_live_activity_binds_and_restores_runtime_sink(
     assert rt.on_event is previous
     assert (None, "node_start") in seen
     assert ("t-add", "tool_start") in seen
+
+
+def test_activity_tracker_formats_and_gates_usage_display(
+    tmp_path: Path,
+) -> None:
+    from faberflow.audit import UsageTotals, session_usage, task_usage
+
+    assert UsageTotals().format_compact() == ""
+    assert (
+        UsageTotals(
+            calls=2, cost_usd=0.25, input_tokens=1_500_000, output_tokens=500
+        ).format_compact()
+        == "$0.25 · 1.5M in / 500 out"
+    )
+    assert (
+        UsageTotals(
+            calls=3,
+            cost_usd=0.05,
+            premium_requests=1.0,
+            input_tokens=500,
+            output_tokens=100,
+        ).format_compact()
+        == "$0.0500 + 1 prem req · 500 in / 100 out"
+    )
+    assert UsageTotals(calls=1).format_compact() == "1 call"
+
+    tracker = ActivityTracker("Planning...", show_usage=True)
+    tracker.handle_event(
+        None,
+        "node_start",
+        {
+            "node": "business_analyst",
+            "activity": Activity("📋", "Analyzing requirements"),
+        },
+    )
+    tracker.handle_event(
+        None,
+        "llm_turn",
+        {
+            "usage": {
+                "input_tokens": 2000,
+                "output_tokens": 300,
+                "cached_tokens": 1000,
+                "cost": 0.0045,
+            }
+        },
+    )
+    assert "$0.0045 · 2.0k in (1.0k cached) / 300 out" in tracker.lines()[0]
+    assert "$0.0045" in tracker._header_text()
+
+    hidden = ActivityTracker("Planning...", show_usage=False)
+    hidden.handle_event(
+        None,
+        "node_start",
+        {
+            "node": "business_analyst",
+            "activity": Activity("📋", "Analyzing requirements"),
+        },
+    )
+    hidden.handle_event(
+        None,
+        "llm_turn",
+        {"usage": {"input_tokens": 2000, "output_tokens": 300, "cost": 0.0045}},
+    )
+    assert "$0.0045" not in hidden.lines()[0]
+    assert hidden._header_text() == "Planning..."
+
+    log = AuditLog(tmp_path / "s1")
+    log.master(
+        "llm_turn",
+        usage={"input_tokens": 1000, "output_tokens": 100, "cost": 0.002},
+    )
+    log.task(
+        "t-add",
+        "llm_turn",
+        usage={
+            "input_tokens": 3000,
+            "output_tokens": 400,
+            "premium_requests": 1.0,
+        },
+    )
+    assert (
+        task_usage(tmp_path / "s1", "t-add").format_compact()
+        == "1 prem req · 3.0k in / 400 out"
+    )
+    assert (
+        session_usage(tmp_path / "s1").format_compact()
+        == "$0.0020 + 1 prem req · 4.0k in / 500 out"
+    )

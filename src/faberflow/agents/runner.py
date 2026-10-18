@@ -25,7 +25,7 @@ from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
-from faberflow.audit import Activity, AuditHook
+from faberflow.audit import Activity, AuditHook, UsageTotals
 from faberflow.sanitize import (
     RECEIPT_KEY,
     make_receipt,
@@ -126,8 +126,43 @@ def _rejection_detail(exc: Exception) -> Any:
 
 def _reply_metadata(reply: BaseMessage) -> dict[str, Any]:
     meta = getattr(reply, "response_metadata", None) or {}
+    raw_usage = getattr(reply, "usage_metadata", None)
+    token_usage = meta.get("token_usage")
+    usage: dict[str, Any] | None = None
+    if isinstance(raw_usage, Mapping):
+        usage = dict(raw_usage)
+    if isinstance(token_usage, Mapping):
+        if usage is None:
+            usage = {}
+        in_tok = token_usage.get("prompt_tokens")
+        out_tok = token_usage.get("completion_tokens")
+        tot_tok = token_usage.get("total_tokens")
+        if in_tok is not None and "input_tokens" not in usage:
+            usage["input_tokens"] = in_tok
+        if out_tok is not None and "output_tokens" not in usage:
+            usage["output_tokens"] = out_tok
+        if tot_tok is not None and "total_tokens" not in usage:
+            usage["total_tokens"] = tot_tok
+        prompt_details = token_usage.get("prompt_tokens_details")
+        if (
+            isinstance(prompt_details, Mapping)
+            and prompt_details.get("cached_tokens") is not None
+        ):
+            usage.setdefault("cached_tokens", prompt_details["cached_tokens"])
+        comp_details = token_usage.get("completion_tokens_details")
+        if (
+            isinstance(comp_details, Mapping)
+            and comp_details.get("reasoning_tokens") is not None
+        ):
+            usage.setdefault(
+                "reasoning_tokens", comp_details["reasoning_tokens"]
+            )
+        if token_usage.get("cost") is not None:
+            usage["cost"] = token_usage["cost"]
+        if token_usage.get("cost_details") is not None:
+            usage["cost_details"] = token_usage["cost_details"]
     return {
-        "usage": getattr(reply, "usage_metadata", None),
+        "usage": usage,
         "model": meta.get("model_name"),
         "finish_reason": meta.get("finish_reason"),
     }
@@ -138,6 +173,7 @@ class AgentRun[T: BaseModel]:
     output: T | None
     messages: list[AnyMessage] = field(default_factory=list)
     tool_errors: list[str] = field(default_factory=list)
+    usage: UsageTotals = field(default_factory=UsageTotals)
 
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -370,12 +406,17 @@ class ToolCallingAgent:
             if self.tools
             else self.llm
         )
+        run_usage = UsageTotals()
         if self.tools:
             for iteration in range(self.max_iterations):
                 sent = window_messages(messages, self.window)
                 reply = self._invoke(bound, sent, config)
                 messages.append(reply)
                 calls = reply.tool_calls if isinstance(reply, AIMessage) else []
+                meta = _reply_metadata(reply)
+                run_usage = run_usage + UsageTotals.from_usage(
+                    meta.get("usage")
+                )
                 self.audit(
                     "llm_turn",
                     {
@@ -383,7 +424,7 @@ class ToolCallingAgent:
                         "messages_sent": len(sent),
                         "content": reply.content,
                         "tool_calls": calls,
-                        **_reply_metadata(reply),
+                        **meta,
                         **(
                             {}
                             if calls
@@ -455,14 +496,23 @@ class ToolCallingAgent:
                 },
             )
         elif output_schema is not None:
-            output = self._invoke_structured(output_schema, messages, config)
+            output, struct_usage = self._invoke_structured(
+                output_schema, messages, config
+            )
+            run_usage = run_usage + struct_usage
         self.audit(
-            "agent_end", {"agent": self.name, "tool_errors": len(tool_errors)}
+            "agent_end",
+            {
+                "agent": self.name,
+                "tool_errors": len(tool_errors),
+                "usage": None if run_usage.empty else run_usage,
+            },
         )
         return AgentRun(
             output=output,
             messages=sanitize_tool_history(messages),
             tool_errors=tool_errors,
+            usage=run_usage,
         )
 
     def _invoke_structured[T: BaseModel](
@@ -470,13 +520,15 @@ class ToolCallingAgent:
         output_schema: type[T],
         messages: list[AnyMessage],
         config: RunnableConfig,
-    ) -> T:
+    ) -> tuple[T, UsageTotals]:
         structured = (
             self.llm.with_structured_output(
-                output_schema, method=self.structured_method
+                output_schema, method=self.structured_method, include_raw=True
             )
             if self.structured_method
-            else self.llm.with_structured_output(output_schema)
+            else self.llm.with_structured_output(
+                output_schema, include_raw=True
+            )
         )
         base_prompt = (
             f"Produce the final `{output_schema.__name__}` result "
@@ -484,6 +536,8 @@ class ToolCallingAgent:
         )
         last_exc: Exception | None = None
         last_sent = 0
+        total_usage = UsageTotals()
+        last_usage: dict[str, Any] | None = None
         for attempt in range(STRUCTURED_OUTPUT_ATTEMPTS):
             reason = (
                 "; ".join(schema_errors(last_exc))
@@ -504,17 +558,42 @@ class ToolCallingAgent:
                 self.window,
             )
             last_sent = len(context)
+            last_usage = None
             try:
                 result = self._invoke(
                     structured, _drop_dangling_tool_calls(context), config
                 )
+                if isinstance(result, Mapping) and (
+                    "raw" in result
+                    or "parsed" in result
+                    or "parsing_error" in result
+                ):
+                    raw_msg = result.get("raw")
+                    if isinstance(raw_msg, BaseMessage):
+                        last_usage = _reply_metadata(raw_msg).get("usage")
+                        total_usage = total_usage + UsageTotals.from_usage(
+                            last_usage
+                        )
+                    parse_err = result.get("parsing_error")
+                    if isinstance(parse_err, Exception):
+                        raise parse_err
+                    candidate = result.get("parsed")
+                    if candidate is None:
+                        raise OutputParserException("empty structured output")
+                else:
+                    candidate = result
                 output = (
-                    result
-                    if isinstance(result, output_schema)
-                    else output_schema.model_validate(result)
+                    candidate
+                    if isinstance(candidate, output_schema)
+                    else output_schema.model_validate(candidate)
                 )
             except (ValidationError, OutputParserException) as exc:
                 last_exc = exc
+                if attempt + 1 < STRUCTURED_OUTPUT_ATTEMPTS and last_usage:
+                    self.audit(
+                        "llm_usage",
+                        {"attempt": attempt, "usage": last_usage},
+                    )
                 continue
             self.audit(
                 "structured_output",
@@ -523,9 +602,10 @@ class ToolCallingAgent:
                     "source": "structured_call",
                     "messages_sent": last_sent,
                     "output": output,
+                    **({"usage": last_usage} if last_usage is not None else {}),
                 },
             )
-            return output
+            return output, total_usage
         assert last_exc is not None
         self.audit(
             "structured_output",
@@ -535,6 +615,7 @@ class ToolCallingAgent:
                 "messages_sent": last_sent,
                 "errors": schema_errors(last_exc),
                 "detail": _rejection_detail(last_exc),
+                **({"usage": last_usage} if last_usage is not None else {}),
             },
         )
         raise StructuredOutputError(

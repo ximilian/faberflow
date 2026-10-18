@@ -14,7 +14,7 @@ Every record has `ts`, `invocation` (one id per CLI process: a crash and its res
 | `session_start` | first master node | `objective`, `planning_base`, full `config`, versions |
 | `node_start` / `node_end` / `node_error` | every graph node | `node`, `thread_id`, `step`, `head` (worktree HEAD), `route`, full `update` (minus messages), `duration_s`, `traceback` |
 | `operation_started` / `_completed` / `_failed` / `_uncertain` / `_reused` | agent runs | `operation`, `attempt`, `result`, `traceback` |
-| `agent_start` / `llm_turn` / `tool_call` / `structured_output` | agent loop | system prompt, instruction, reply content, tool calls with full arguments, full tool output, token `usage`, schema errors with the raw rejected input; `structured_output.source` is `final_message` (the model's own JSON) or `structured_call` |
+| `agent_start` / `llm_turn` / `llm_usage` / `tool_call` / `structured_output` / `agent_end` | agent loop | system prompt, instruction, reply content, tool calls with full arguments, full tool output, token and cost `usage` (USD `cost` on OpenRouter, `premium_requests` on Copilot), schema errors with the raw rejected input; `structured_output.source` is `final_message` (the model's own JSON) or `structured_call` |
 | `test_run` | every verification | `command`, `outcome`, filtered `output`, `raw_output`, `tree_changes` |
 | `human_decision` | gate nodes | `gate`, `action`, `feedback`, `recovery` |
 | `task_dispatch` / `task_settled` / `task_error` | `run_task` | `thread_id`, `status`, `traceback` |

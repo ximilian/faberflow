@@ -80,6 +80,7 @@ def test_current_session_roundtrip(tmp_path: Path) -> None:
 
 def test_config_roundtrip(tmp_path: Path) -> None:
     config = default_config("go", "demo")
+    assert config.llm.show_usage is True
     path = tmp_path / "config.yaml"
     path.write_text(dump_config(config))
     loaded = parse_config(path)
@@ -87,6 +88,10 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     assert loaded.language.name == "go"
     assert loaded.limits.max_fan_out == 3
     assert loaded.limits.traceback_token_budget == 1500
+    assert loaded.llm.show_usage is True
+
+    disabled = FaberflowConfig.model_validate({"llm": {"show_usage": False}})
+    assert disabled.llm.show_usage is False
 
 
 def test_config_rejects_fan_out_above_three() -> None:
