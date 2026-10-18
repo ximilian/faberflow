@@ -126,6 +126,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `scheduler.py` | Module-lock overlap validation and wave selection (fan-out ≤ 3) |
 | `graph/` | Master graph, TDD subgraph, node audit logging |
 | `session.py` | Resume, status, gc and reset operations |
+| `doctor.py` | `faberflow doctor`: rule-based diagnosis of a session's state and logs, plus an allow-listed, redacted Markdown export |
 | `workshop.py` | Host bootstrap against the `workshop` CLI; sandbox-local state; installs Faberflow into the sandbox |
 | `scaffold.py` | `init`: writes Faberflow's own files only |
 | `helptopics.py` | Topic registry for the packaged user guide behind `faberflow help` (`templates/help/`) |

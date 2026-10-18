@@ -20,6 +20,11 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `--resume` | off | List blocked task threads and resume / retry / abort one; with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |
 | `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table |
 | `sessions` (sandbox) | none | | List all sessions in `state.db` (`*` marks the current session), their phase, active node, task counts and objective |
+| `doctor` (sandbox) | `-s, --session <id>` | last session | Check the latest run for problems (retries exhausted, tests that cannot run, provider errors, conflicts, stray worktrees) and print a fix for each. Read-only: takes no lock and calls no LLM. Exit code `0` even when it reports problems |
+| | `--task <id>` | all tasks | Only report findings of this task |
+| | `--all-runs` | off | Read the logs of every run of the session, not only the latest one (a run is one CLI process) |
+| | `--export` | off | Also write a Markdown report to `.faberflow/logs/<session>/doctor-<UTC time>.md` (owner-only) and print its full path, to paste into a chat or give to an external agent. Excludes prompts, model replies, file contents and raw test output; credentials are redacted and home and project paths shortened. Review it before sharing |
+| | `-o, --output <file>` | | Export to this file instead (implies `--export`; refuses to overwrite); `-` prints the report to stdout |
 | `docs` (sandbox) | `-s, --session <id>` | last session | Render the session's integration `docs/architecture.md` if present, else the project's; diagrams use `mermaid-ascii` if installed |
 | | `--diagrams-only` | off | Render only the Mermaid diagrams |
 | `gc` (sandbox) | `-y, --yes` | off | Skip the confirmation prompt |

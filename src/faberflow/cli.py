@@ -21,6 +21,14 @@ from faberflow.agents import LLMAgentSuite
 from faberflow.audit import session_usage, task_usage
 from faberflow.config import ConfigError, FaberflowConfig, load_config
 from faberflow.docs import render_document
+from faberflow.doctor import (
+    Finding,
+    collect,
+    default_export_path,
+    examine,
+    export_bundle,
+    write_bundle,
+)
 from faberflow.drivers import LANGUAGES, detect_language
 from faberflow.drivers.go_driver import GoToolchainError
 from faberflow.git import GitError
@@ -111,6 +119,7 @@ app = typer.Typer(
     ),
 )
 console = Console(highlight=False)
+err_console = Console(stderr=True, highlight=False)
 
 _EXPECTED_ERRORS = (
     ConfigError,
@@ -807,6 +816,106 @@ def status(session: SessionOpt = None) -> None:
             _print_status_summary(session_id, state, pending, usage=usage)
             if state.tasks:
                 _print_tasks(graphs, state)
+
+
+_SEVERITY_STYLE = {"error": "red", "warning": "yellow", "info": "cyan"}
+
+
+def _print_findings(findings: list[Finding]) -> None:
+    table = Table(title="Findings")
+    for column in ("Severity", "Rule", "Task", "Finding", "Fix"):
+        table.add_column(column)
+    for f in findings:
+        fix = escape(f.remedy)
+        if f.command:
+            fix += f"\n[bold]{escape(f.command)}[/]"
+        table.add_row(
+            f"[{_SEVERITY_STYLE[f.severity]}]{f.severity}[/]",
+            f.rule,
+            f.task_id or "-",
+            escape(f.title),
+            fix,
+        )
+    console.print(table)
+
+
+@app.command(
+    epilog=("Share a redacted report with --export. See: faberflow help logs.")
+)
+def doctor(
+    session: SessionOpt = None,
+    task: Annotated[
+        str | None,
+        typer.Option("--task", help="Only report findings of this task."),
+    ] = None,
+    all_runs: Annotated[
+        bool,
+        typer.Option(
+            "--all-runs",
+            help="Read logs of every run, not just the latest one.",
+        ),
+    ] = False,
+    export: Annotated[
+        bool,
+        typer.Option(
+            "--export",
+            help="Write a redacted Markdown report to share for analysis.",
+        ),
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Export to this file (implies --export); '-' is stdout.",
+        ),
+    ] = None,
+) -> None:
+    """\\[sandbox] Check the last run for problems and suggest fixes."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        require_sandbox_state(paths)
+        session_id = _resolve_session(paths, session)
+        if task is not None:
+            validate_identifier(task, "task id")
+        if not paths.state_db.resolve().exists():
+            raise SessionError("no sessions found")
+        with _open(paths, with_llm=False) as (rt, graphs, _saver):
+            evidence = collect(rt, graphs, session_id, all_runs=all_runs)
+        findings = examine(evidence, task)
+        to_stdout = output is not None and str(output) == "-"
+        if not to_stdout:
+            scope = (
+                f"invocation {evidence.invocation}"
+                if evidence.invocation
+                else "all runs"
+            )
+            console.print(f"Session {session_id} · logs: {scope}")
+            if findings:
+                _print_findings(findings)
+            else:
+                console.print("[green]No problems found.[/]")
+        if not (export or output is not None):
+            if findings:
+                console.print(
+                    "Share a redacted report: [bold]faberflow doctor "
+                    "--export[/]"
+                )
+            return
+        bundle = export_bundle(evidence, findings)
+        err_console.print(
+            "[yellow]The report contains project paths and test output. "
+            "Credentials are redacted, but review it before sharing outside "
+            "your organisation.[/]"
+        )
+        if to_stdout:
+            typer.echo(bundle, nl=False)
+            return
+        target = write_bundle(
+            bundle, output or default_export_path(paths, session_id)
+        )
+        console.print("Report written to:")
+        typer.echo(str(target))
 
 
 def _format_session_tasks(item: SessionSummary) -> str:
