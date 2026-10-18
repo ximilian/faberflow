@@ -59,6 +59,29 @@ FAILED tests/test_budget.py::test_upsert_inserts_unseen_key - Not...
 FAILED tests/test_budget.py::test_delete_removes_budget - NotImpl...
 3 failed in 0.01s
 """
+# Summary lines wider than the 80-column default carry no message, so the
+# classifier falls back to `E` lines, which include assertion explanations.
+PY_EXPLAINED_ASSERT = """=================================== FAILURES ===================================
+_________________ test_errors_are_importable_from_the_package __________________
+>           assert hasattr(tui_jira.store, name)
+E           AssertionError: assert False
+E            +  where False = hasattr(<module 'tui_jira.store'>, 'StoreError')
+E            +    where <module 'tui_jira.store'> = tui_jira.store
+tests/store/test_errors.py:53: AssertionError
+____________ TestEnsureUtcDatetime.test_returns_utc_value_unchanged ____________
+>       raise NotImplementedError
+E       NotImplementedError
+src/tui_jira/store/values.py:15: NotImplementedError
+=========================== short test summary info ============================
+FAILED tests/store/test_errors.py::test_errors_are_importable_from_the_package
+FAILED tests/store/test_values.py::TestEnsureUtcDatetime::test_returns_utc_value_unchanged
+"""
+PY_EXPLAINED_CRASH = f"""{PY_EXPLAINED_ASSERT}
+____________________________________ test_x ____________________________________
+E       TypeError: unsupported operand
+E         detail line
+FAILED tests/test_x.py::test_x_with_a_very_long_name_that_drops_the_message
+"""
 PY_MIXED = (
     "FAILED t.py::a - assert 1 == 2\nFAILED t.py::b - TypeError: bad operand\n"
 )
@@ -76,6 +99,8 @@ UV_FAILURE = "error: Failed to spawn: `python`\n  Caused by: No such file\n"
         (1, PY_ASSERT, TestOutcome.ASSERTION_FAILURE),
         (1, PY_NOT_IMPL, TestOutcome.NOT_IMPLEMENTED),
         (1, PY_NOT_IMPL_TRUNCATED, TestOutcome.NOT_IMPLEMENTED),
+        (1, PY_EXPLAINED_ASSERT, TestOutcome.ASSERTION_FAILURE),
+        (1, PY_EXPLAINED_CRASH, TestOutcome.RUNTIME_ERROR),
         (1, PY_MIXED, TestOutcome.RUNTIME_ERROR),
         (2, PY_COLLECT, TestOutcome.COMPILATION_ERROR),
         (1, PY_COLLECT, TestOutcome.COMPILATION_ERROR),

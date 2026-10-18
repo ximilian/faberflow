@@ -38,6 +38,18 @@ def _classify_python_message(message: str) -> TestOutcome:
     return TestOutcome.RUNTIME_ERROR
 
 
+def _e_line_headlines(output: str) -> list[str]:
+    """First `E` line of each block; later ones are explanations or diffs."""
+    heads: list[str] = []
+    previous_was_e = False
+    for line in output.splitlines():
+        match = _PY_E_LINE.match(line)
+        if match and not previous_was_e:
+            heads.append(match.group(1).strip())
+        previous_was_e = match is not None
+    return heads
+
+
 def _is_truncated_summary(message: str) -> bool:
     return message.endswith(("...", "…")) and (
         _classify_python_message(message) is TestOutcome.RUNTIME_ERROR
@@ -87,9 +99,7 @@ class PythonTestProfile(TestProfile):
             for _, _, msg in summaries
         )
         e_msgs = (
-            [m.strip() for m in _PY_E_LINE.findall(output)]
-            if not summary_msgs or incomplete
-            else []
+            _e_line_headlines(output) if not summary_msgs or incomplete else []
         )
         messages = summary_msgs + e_msgs
         if not messages:
