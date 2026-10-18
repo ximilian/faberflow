@@ -152,16 +152,17 @@ def apply_contract_stubs(
     touched: list[str] = []
     for contract in state.plan.contracts:
         path = tool_rt.resolve(contract.module_path)
-        if path.exists():
-            source = path.read_text(encoding="utf-8")
-            updated = rt.driver.ensure_stub(
-                source, contract.symbol, contract.stub_code
-            )
-            if updated == source:
-                continue
-        else:
-            header = rt.driver.new_file_header(root, path)
-            updated = header + contract.stub_code.strip() + "\n"
+        existed = path.exists()
+        source = (
+            path.read_text(encoding="utf-8")
+            if existed
+            else rt.driver.new_file_header(root, path)
+        )
+        updated = rt.driver.ensure_stub(
+            source, contract.symbol, contract.stub_code
+        )
+        if existed and updated == source:
+            continue
         rt.driver.check_syntax(updated, contract.module_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(

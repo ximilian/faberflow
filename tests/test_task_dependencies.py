@@ -16,6 +16,7 @@ from faberflow.graph import (
     Runtime,
     build_graphs,
 )
+from faberflow.graph.master_graph import apply_contract_stubs
 from faberflow.graph.runtime import HaltRegistry
 from faberflow.paths import ProjectPaths
 from faberflow.persistence import open_checkpointer
@@ -31,6 +32,7 @@ from faberflow.session import (
 from faberflow.state import (
     ArchitecturePlan,
     HumanDecision,
+    InterfaceContract,
     MasterPhase,
     MasterState,
     RecoveryKind,
@@ -196,6 +198,51 @@ def test_plan_rejects_invalid_contract_stub_syntax(runtime: Runtime) -> None:
     )
     errors = plan_errors(plan, runtime.driver, existing_files=[])
     assert any("invalid stub_code syntax" in e for e in errors), errors
+
+
+def test_apply_contract_stubs_dedupes_imports_across_new_module_contracts(
+    runtime: Runtime,
+) -> None:
+    contracts = [
+        InterfaceContract(
+            module_path="calc/models.py",
+            symbol="First",
+            stub_code=(
+                "from dataclasses import dataclass\n\n"
+                "@dataclass(frozen=True)\n"
+                "class First:\n"
+                "    x: int\n"
+            ),
+        ),
+        InterfaceContract(
+            module_path="calc/models.py",
+            symbol="Second",
+            stub_code=(
+                "from dataclasses import dataclass\n\n"
+                "@dataclass(frozen=True)\n"
+                "class Second:\n"
+                "    y: int\n"
+            ),
+        ),
+    ]
+    plan = ArchitecturePlan(
+        overview="o",
+        contracts=contracts,
+        tasks=[add_task("t-add", "add", registry=False)],
+    )
+    state = MasterState(session_id=SESSION, objective="o", plan=plan)
+    touched = apply_contract_stubs(runtime, runtime.paths.root, state)
+    assert touched == ["calc/models.py", "calc/models.py"]
+    content = (runtime.paths.root / "calc/models.py").read_text(
+        encoding="utf-8"
+    )
+    assert content.count("from dataclasses import dataclass") == 1
+    assert content.index("from dataclasses import dataclass") < content.index(
+        "class First:"
+    )
+    ns: dict[str, object] = {}
+    exec(compile(content, "calc/models.py", "exec"), ns)
+    assert "First" in ns and "Second" in ns
 
 
 # ------------------------------------------------------------ scheduling
