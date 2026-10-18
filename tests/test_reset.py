@@ -13,6 +13,7 @@ from faberflow.paths import ProjectPaths
 from faberflow.persistence import list_thread_ids, open_checkpointer
 from faberflow.session import (
     SessionError,
+    list_sessions,
     require_sandbox_state,
     reset_plan,
     reset_project,
@@ -20,7 +21,7 @@ from faberflow.session import (
     session_reset_plan,
     start_master,
 )
-from faberflow.state import TDDTaskState, TechnicalTask
+from faberflow.state import MasterPhase, TDDTaskState, TechnicalTask
 from faberflow.worktree import WorktreeManager
 from tests.conftest import FakeSuite, git
 
@@ -248,3 +249,42 @@ def test_reset_session_rejects_invalid_session_id(
     result = runner.invoke(app, ["reset", "-s", "../bad", "--yes"])
     assert result.exit_code == 1
     assert "Invalid session id" in result.output
+
+
+def test_sessions_command_lists_sessions_and_marks_current(
+    project: ProjectPaths,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(project.root)
+    empty = runner.invoke(app, ["sessions"])
+    assert empty.exit_code == 0, empty.output
+    assert "No sessions found." in empty.output
+
+    _seed_checkpointed_session(project, fake_suite, "s1")
+    _seed_checkpointed_session(project, fake_suite, "s2")
+    project.write_current_session("s2")
+
+    config = load_config(project)
+    with open_checkpointer(project.state_db) as saver:
+        rt = Runtime(
+            project,
+            config,
+            fake_suite,  # type: ignore[arg-type]
+        )
+        graphs = build_graphs(rt, saver)
+        summaries = list_sessions(project, graphs, saver)
+        assert [s.session_id for s in summaries] == ["s1", "s2"]
+        assert [s.current for s in summaries] == [False, True]
+        assert all(s.phase is MasterPhase.AWAITING_APPROVAL for s in summaries)
+        assert all(
+            s.active_node == "gate_human_task_approval" for s in summaries
+        )
+
+    listed = runner.invoke(app, ["sessions"])
+    assert listed.exit_code == 0, listed.output
+    assert "s1" in listed.output
+    assert "s2 *" in listed.output
+    assert "objective s1" in listed.output
+    assert "objective s2" in listed.output
+    assert "awaiting_approval" in listed.output

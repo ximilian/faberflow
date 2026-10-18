@@ -31,6 +31,7 @@ from faberflow.persistence import list_thread_ids
 from faberflow.roadmap import FeatureProgress, Roadmap, feature_progress
 from faberflow.state import (
     HumanDecision,
+    MasterPhase,
     MasterState,
     RecoveryKind,
     TaskRecovery,
@@ -188,6 +189,51 @@ def start_master(
         master_config(session_id),
     )
     return master_snapshot(graphs, session_id)
+
+
+@dataclass(frozen=True)
+class SessionSummary:
+    session_id: str
+    current: bool
+    phase: MasterPhase
+    active_node: str
+    completed_tasks: int
+    total_tasks: int
+    blocked_tasks: int
+    objective: str
+
+
+def list_sessions(
+    paths: ProjectPaths, graphs: Graphs, saver: SqliteSaver
+) -> list[SessionSummary]:
+    """Checkpointed master sessions in `state.db`, ordered by session id."""
+    current = paths.read_current_session()
+    sessions: list[SessionSummary] = []
+    for thread_id in list_thread_ids(saver):
+        if parse_task_thread_id(thread_id) is not None:
+            continue
+        snapshot = master_snapshot(graphs, thread_id)
+        if not snapshot.values:
+            continue
+        state = MasterState.model_validate(snapshot.values)
+        records = list(state.tasks.values())
+        sessions.append(
+            SessionSummary(
+                session_id=thread_id,
+                current=thread_id == current,
+                phase=state.phase,
+                active_node=snapshot.next[0] if snapshot.next else "(finished)",
+                completed_tasks=sum(
+                    r.status is TaskStatus.COMPLETED for r in records
+                ),
+                total_tasks=len(records),
+                blocked_tasks=sum(
+                    r.status is TaskStatus.BLOCKED for r in records
+                ),
+                objective=state.objective,
+            )
+        )
+    return sessions
 
 
 def roadmap_progress(

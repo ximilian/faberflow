@@ -69,11 +69,13 @@ from faberflow.session import (
     BlockedTask,
     Orphan,
     SessionError,
+    SessionSummary,
     apply_gate_decision,
     continue_master,
     find_orphans,
     find_stale,
     list_blocked_tasks,
+    list_sessions,
     master_snapshot,
     purge_orphans,
     require_sandbox_state,
@@ -88,6 +90,7 @@ from faberflow.session import (
 )
 from faberflow.state import (
     HumanDecision,
+    MasterPhase,
     MasterState,
     RecoveryKind,
     TaskStatus,
@@ -127,6 +130,16 @@ _STATUS_STYLE = {
     TaskStatus.BLOCKED: "yellow",
     TaskStatus.COMPLETED: "green",
     TaskStatus.FAILED: "red",
+}
+_PHASE_STYLE = {
+    MasterPhase.PLANNING: "cyan",
+    MasterPhase.AWAITING_APPROVAL: "yellow",
+    MasterPhase.EXECUTING: "cyan",
+    MasterPhase.RECONCILING: "cyan",
+    MasterPhase.DOCUMENTING: "cyan",
+    MasterPhase.AWAITING_INTEGRATION: "magenta",
+    MasterPhase.COMPLETED: "green",
+    MasterPhase.ABORTED: "red",
 }
 
 SessionOpt = Annotated[
@@ -741,6 +754,52 @@ def status(session: SessionOpt = None) -> None:
             _print_status_summary(session_id, state, pending)
             if state.tasks:
                 _print_tasks(graphs, state)
+
+
+def _format_session_tasks(item: SessionSummary) -> str:
+    if item.total_tasks == 0:
+        return "-"
+    counts = f"{item.completed_tasks}/{item.total_tasks}"
+    if item.blocked_tasks:
+        return f"{counts} ({item.blocked_tasks} blocked)"
+    return counts
+
+
+def _print_sessions(items: list[SessionSummary]) -> None:
+    table = Table(title="Sessions")
+    for column in ("Session", "Phase", "Active node", "Tasks", "Objective"):
+        table.add_column(column)
+    for item in items:
+        name = (
+            f"[bold]{item.session_id} *[/]" if item.current else item.session_id
+        )
+        style = _PHASE_STYLE.get(item.phase, "")
+        objective = " ".join(item.objective.split())[:80]
+        table.add_row(
+            name,
+            f"[{style}]{item.phase}[/]",
+            item.active_node,
+            _format_session_tasks(item),
+            objective,
+        )
+    console.print(table)
+
+
+@app.command(epilog="Details for one session: faberflow status -s <id>.")
+def sessions() -> None:
+    """\\[sandbox] List all sessions in state.db."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        require_sandbox_state(paths)
+        if not paths.state_db.resolve().exists():
+            console.print("No sessions found.")
+            return
+        with _open(paths, with_llm=False) as (_rt, graphs, saver):
+            items = list_sessions(paths, graphs, saver)
+        if not items:
+            console.print("No sessions found.")
+            return
+        _print_sessions(items)
 
 
 @app.command()

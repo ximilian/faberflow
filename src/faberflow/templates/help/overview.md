@@ -14,6 +14,7 @@ integration branch that you merge yourself.
 | host    | `faberflow bootstrap`               | Create the Workshop, link sandbox-local state, install Faberflow in it |
 | host    | `faberflow install`                 | Reinstall this Faberflow build into the running sandbox only |
 | sandbox | `faberflow run -s <id> -o "<goal>"` | Plan, approve, run TDD, merge, verify                     |
+| sandbox | `faberflow sessions`                | List all sessions and their phase                         |
 | sandbox | `faberflow status`                  | Active node, pending approvals, per-task table            |
 | sandbox | `faberflow run --resume`            | Unblock a paused task                                     |
 | host    | `git merge --no-ff <prefix>/<id>/integration` | Land the result yourself                        |
