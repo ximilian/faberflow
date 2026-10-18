@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import textwrap
 from collections.abc import Sequence
@@ -30,6 +31,179 @@ _STATEMENT_TYPES = {
     "export",
 }
 _LONG_STATEMENT = 400
+_BUILTINS = frozenset(dir(builtins)) | {
+    "__all__",
+    "__annotations__",
+    "__doc__",
+    "__file__",
+    "__name__",
+    "__package__",
+    "__spec__",
+}
+
+
+def _type_param_names(params: Sequence[ast.type_param]) -> set[str]:
+    return {
+        p.name
+        for p in params
+        if isinstance(p, (ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple))
+    }
+
+
+def _target_names(target: ast.AST) -> set[str]:
+    return {
+        node.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+
+
+def _scope_bindings(stmts: Sequence[ast.stmt]) -> tuple[set[str], bool]:
+    names: set[str] = set()
+    star = False
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                if alias.name == "*":
+                    star = True
+                else:
+                    names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(
+            stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            names.add(stmt.name)
+        elif isinstance(stmt, ast.TypeAlias):
+            names.add(stmt.name.id)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                names.update(_target_names(target))
+        elif isinstance(stmt, ast.AnnAssign):
+            # Bare `field: T` only sets `__annotations__`, not a runtime name.
+            if stmt.value is not None:
+                names.update(_target_names(stmt.target))
+        elif isinstance(
+            stmt, (ast.If, ast.Try, ast.TryStar, ast.With, ast.AsyncWith)
+        ):
+            blocks: list[list[ast.stmt]] = [stmt.body]
+            if isinstance(stmt, ast.If):
+                blocks.append(stmt.orelse)
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                blocks.extend([stmt.orelse, stmt.finalbody])
+                blocks.extend(h.body for h in stmt.handlers)
+            for block in blocks:
+                sub_names, sub_star = _scope_bindings(block)
+                names.update(sub_names)
+                star = star or sub_star
+    return names, star
+
+
+def _expr_locals(expr: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+    return names
+
+
+def _check_expr(
+    expr: ast.AST | None, defined: set[str], missing: dict[str, int]
+) -> None:
+    if expr is None:
+        return
+    allowed = defined | _expr_locals(expr)
+    for node in ast.walk(expr):
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id not in allowed
+        ):
+            missing.setdefault(node.id, node.lineno)
+
+
+def _check_type_params(
+    params: Sequence[ast.type_param],
+    defined: set[str],
+    missing: dict[str, int],
+) -> None:
+    for param in params:
+        _check_expr(getattr(param, "bound", None), defined, missing)
+        _check_expr(getattr(param, "default_value", None), defined, missing)
+
+
+def _check_scope(
+    stmts: Sequence[ast.stmt],
+    defined: set[str],
+    enclosing: set[str],
+    missing: dict[str, int],
+) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                _check_expr(dec, defined, missing)
+            fn_defined = defined | _type_param_names(stmt.type_params)
+            _check_type_params(stmt.type_params, fn_defined, missing)
+            for default in (
+                *stmt.args.defaults,
+                *stmt.args.kw_defaults,
+            ):
+                _check_expr(default, fn_defined, missing)
+            all_args = [
+                *stmt.args.posonlyargs,
+                *stmt.args.args,
+                *stmt.args.kwonlyargs,
+            ]
+            if stmt.args.vararg is not None:
+                all_args.append(stmt.args.vararg)
+            if stmt.args.kwarg is not None:
+                all_args.append(stmt.args.kwarg)
+            for arg in all_args:
+                _check_expr(arg.annotation, fn_defined, missing)
+            _check_expr(stmt.returns, fn_defined, missing)
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            for dec in stmt.decorator_list:
+                _check_expr(dec, defined, missing)
+            cls_header = defined | _type_param_names(stmt.type_params)
+            _check_type_params(stmt.type_params, cls_header, missing)
+            for base in stmt.bases:
+                _check_expr(base, cls_header, missing)
+            for kw in stmt.keywords:
+                _check_expr(kw.value, cls_header, missing)
+            cls_names, cls_star = _scope_bindings(stmt.body)
+            if not cls_star:
+                cls_enclosing = cls_header | {stmt.name}
+                _check_scope(
+                    stmt.body,
+                    cls_enclosing | cls_names,
+                    cls_enclosing,
+                    missing,
+                )
+            continue
+        if isinstance(stmt, ast.TypeAlias):
+            ta_defined = defined | _type_param_names(stmt.type_params)
+            _check_type_params(stmt.type_params, ta_defined, missing)
+            _check_expr(stmt.value, ta_defined, missing)
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            rhs_defined = (defined - _target_names(stmt.target)) | enclosing
+            _check_expr(stmt.annotation, rhs_defined, missing)
+            _check_expr(stmt.value, rhs_defined, missing)
+            continue
+        if isinstance(stmt, ast.Assign):
+            targets = {n for t in stmt.targets for n in _target_names(t)}
+            rhs_defined = (defined - targets) | enclosing
+            _check_expr(stmt.value, rhs_defined, missing)
+            continue
+        if isinstance(stmt, ast.If):
+            _check_expr(stmt.test, defined, missing)
+            _check_scope(stmt.body, defined, enclosing, missing)
+            _check_scope(stmt.orelse, defined, enclosing, missing)
+            continue
+        _check_expr(stmt, defined, missing)
 
 
 def _parse(source: str, filepath: str) -> cst.Module:
@@ -202,6 +376,21 @@ class PythonDriver(LanguageDriver):
                 filepath, f"{exc.msg} ({location}): {(exc.text or '').strip()}"
             ) from exc
         _parse(source, filepath)
+
+    def check_stub_module(self, source: str, filepath: str) -> list[str]:
+        self.check_syntax(source, filepath)
+        tree = ast.parse(source, filename=filepath)
+        mod_names, star = _scope_bindings(tree.body)
+        if star:
+            return []
+        missing: dict[str, int] = {}
+        enclosing = set(_BUILTINS)
+        _check_scope(tree.body, enclosing | mod_names, enclosing, missing)
+        return [
+            f"contract module {filepath}: undefined name {name!r} "
+            f"(line {lineno}); import it in stub_code"
+            for name, lineno in missing.items()
+        ]
 
     # ------------------------------------------------------------- inspection
 

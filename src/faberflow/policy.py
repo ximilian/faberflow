@@ -8,9 +8,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
-from faberflow.drivers import ASTParseError, LanguageDriver
+from faberflow.drivers import (
+    ASTParseError,
+    DuplicateSymbolError,
+    LanguageDriver,
+    SymbolNotFoundError,
+)
 from faberflow.state import ArchitecturePlan, InterfaceContract, TechnicalTask
 
 # Build, dependency and test-runner configuration stays human-owned.
@@ -104,10 +109,55 @@ def _check_contract_stub(
     return None
 
 
+def _check_assembled_contracts(
+    contracts: list[InterfaceContract],
+    driver: LanguageDriver,
+    root: Path | None,
+) -> list[str]:
+    by_module: dict[str, list[InterfaceContract]] = {}
+    for contract in contracts:
+        if driver.handles(contract.module_path) and not is_protected(
+            contract.module_path
+        ):
+            by_module.setdefault(contract.module_path, []).append(contract)
+    errors: list[str] = []
+    for module_path, group in by_module.items():
+        target = (root / module_path) if root is not None else None
+        if target is not None and target.is_file():
+            source = target.read_text(encoding="utf-8")
+        elif root is not None and target is not None:
+            source = driver.new_file_header(root, target)
+        else:
+            source = "package stub\n\n" if driver.name == "go" else ""
+        assembled = True
+        for contract in group:
+            try:
+                source = driver.ensure_stub(
+                    source, contract.symbol, contract.stub_code
+                )
+            except (
+                ASTParseError,
+                DuplicateSymbolError,
+                SymbolNotFoundError,
+                ValueError,
+            ) as exc:
+                errors.append(
+                    f"contract {contract.symbol} ({module_path}): "
+                    f"cannot apply stub_code: {exc}"
+                )
+                assembled = False
+                break
+        if assembled:
+            errors.extend(driver.check_stub_module(source, module_path))
+    return errors
+
+
 def plan_errors(
     plan: ArchitecturePlan,
     driver: LanguageDriver,
     existing_files: Iterable[str] | None = None,
+    *,
+    root: Path | None = None,
 ) -> list[str]:
     """Ownership problems the scheduler and write policy cannot recover."""
     errors: list[str] = []
@@ -169,6 +219,7 @@ def plan_errors(
                         "`depends_on`)"
                     )
     owned = {m for t in plan.tasks for m in t.mutates_modules}
+    bad_modules: set[str] = set()
     for contract in plan.contracts:
         if contract.module_path not in owned:
             errors.append(
@@ -181,4 +232,9 @@ def plan_errors(
             stub_err = _check_contract_stub(contract, driver)
             if stub_err is not None:
                 errors.append(stub_err)
+                bad_modules.add(contract.module_path)
+    valid_contracts = [
+        c for c in plan.contracts if c.module_path not in bad_modules
+    ]
+    errors.extend(_check_assembled_contracts(valid_contracts, driver, root))
     return errors

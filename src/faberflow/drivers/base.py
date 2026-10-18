@@ -165,6 +165,10 @@ class LanguageDriver(ABC):
         parent, _, _ = symbol.rpartition(".")
         return self.insert_node(source, parent or None, stub_code, "append")
 
+    def check_stub_module(self, source: str, filepath: str) -> list[str]:
+        """Problems that prevent an assembled stub module from importing."""
+        return []
+
 
 def parse_position(position: str) -> tuple[str, str | None]:
     if position in ("append", "prepend"):

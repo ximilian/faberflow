@@ -245,6 +245,71 @@ def test_apply_contract_stubs_dedupes_imports_across_new_module_contracts(
     assert "First" in ns and "Second" in ns
 
 
+def test_plan_rejects_unimported_names_in_contract_stubs(
+    runtime: Runtime,
+) -> None:
+    missing_decorator = InterfaceContract(
+        module_path="calc/add.py",
+        symbol="Sprint",
+        stub_code=(
+            "@dataclass(frozen=True)\n"
+            "class Sprint:\n"
+            "    start_date: date\n"
+            "    def __post_init__(self) -> None:\n"
+            "        raise NotImplementedError\n"
+        ),
+    )
+    missing_base = InterfaceContract(
+        module_path="calc/mul.py",
+        symbol="SqliteStore",
+        stub_code="class SqliteStore(SprintMixin, StoreBase):\n    pass\n",
+    )
+    plan = ArchitecturePlan(
+        overview="o",
+        contracts=[missing_decorator, missing_base],
+        tasks=[
+            add_task("t-add", "add", registry=False),
+            add_task("t-mul", "mul", registry=False),
+        ],
+    )
+    errors = plan_errors(
+        plan, runtime.driver, existing_files=[], root=runtime.paths.root
+    )
+    assert any("undefined name 'dataclass'" in e for e in errors), errors
+    assert any("undefined name 'date'" in e for e in errors), errors
+    assert any("undefined name 'SprintMixin'" in e for e in errors), errors
+
+    fixed = ArchitecturePlan(
+        overview="o",
+        contracts=[
+            missing_decorator.model_copy(
+                update={
+                    "stub_code": (
+                        "from dataclasses import dataclass\n"
+                        "from datetime import date\n\n"
+                        + missing_decorator.stub_code
+                    )
+                }
+            ),
+            missing_base.model_copy(
+                update={
+                    "stub_code": (
+                        "from calc.sprints import SprintMixin, StoreBase\n\n"
+                        + missing_base.stub_code
+                    )
+                }
+            ),
+        ],
+        tasks=plan.tasks,
+    )
+    assert (
+        plan_errors(
+            fixed, runtime.driver, existing_files=[], root=runtime.paths.root
+        )
+        == []
+    )
+
+
 # ------------------------------------------------------------ scheduling
 
 
