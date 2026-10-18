@@ -285,6 +285,38 @@ def test_ensure_stub_hoists_imports_for_classes_and_methods(
     assert py.ensure_stub(out, "JustImport", "import sys\n") != out
 
 
+def test_ensure_stub_keeps_one_module_docstring_and_all(
+    py: PythonDriver,
+) -> None:
+    header = (
+        '"""Value helpers."""\n\n'
+        "from datetime import datetime\n\n"
+        '__all__ = ["decode", "encode"]\n\n\n'
+    )
+    out = ""
+    for name in ("encode", "decode"):
+        out = py.ensure_stub(
+            out,
+            name,
+            f"{header}def {name}(v: datetime) -> str:\n"
+            "    raise NotImplementedError\n",
+        )
+    assert out.startswith('"""Value helpers."""')
+    assert out.count("Value helpers.") == 1
+    assert out.count("__all__") == 1
+    assert out.count("from datetime import datetime") == 1
+    assert out.index("__all__") < out.index("def encode")
+    assert out.index("def encode") < out.index("def decode")
+    ns: dict[str, object] = {}
+    exec(compile(out, "values.py", "exec"), ns)
+    assert ns["__doc__"] == "Value helpers."
+
+    existing = "# license\nimport os\n"
+    out = py.ensure_stub(existing, "encode", header + "def encode(): ...\n")
+    assert "Value helpers." not in out
+    assert out.startswith("# license\n")
+
+
 def test_check_syntax_reports_location(py: PythonDriver) -> None:
     with pytest.raises(ASTParseError, match="line 2"):
         py.check_syntax("x = 1\ndef f(:\n", "bad.py")

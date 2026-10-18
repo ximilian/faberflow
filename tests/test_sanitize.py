@@ -54,21 +54,24 @@ def _tool_turn(
             {"filepath": "main.py"},
             "a\n" * 142,
             False,
-            "[Tool Output: read_file successfully read main.py (142 lines)]",
+            "[Tool Output: read_file successfully read main.py (142 lines); "
+            "content omitted from older history to save context]",
         ),
         (
             "search_codebase",
             {"query": "x"},
             "a.py:1:x\nb.py:2:x",
             False,
-            "[Tool Output: search_codebase for 'x' returned 2 matches]",
+            "[Tool Output: search_codebase for 'x' returned 2 matches; "
+            "content omitted from older history to save context]",
         ),
         (
             "search_codebase",
             {"query": "x"},
             "[no matches]",
             False,
-            "[Tool Output: search_codebase for 'x' returned 0 matches]",
+            "[Tool Output: search_codebase for 'x' returned 0 matches; "
+            "content omitted from older history to save context]",
         ),
         (
             "inspect_ast_exports",
@@ -76,7 +79,7 @@ def _tool_turn(
             "def f(): ...\nclass C: ...",
             False,
             "[Tool Output: inspect_ast_exports listed exports of a.py "
-            "(2 lines)]",
+            "(2 lines); content omitted from older history to save context]",
         ),
         (
             "add_import",

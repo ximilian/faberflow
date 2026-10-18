@@ -704,9 +704,21 @@ class PythonDriver(LanguageDriver):
         if self.has_symbol(source, symbol):
             return source
         module = _parse(textwrap.dedent(stub_code).strip("\n") + "\n", "<stub>")
+        parent, _, _ = symbol.rpartition(".")
+        # Contracts for one module often each repeat its docstring and
+        # `__all__`: keep only the first copy.
+        bound = (
+            set()
+            if parent
+            else {
+                name
+                for stmt in _parse(source, "<source>").body
+                for name in _assigned_names(stmt)
+            }
+        )
         decls: list[cst.BaseStatement] = []
         updated = source
-        for stmt in module.body:
+        for index, stmt in enumerate(module.body):
             # Hoist stub imports to the module header instead of appending them
             # at EOF or inside a target class body.
             if isinstance(stmt, cst.SimpleStatementLine) and _is_import(stmt):
@@ -714,12 +726,20 @@ class PythonDriver(LanguageDriver):
                     updated = self.add_import(
                         updated, module.code_for_node(small).strip()
                     )
+            elif not parent and index == 0 and _is_docstring(stmt):
+                if not updated.strip():
+                    updated = module.code_for_node(stmt).strip() + "\n"
+            elif (
+                not parent
+                and (names := _assigned_names(stmt))
+                and names <= bound
+            ):
+                continue
             else:
                 decls.append(stmt)
         if not decls:
             return updated
         code = module.with_changes(body=decls, header=[], footer=[]).code
-        parent, _, _ = symbol.rpartition(".")
         return self.insert_node(updated, parent or None, code, "append")
 
     # ----------------------------------------------------- structural merge

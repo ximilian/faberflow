@@ -20,6 +20,8 @@ RECEIPT_KEY = "faberflow_receipt"
 # turn caused models to mistake receipts for empty/broken reads and loop
 # re-reading the same files until `max_tool_iterations` was exhausted.
 MAX_RECENT_READ_FILES = 3
+# Bare receipts made models believe the tool had returned nothing.
+_OMITTED = "; content omitted from older history to save context"
 
 
 def _first_line(text: str, limit: int = 160) -> str:
@@ -41,7 +43,7 @@ def make_receipt(
         lines = len(output.splitlines())
         return (
             f"[Tool Output: read_file successfully read {filepath} "
-            f"({lines} lines)]"
+            f"({lines} lines){_OMITTED}]"
         )
     if tool_name == "search_codebase":
         matches = sum(
@@ -52,13 +54,13 @@ def make_receipt(
         query = args.get("query", "")
         return (
             f"[Tool Output: search_codebase for {query!r} "
-            f"returned {matches} matches]"
+            f"returned {matches} matches{_OMITTED}]"
         )
     if tool_name == "inspect_ast_exports":
         lines = len(output.splitlines())
         return (
             f"[Tool Output: inspect_ast_exports listed exports of {filepath} "
-            f"({lines} lines)]"
+            f"({lines} lines){_OMITTED}]"
         )
     return f"[Tool Output: {tool_name}: {_first_line(output)}]"
 

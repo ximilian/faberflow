@@ -121,7 +121,8 @@ def test_agent_loop_executes_tools_with_receipts(
     assert any("not available" in e for e in run.tool_errors)
     tool_messages = [m for m in run.messages if isinstance(m, ToolMessage)]
     expected_receipt = (
-        "[Tool Output: read_file successfully read main.py (142 lines)]"
+        "[Tool Output: read_file successfully read main.py (142 lines); "
+        "content omitted from older history to save context]"
     )
     assert "x = 1" in tool_messages[0].content
     assert tool_messages[0].additional_kwargs[RECEIPT_KEY] == expected_receipt
