@@ -17,13 +17,20 @@ from faberflow.sanitize import (
 )
 
 
-def _tool_turn(call_id: str, content: str, receipt: str) -> list:
+def _tool_turn(
+    call_id: str,
+    content: str,
+    receipt: str,
+    *,
+    tool: str = "read_file",
+    status: str = "success",
+) -> list:
     return [
         AIMessage(
             content="",
             tool_calls=[
                 {
-                    "name": "read_file",
+                    "name": tool,
                     "args": {"filepath": "main.py"},
                     "id": call_id,
                 }
@@ -32,7 +39,8 @@ def _tool_turn(call_id: str, content: str, receipt: str) -> list:
         ToolMessage(
             content=content,
             tool_call_id=call_id,
-            name="read_file",
+            name=tool,
+            status=status,
             additional_kwargs={RECEIPT_KEY: receipt},
         ),
     ]
@@ -102,13 +110,40 @@ def test_sanitize_keeps_current_turn_expanded() -> None:
     messages = [
         SystemMessage("sys"),
         HumanMessage("task"),
-        *_tool_turn("1", heavy, "[receipt 1]"),
-        *_tool_turn("2", heavy, "[receipt 2]"),
+        *_tool_turn("1", heavy, "[receipt 1]", tool="search_codebase"),
+        *_tool_turn("2", heavy, "[receipt 2]", tool="search_codebase"),
     ]
     sanitized = sanitize_tool_history(messages)
     assert sanitized[3].content == "[receipt 1]"
     assert sanitized[5].content == heavy
     assert messages[3].content == heavy  # input untouched
+
+
+def test_sanitize_keeps_three_most_recent_read_files_across_turns() -> None:
+    messages = [
+        SystemMessage("sys"),
+        HumanMessage("task"),
+        *_tool_turn("r1", "file-1", "[receipt r1]"),
+        *_tool_turn("r2", "file-2", "[receipt r2]"),
+        *_tool_turn("err", "ERROR: missing", "[receipt err]", status="error"),
+        *_tool_turn("r3", "file-3", "[receipt r3]"),
+        *_tool_turn("r4", "file-4", "[receipt r4]"),
+        *_tool_turn("s1", "matches", "[receipt s1]", tool="search_codebase"),
+    ]
+    sanitized = sanitize_tool_history(messages)
+    tool_contents = [
+        (m.tool_call_id, m.content)
+        for m in sanitized
+        if isinstance(m, ToolMessage)
+    ]
+    assert tool_contents == [
+        ("r1", "[receipt r1]"),
+        ("r2", "file-2"),
+        ("err", "[receipt err]"),
+        ("r3", "file-3"),
+        ("r4", "file-4"),
+        ("s1", "matches"),
+    ]
 
 
 def test_window_pins_system_and_initial_task_without_orphaning_tool_messages() -> (
@@ -146,6 +181,6 @@ def test_compact_history_appends_sanitizes_and_windows() -> None:
     assert history[0].content == "task"
     assert len(history) <= 13
     tool_messages = [m for m in history if isinstance(m, ToolMessage)]
-    assert all(m.content.startswith("[r") for m in tool_messages[:-1])
-    assert tool_messages[-1].content.startswith("payload")
+    assert all(m.content.startswith("[r") for m in tool_messages[:-3])
+    assert all(m.content.startswith("payload") for m in tool_messages[-3:])
     assert len(compact_history(history, [], 4)) < len(history)

@@ -120,13 +120,14 @@ def test_agent_loop_executes_tools_with_receipts(
     assert any("escapes the active worktree" in e for e in run.tool_errors)
     assert any("not available" in e for e in run.tool_errors)
     tool_messages = [m for m in run.messages if isinstance(m, ToolMessage)]
-    assert (
-        tool_messages[0].content
-        == "[Tool Output: read_file successfully read main.py (142 lines)]"
+    expected_receipt = (
+        "[Tool Output: read_file successfully read main.py (142 lines)]"
     )
+    assert "x = 1" in tool_messages[0].content
+    assert tool_messages[0].additional_kwargs[RECEIPT_KEY] == expected_receipt
     assert (
-        tool_messages[0].additional_kwargs[RECEIPT_KEY]
-        == tool_messages[0].content
+        tool_messages[1].content
+        == tool_messages[1].additional_kwargs[RECEIPT_KEY]
     )
     # second LLM call saw the full payload of the current turn
     assert "x = 1" in model.seen[1][-1].content
@@ -141,7 +142,7 @@ def test_agent_loop_executes_tools_with_receipts(
     assert turns[-1]["content"] == "done"
     calls = [f for e, f in events if e == "tool_call"]
     assert "x = 1" in calls[0]["output"]  # full output, not the receipt
-    assert calls[0]["receipt"] == tool_messages[0].content
+    assert calls[0]["receipt"] == expected_receipt
     assert calls[1]["error"] and "escapes" in calls[1]["output"]
     (produced,) = [f for e, f in events if e == "structured_output"]
     assert produced["output"] == AgentReport(summary="all good")

@@ -14,6 +14,12 @@ from langchain_core.messages import (
 )
 
 RECEIPT_KEY = "faberflow_receipt"
+# Keep the full content of the 3 most recent successful `read_file` calls across
+# turns. Agents commonly inspect 2-3 files across consecutive turns before
+# mutating code; replacing `read_file` outputs with receipts on the very next
+# turn caused models to mistake receipts for empty/broken reads and loop
+# re-reading the same files until `max_tool_iterations` was exhausted.
+MAX_RECENT_READ_FILES = 3
 
 
 def _first_line(text: str, limit: int = 160) -> str:
@@ -65,12 +71,35 @@ def _last_tool_turn_start(messages: Sequence[AnyMessage]) -> int:
     return len(messages)
 
 
+def _is_retained_read(message: AnyMessage) -> bool:
+    if not isinstance(message, ToolMessage):
+        return False
+    if message.name != "read_file" or message.status == "error":
+        return False
+    receipt = message.additional_kwargs.get(RECEIPT_KEY)
+    return bool(receipt and message.content != receipt)
+
+
 def sanitize_tool_history(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
-    """Replace heavy tool payloads with receipts in all but the current turn."""
+    """Replace heavy tool payloads with receipts in all but the current turn.
+
+    The `MAX_RECENT_READ_FILES` most recent successful `read_file` outputs are
+    also kept expanded across turns so the model can reference recently read
+    files without re-reading them.
+    """
     current_turn = _last_tool_turn_start(messages)
+    recent_reads = set(
+        [i for i, m in enumerate(messages) if _is_retained_read(m)][
+            -MAX_RECENT_READ_FILES:
+        ]
+    )
     result: list[AnyMessage] = []
     for index, message in enumerate(messages):
-        if isinstance(message, ToolMessage) and index < current_turn:
+        if (
+            isinstance(message, ToolMessage)
+            and index < current_turn
+            and index not in recent_reads
+        ):
             receipt = message.additional_kwargs.get(RECEIPT_KEY)
             if receipt and message.content != receipt:
                 message = message.model_copy(update={"content": receipt})
