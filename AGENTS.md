@@ -47,6 +47,7 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Ruff: line length 80, rules `E,F,I,B,UP,SIM,RUF`. Keep imports sorted.
 - Use `from __future__ import annotations` and full type hints; package ships `py.typed`.
 - Use snake_case modules/functions, PascalCase classes and UPPER_SNAKE_CASE constants.
+- Comment architectural decisions and non-trivial logic inline—explain *why*, not *what*.
 - Tests use `tests/test_<area>.py`; reuse deterministic fake agents and temporary git repositories,
   not live providers or credentials. Add regression coverage for changed behavior, especially
   replay, interruption, permission checks and failure recovery.
