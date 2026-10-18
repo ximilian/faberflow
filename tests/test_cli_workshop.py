@@ -612,7 +612,9 @@ class _Answer:
 
 
 def _scripted_questionary(
-    monkeypatch: pytest.MonkeyPatch, picks: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch,
+    picks: dict[str, object],
+    text: object = "be precise",
 ) -> list[str]:
     asked: list[str] = []
 
@@ -626,7 +628,7 @@ def _scripted_questionary(
     monkeypatch.setattr("faberflow.cli.questionary.select", select)
     monkeypatch.setattr(
         "faberflow.cli.questionary.text",
-        lambda message, **_: _Answer("be precise"),
+        lambda message, **_: _Answer(text),
     )
     return asked
 
@@ -688,6 +690,40 @@ def test_run_command_end_to_end(
     assert "No blocked tasks." in result.output
     result = runner.invoke(app, ["run", "--resume", "-s", "never-started"])
     assert result.exit_code == 1 and "does not exist" in result.output
+
+
+def test_cancelling_retry_guidance_does_not_resume_task(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
+    monkeypatch.setattr(
+        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
+    fake_suite.green_failures["t-mul"] = 10
+    _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
+    result = runner.invoke(
+        app, ["run", "-s", "cli-cancel", "-o", "Add operations"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "faberflow run --resume" in result.output
+
+    resumed: list[object] = []
+    monkeypatch.setattr(
+        "faberflow.cli.resume_task", lambda *a: resumed.append(a)
+    )
+    asked = _scripted_questionary(
+        monkeypatch,
+        {
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-mul": "retry",
+        },
+        text=None,
+    )
+    result = runner.invoke(app, ["run", "--resume"])
+    assert result.exit_code == 0, result.output
+    assert asked[-1].startswith("Action for t-mul")
+    assert resumed == []
 
 
 def _cli_suite(monkeypatch: pytest.MonkeyPatch, project, fake_suite) -> None:

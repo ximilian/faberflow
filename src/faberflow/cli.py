@@ -322,8 +322,9 @@ def _render_plan(state: MasterState, usage: str = "") -> None:
         console.print(contracts)
 
 
-def _ask_feedback(prompt: str) -> str:
-    return questionary.text(prompt).ask() or ""
+def _ask_feedback(prompt: str) -> str | None:
+    """Free-text answer; None means the user cancelled (Ctrl-C)."""
+    return questionary.text(prompt).ask()
 
 
 def _ask_task_approval(
@@ -344,11 +345,11 @@ def _ask_task_approval(
         ).ask()
         if action is None:
             return None
-        feedback = (
-            _ask_feedback("Guidance for the architect:")
-            if action == "retry"
-            else ""
-        )
+        feedback = ""
+        if action == "retry":
+            feedback = _ask_feedback("Guidance for the architect:")
+            if feedback is None:
+                return None
         return HumanDecision(action=action, feedback=feedback)
     _render_plan(state, usage=usage)
     action = questionary.select(
@@ -356,11 +357,11 @@ def _ask_task_approval(
     ).ask()
     if action is None:
         return None
-    feedback = (
-        _ask_feedback("Feedback for the architect:")
-        if action == "reject"
-        else ""
-    )
+    feedback = ""
+    if action == "reject":
+        feedback = _ask_feedback("Feedback for the architect:")
+        if feedback is None:
+            return None
     return HumanDecision(action=action, feedback=feedback)
 
 
@@ -624,11 +625,11 @@ def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
     ).ask()
     if action is None:
         return
-    feedback = (
-        _ask_feedback("Guidance for the agent (optional):")
-        if action == "retry"
-        else ""
-    )
+    feedback = ""
+    if action == "retry":
+        feedback = _ask_feedback("Guidance for the agent (optional):")
+        if feedback is None:
+            return
     _resume_one(graphs, choice, HumanDecision(action=action, feedback=feedback))
 
 
