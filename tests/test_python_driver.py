@@ -168,6 +168,32 @@ def test_upsert_module_statement(py: PythonDriver) -> None:
     assert "type Size = int" in out
 
 
+def test_upsert_module_statement_places_after_referenced_defs(
+    py: PythonDriver,
+) -> None:
+    out = py.upsert_module_statement(
+        SOURCE, "variable", "_STEPS", "_STEPS = {1: helper}"
+    )
+    assert out.index("def helper") < out.index("_STEPS = {1: helper}")
+    ns: dict[str, object] = {}
+    exec(compile(out, "m.py", "exec"), ns)
+    assert ns["_STEPS"] == {1: ns["helper"]}
+
+    # Updating an earlier header constant so it references a function moves it
+    # below that function instead of leaving a forward NameError in the header.
+    header_first = py.upsert_module_statement(
+        SOURCE, "variable", "_STEPS", "_STEPS: dict = {}"
+    )
+    assert header_first.index("_STEPS") < header_first.index("class Box")
+    relocated = py.upsert_module_statement(
+        header_first, "variable", "_STEPS", "_STEPS = {1: helper}"
+    )
+    assert relocated.index("def helper") < relocated.index(
+        "_STEPS = {1: helper}"
+    )
+    assert relocated.count("_STEPS") == 1
+
+
 @pytest.mark.parametrize(
     ("kind", "name", "code"),
     [

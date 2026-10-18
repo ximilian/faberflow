@@ -604,14 +604,33 @@ class PythonDriver(LanguageDriver):
                 f"assigning {variable_name!r}"
             )
         new_node = new_nodes[0]
+        used = {
+            n.id
+            for n in ast.walk(ast.parse(statement_code))
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        }
         body: list[cst.BaseStatement] = list(module.body)
+        last_ref = max(
+            (i for i, s in enumerate(body) if _def_name(s) in used),
+            default=-1,
+        )
         for index, stmt in enumerate(body):
             if variable_name in _assigned_names(stmt):
-                body[index] = new_node.with_changes(
-                    leading_lines=_leading_lines(stmt)
-                )
-                return module.with_changes(body=body).code
-        body.insert(_header_end(body), new_node)
+                if index > last_ref:
+                    body[index] = new_node.with_changes(
+                        leading_lines=_leading_lines(stmt)
+                    )
+                    return module.with_changes(body=body).code
+                body.pop(index)
+                last_ref -= 1
+                break
+        if last_ref >= 0:
+            spaced = new_node.with_changes(
+                leading_lines=[cst.EmptyLine(indent=False)] * 2
+            )
+            body.insert(last_ref + 1, spaced)
+        else:
+            body.insert(_header_end(body), new_node)
         return module.with_changes(body=body).code
 
     def add_import(self, source: str, import_statement: str) -> str:
