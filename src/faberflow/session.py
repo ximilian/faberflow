@@ -433,3 +433,98 @@ def reset_project(paths: ProjectPaths, plan: ResetPlan) -> None:
     for path in plan.state_files:
         path.unlink(missing_ok=True)
     manager.prune()
+
+
+@dataclass(frozen=True)
+class SessionResetPlan:
+    session_id: str
+    worktrees: list[WorktreeDir]
+    branches: list[str]
+    threads: list[str]
+    operations: list[str]
+    logs: bool
+    session_pointer: bool
+
+    @property
+    def empty(self) -> bool:
+        return not (
+            self.worktrees
+            or self.branches
+            or self.threads
+            or self.operations
+            or self.logs
+            or self.session_pointer
+        )
+
+
+def session_reset_plan(
+    paths: ProjectPaths,
+    saver: SqliteSaver | None,
+    session_id: str,
+    branch_prefix: str,
+    base_branch: str,
+) -> SessionResetPlan:
+    """Everything resetting one session would erase; base branch excluded."""
+    refs = git.run_git(
+        paths.root,
+        "for-each-ref",
+        "--format=%(refname)",
+        f"refs/heads/{branch_prefix}/{session_id}/",
+    )
+    branches = [ref.removeprefix("refs/heads/") for ref in refs.splitlines()]
+    threads: list[str] = []
+    if saver is not None:
+        master_threads = [
+            t for t in list_thread_ids(saver, session_id) if t == session_id
+        ]
+        child_threads = [
+            t
+            for t in list_thread_ids(saver, f"{session_id}:task:")
+            if (parsed := parse_task_thread_id(t)) is not None
+            and parsed[0] == session_id
+        ]
+        threads = [*master_threads, *child_threads]
+    return SessionResetPlan(
+        session_id=session_id,
+        worktrees=[
+            wt
+            for wt in WorktreeManager(paths).list_dirs()
+            if wt.session_id == session_id
+        ],
+        branches=[name for name in branches if name != base_branch],
+        threads=threads,
+        operations=operations.list_prefix(paths.root, f"{session_id}:"),
+        logs=paths.session_logs(session_id).exists(),
+        session_pointer=paths.read_current_session() == session_id,
+    )
+
+
+def reset_session(
+    paths: ProjectPaths,
+    saver: SqliteSaver | None,
+    plan: SessionResetPlan,
+) -> None:
+    """Erase one session's worktrees, branches, checkpoints, ops and logs."""
+    manager = WorktreeManager(paths)
+    for wt in plan.worktrees:
+        manager.remove(wt.path)
+    manager.prune()
+    session_wt_dir = paths.session_worktrees(plan.session_id)
+    if session_wt_dir.exists():
+        shutil.rmtree(session_wt_dir)
+    if paths.worktrees_dir.is_dir() and not any(paths.worktrees_dir.iterdir()):
+        paths.worktrees_dir.rmdir()
+    for branch in plan.branches:
+        git.run_git(paths.root, "branch", "-D", branch)
+    if saver is not None:
+        for thread_id in plan.threads:
+            saver.delete_thread(thread_id)
+    operations.delete_prefix(paths.root, f"{plan.session_id}:")
+    session_logs = paths.session_logs(plan.session_id)
+    if session_logs.exists():
+        shutil.rmtree(session_logs)
+    if paths.logs_dir.is_dir() and not any(paths.logs_dir.iterdir()):
+        paths.logs_dir.rmdir()
+    if plan.session_pointer:
+        paths.session_file.unlink(missing_ok=True)
+    manager.prune()

@@ -31,5 +31,5 @@ path.
    Independent features may start while others await their merge; dependants never see unmerged
    work.
 
-An aborted feature's session id cannot be reused: rename its `feature_id` in the roadmap to run it
-again.
+An aborted feature's session id cannot be reused as-is: run `faberflow reset -s <session>` (or
+rename its `feature_id` in the roadmap) to run it again.

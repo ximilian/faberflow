@@ -8,15 +8,21 @@ from typer.testing import CliRunner
 from faberflow import operations
 from faberflow.cli import app
 from faberflow.config import load_config
+from faberflow.graph import Runtime, build_graphs, master_config, thread_config
 from faberflow.paths import ProjectPaths
+from faberflow.persistence import list_thread_ids, open_checkpointer
 from faberflow.session import (
     SessionError,
     require_sandbox_state,
     reset_plan,
     reset_project,
+    reset_session,
+    session_reset_plan,
+    start_master,
 )
+from faberflow.state import TDDTaskState, TechnicalTask
 from faberflow.worktree import WorktreeManager
-from tests.conftest import git
+from tests.conftest import FakeSuite, git
 
 runner = CliRunner()
 
@@ -109,3 +115,136 @@ def test_reset_keeps_the_state_link_when_storage_is_reachable(
     reset_project(project, plan)
     assert project.state_db.is_symlink()
     assert not (target / "state.db").exists()
+
+
+def _seed_checkpointed_session(
+    project: ProjectPaths,
+    fake_suite: FakeSuite,
+    session_id: str,
+) -> None:
+    config = load_config(project)
+    with open_checkpointer(project.state_db) as saver:
+        rt = Runtime(
+            project,
+            config,
+            fake_suite,  # type: ignore[arg-type]
+        )
+        graphs = build_graphs(rt, saver)
+        start_master(graphs, session_id, f"objective {session_id}")
+        wt = project.task_worktree(session_id, "t1")
+        branch = f"{config.git.branch_prefix}/{session_id}/tasks/t1"
+        WorktreeManager(project).ensure(wt, branch, "HEAD")
+        task = TechnicalTask(
+            task_id="t1",
+            title="Task 1",
+            description="desc",
+            mutates_modules=["src/mod.py"],
+            test_files=["tests/test_mod.py"],
+        )
+        graphs.task.update_state(
+            thread_config(f"{session_id}:task:t1"),
+            TDDTaskState(
+                session_id=session_id,
+                task=task,
+                worktree_path=str(wt),
+                branch=branch,
+            ).model_dump(),
+        )
+
+
+def test_reset_session_erases_only_target_session_and_keeps_others(
+    project: ProjectPaths, fake_suite: FakeSuite
+) -> None:
+    _seed_checkpointed_session(project, fake_suite, "s1")
+    _seed_checkpointed_session(project, fake_suite, "s10")
+    project.write_current_session("s1")
+    config = load_config(project)
+
+    with open_checkpointer(project.state_db) as saver:
+        plan = session_reset_plan(
+            project,
+            saver,
+            "s1",
+            config.git.branch_prefix,
+            config.git.base_branch,
+        )
+        assert not plan.empty
+        assert [wt.session_id for wt in plan.worktrees] == ["s1"]
+        assert plan.branches == ["faberflow/s1/tasks/t1"]
+        assert sorted(plan.threads) == ["s1", "s1:task:t1"]
+        assert all(op.startswith("s1:") for op in plan.operations)
+        assert plan.logs is True
+        assert plan.session_pointer is True
+
+        reset_session(project, saver, plan)
+
+        rt = Runtime(
+            project,
+            config,
+            fake_suite,  # type: ignore[arg-type]
+        )
+        graphs = build_graphs(rt, saver)
+        remaining_threads = list_thread_ids(saver)
+        assert "s1" not in remaining_threads
+        assert "s1:task:t1" not in remaining_threads
+        assert "s10" in remaining_threads
+        assert "s10:task:t1" in remaining_threads
+        assert graphs.master.get_state(master_config("s1")).values == {}
+        assert graphs.master.get_state(master_config("s10")).values != {}
+
+    assert not project.session_worktrees("s1").exists()
+    assert project.task_worktree("s10", "t1").exists()
+    assert "faberflow/s1/tasks/t1" not in _branches(project)
+    assert "faberflow/s10/tasks/t1" in _branches(project)
+    assert operations.list_prefix(project.root, "s1:") == []
+    assert operations.list_prefix(project.root, "s10:") != []
+    assert not project.session_logs("s1").exists()
+    assert project.session_logs("s10").exists()
+    assert not project.session_file.exists()
+
+
+def test_reset_session_preserves_session_pointer_of_another_session(
+    project: ProjectPaths,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_checkpointed_session(project, fake_suite, "s1")
+    _seed_checkpointed_session(project, fake_suite, "s2")
+    project.write_current_session("s2")
+    monkeypatch.chdir(project.root)
+
+    result = runner.invoke(app, ["reset", "-s", "s1", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "Session s1 erased." in result.output
+    assert project.read_current_session() == "s2"
+    assert not project.session_worktrees("s1").exists()
+    assert project.session_worktrees("s2").exists()
+
+    again = runner.invoke(app, ["reset", "-s", "s1", "--yes"])
+    assert again.exit_code == 0, again.output
+    assert "Nothing to reset for session 's1'." in again.output
+
+
+def test_reset_session_removes_empty_parent_dirs_when_last_session(
+    project: ProjectPaths,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_checkpointed_session(project, fake_suite, "s1")
+    monkeypatch.chdir(project.root)
+
+    result = runner.invoke(app, ["reset", "--session", "s1", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert not project.worktrees_dir.exists()
+    assert not project.logs_dir.exists()
+    assert not operations.journal_path(project.root).exists()
+    assert project.state_db.exists()
+
+
+def test_reset_session_rejects_invalid_session_id(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    result = runner.invoke(app, ["reset", "-s", "../bad", "--yes"])
+    assert result.exit_code == 1
+    assert "Invalid session id" in result.output

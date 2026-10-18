@@ -109,6 +109,29 @@ def record(worktree: Path, operation: str, result: dict[str, Any]) -> None:
     )
 
 
+def list_prefix(worktree: Path, prefix: str) -> list[str]:
+    """Return sorted operation ids in `worktree` starting with `prefix`."""
+    return sorted(
+        k for k in _load(journal_path(worktree)) if k.startswith(prefix)
+    )
+
+
+def delete_prefix(worktree: Path, prefix: str) -> list[str]:
+    """Remove all journal entries whose operation id starts with `prefix`."""
+    path = journal_path(worktree)
+    entries = _load(path)
+    removed = sorted(k for k in entries if k.startswith(prefix))
+    if not removed:
+        return []
+    for key in removed:
+        del entries[key]
+    if entries:
+        _save(path, entries)
+    else:
+        path.unlink(missing_ok=True)
+    return removed
+
+
 def authorize_retry(worktree: Path, operation: str, attempt: int) -> bool:
     """Allow one new attempt after `attempt` was left unfinished.
 

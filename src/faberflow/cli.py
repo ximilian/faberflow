@@ -18,7 +18,7 @@ from rich.table import Table
 
 from faberflow import format_version
 from faberflow.agents import LLMAgentSuite
-from faberflow.config import ConfigError, load_config
+from faberflow.config import ConfigError, FaberflowConfig, load_config
 from faberflow.docs import render_document
 from faberflow.drivers import LANGUAGES, detect_language
 from faberflow.drivers.go_driver import GoToolchainError
@@ -67,6 +67,7 @@ from faberflow.roadmap import (
 from faberflow.scaffold import scaffold
 from faberflow.session import (
     BlockedTask,
+    Orphan,
     SessionError,
     apply_gate_decision,
     continue_master,
@@ -78,9 +79,11 @@ from faberflow.session import (
     require_sandbox_state,
     reset_plan,
     reset_project,
+    reset_session,
     reset_task_worktree,
     resume_task,
     roadmap_progress,
+    session_reset_plan,
     start_master,
 )
 from faberflow.state import (
@@ -300,109 +303,128 @@ def _ask_feedback(prompt: str) -> str:
     return questionary.text(prompt).ask() or ""
 
 
-def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
-    if node == GATE_TASK_APPROVAL:
-        if state.plan is None:
-            console.print(
-                Panel(
-                    f"The architect produced {state.plan_attempts} invalid "
-                    f"plans:\n{state.plan_diagnostics}",
-                    title="Planning failed",
-                    border_style="red",
-                )
+def _ask_task_approval(state: MasterState) -> HumanDecision | None:
+    if state.plan is None:
+        console.print(
+            Panel(
+                f"The architect produced {state.plan_attempts} invalid "
+                f"plans:\n{state.plan_diagnostics}",
+                title="Planning failed",
+                border_style="red",
             )
-            action = questionary.select(
-                "Retry planning?", choices=["retry", "abort"]
-            ).ask()
-            if action is None:
-                return None
-            feedback = (
-                _ask_feedback("Guidance for the architect:")
-                if action == "retry"
-                else ""
-            )
-            return HumanDecision(action=action, feedback=feedback)
-        _render_plan(state)
+        )
         action = questionary.select(
-            "Approve the task plan?", choices=["approve", "reject", "abort"]
+            "Retry planning?", choices=["retry", "abort"]
         ).ask()
         if action is None:
             return None
         feedback = (
-            _ask_feedback("Feedback for the architect:")
-            if action == "reject"
+            _ask_feedback("Guidance for the architect:")
+            if action == "retry"
             else ""
         )
         return HumanDecision(action=action, feedback=feedback)
-    if node == GATE_MERGE_CONFLICT:
-        conflict = state.merge_conflict
-        files = (
-            ", ".join(conflict.files) if conflict and conflict.files else "-"
+    _render_plan(state)
+    action = questionary.select(
+        "Approve the task plan?", choices=["approve", "reject", "abort"]
+    ).ask()
+    if action is None:
+        return None
+    feedback = (
+        _ask_feedback("Feedback for the architect:")
+        if action == "reject"
+        else ""
+    )
+    return HumanDecision(action=action, feedback=feedback)
+
+
+def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
+    conflict = state.merge_conflict
+    files = ", ".join(conflict.files) if conflict and conflict.files else "-"
+    recovery = state.recovery
+    if recovery is not None and (
+        recovery.kind is RecoveryKind.UNCERTAIN_OPERATION
+    ):
+        body = (
+            f"Agent: {recovery.resume_node} (attempt {recovery.attempt})\n"
+            f"Worktree: {state.integration_path}\n"
+            f"{conflict.details if conflict else ''}\n\n"
+            "Retry runs the agent again on the current worktree."
         )
-        choices = ["resume", "abort"]
-        recovery = state.recovery
-        if recovery is not None and (
-            recovery.kind is RecoveryKind.UNCERTAIN_OPERATION
-        ):
-            body = (
-                f"Agent: {recovery.resume_node} (attempt {recovery.attempt})\n"
-                f"Worktree: {state.integration_path}\n"
-                f"{conflict.details if conflict else ''}\n\n"
-                "Retry runs the agent again on the current worktree."
-            )
-            title = "Agent run interrupted"
-            choices = ["retry", "abort"]
-        elif recovery is not None:
-            body = (
-                f"Step: {recovery.resume_node}\n"
-                f"Worktree: {state.integration_path}\n"
-                f"Files: {files}\n"
-                f"{conflict.details if conflict else ''}\n\n"
-                f"Resume re-runs {recovery.resume_node}; nothing is "
-                "committed for you."
-            )
-            title = "Verification paused"
-        else:
-            body = (
-                f"Task: {conflict.task_id if conflict else state.current_merge}"
-                f"\nFiles: {files}\n"
-                f"{conflict.details if conflict else ''}\n\n"
-                f"Resolve manually in {state.integration_path} "
-                "(merge the task branch and commit), then resume."
-            )
-            title = "Merge / integration conflict"
-        console.print(Panel(body, title=title, border_style="red"))
-        if (
-            state.recovery is None
-            and state.latest_test_result
-            and not state.latest_test_result.passed
-        ):
-            console.print(
-                Panel(
-                    state.latest_test_result.output or "(no output)",
-                    title="Latest unit test output",
-                )
-            )
-        action = questionary.select("Action:", choices=choices).ask()
-        return HumanDecision(action=action) if action else None
-    if node == GATE_INTEGRATION:
+        return Panel(body, title="Agent run interrupted", border_style="red"), [
+            "retry",
+            "abort",
+        ]
+    if recovery is not None:
+        body = (
+            f"Step: {recovery.resume_node}\n"
+            f"Worktree: {state.integration_path}\n"
+            f"Files: {files}\n"
+            f"{conflict.details if conflict else ''}\n\n"
+            f"Resume re-runs {recovery.resume_node}; nothing is "
+            "committed for you."
+        )
+        return Panel(body, title="Verification paused", border_style="red"), [
+            "resume",
+            "abort",
+        ]
+    body = (
+        f"Task: {conflict.task_id if conflict else state.current_merge}"
+        f"\nFiles: {files}\n"
+        f"{conflict.details if conflict else ''}\n\n"
+        f"Resolve manually in {state.integration_path} "
+        "(merge the task branch and commit), then resume."
+    )
+    return Panel(
+        body, title="Merge / integration conflict", border_style="red"
+    ), ["resume", "abort"]
+
+
+def _ask_merge_conflict(state: MasterState) -> HumanDecision | None:
+    panel, choices = _conflict_panel(state)
+    console.print(panel)
+    if (
+        state.recovery is None
+        and state.latest_test_result
+        and not state.latest_test_result.passed
+    ):
         console.print(
             Panel(
-                f"Integration branch: [bold]{state.integration_branch}[/]\n"
-                f"Worktree: {state.integration_path}\n"
-                f"Verified commit: [bold]{state.verified_commit[:12]}[/] "
-                "(docs updated, full suite passed)\n"
-                f"Merged tasks: {', '.join(state.merged) or '-'}\n\n"
-                "Run your manual end-to-end checks in the integration "
-                "worktree before approving. Any change re-runs verification.",
-                title="Human integration gate",
-                border_style="green",
+                state.latest_test_result.output or "(no output)",
+                title="Latest unit test output",
             )
         )
-        action = questionary.select(
-            "Approve integration?", choices=["approve", "abort"]
-        ).ask()
-        return HumanDecision(action=action) if action else None
+    action = questionary.select("Action:", choices=choices).ask()
+    return HumanDecision(action=action) if action else None
+
+
+def _ask_integration(state: MasterState) -> HumanDecision | None:
+    console.print(
+        Panel(
+            f"Integration branch: [bold]{state.integration_branch}[/]\n"
+            f"Worktree: {state.integration_path}\n"
+            f"Verified commit: [bold]{state.verified_commit[:12]}[/] "
+            "(docs updated, full suite passed)\n"
+            f"Merged tasks: {', '.join(state.merged) or '-'}\n\n"
+            "Run your manual end-to-end checks in the integration "
+            "worktree before approving. Any change re-runs verification.",
+            title="Human integration gate",
+            border_style="green",
+        )
+    )
+    action = questionary.select(
+        "Approve integration?", choices=["approve", "abort"]
+    ).ask()
+    return HumanDecision(action=action) if action else None
+
+
+def _ask_gate(node: str, state: MasterState) -> HumanDecision | None:
+    if node == GATE_TASK_APPROVAL:
+        return _ask_task_approval(state)
+    if node == GATE_MERGE_CONFLICT:
+        return _ask_merge_conflict(state)
+    if node == GATE_INTEGRATION:
+        return _ask_integration(state)
     return None
 
 
@@ -430,6 +452,37 @@ def _report_environment_block(state: MasterState) -> None:
     )
 
 
+def _report_finished(session_id: str, state: MasterState) -> None:
+    console.print(
+        f"[bold green]Session {session_id} finished[/] — phase: {state.phase}"
+    )
+    if state.error:
+        console.print(f"[red]{state.error}[/]")
+    if state.approved_commit:
+        console.print(f"Approved commit: [bold]{state.approved_commit}[/]")
+    if state.integration_branch:
+        console.print(
+            f"Integration branch: [bold]{state.integration_branch}[/]"
+        )
+
+
+def _drive_gate(
+    graphs: Graphs, session_id: str, node: str, state: MasterState
+) -> bool:
+    decision = _ask_gate(node, state)
+    if decision is None:
+        console.print("Paused. Re-run [bold]faberflow run[/] to continue.")
+        return False
+    apply_gate_decision(graphs, session_id, GATE_DECISION_FIELD[node], decision)
+    with LiveActivity(
+        console,
+        graphs.runtime,
+        f"Running after {format_node(node)}...",
+    ):
+        continue_master(graphs, session_id)
+    return True
+
+
 def _drive(graphs: Graphs, session_id: str) -> None:
     synced = False
     while True:
@@ -437,38 +490,12 @@ def _drive(graphs: Graphs, session_id: str) -> None:
         if state is None:
             return
         if not pending:
-            console.print(
-                f"[bold green]Session {session_id} finished[/] "
-                f"— phase: {state.phase}"
-            )
-            if state.error:
-                console.print(f"[red]{state.error}[/]")
-            if state.approved_commit:
-                console.print(
-                    f"Approved commit: [bold]{state.approved_commit}[/]"
-                )
-            if state.integration_branch:
-                console.print(
-                    f"Integration branch: [bold]{state.integration_branch}[/]"
-                )
+            _report_finished(session_id, state)
             return
         node = pending[0]
         if node in GATE_DECISION_FIELD:
-            decision = _ask_gate(node, state)
-            if decision is None:
-                console.print(
-                    "Paused. Re-run [bold]faberflow run[/] to continue."
-                )
+            if not _drive_gate(graphs, session_id, node, state):
                 return
-            apply_gate_decision(
-                graphs, session_id, GATE_DECISION_FIELD[node], decision
-            )
-            with LiveActivity(
-                console,
-                graphs.runtime,
-                f"Running after {format_node(node)}...",
-            ):
-                continue_master(graphs, session_id)
         elif node == GATE_BLOCKED_TASKS:
             if synced:
                 _print_tasks(graphs, state)
@@ -519,14 +546,9 @@ def _resume_one(
     console.print(f"Task {choice.task_id}: {status} {paused}")
 
 
-def _resume_blocked(
-    graphs: Graphs, saver: SqliteSaver, session_id: str
-) -> None:
-    blocked = list_blocked_tasks(graphs, saver, session_id)
-    if not blocked:
-        console.print("No blocked tasks.")
-        return
-    environment = [b for b in blocked if b.recovery in _ENVIRONMENT_RECOVERIES]
+def _blocked_choices(
+    blocked: list[BlockedTask], environment: list[BlockedTask]
+) -> list[questionary.Choice]:
     choices = [
         questionary.Choice(
             title=f"{b.task_id} · {b.node} · {b.reason[:90]}", value=b
@@ -544,18 +566,10 @@ def _resume_blocked(
                 value=_RESUME_ALL,
             ),
         )
-    choice: BlockedTask | str | None = questionary.select(
-        "Select a blocked task:", choices=choices
-    ).ask()
-    if choice is None:
-        return
-    if isinstance(choice, str):
-        # The tasks that hit the error re-verify first; the rest follow.
-        for task in sorted(
-            environment, key=lambda b: b.recovery is not RecoveryKind.INFRA
-        ):
-            _resume_one(graphs, task, HumanDecision(action="resume"))
-        return
+    return choices
+
+
+def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
     action = questionary.select(
         f"Action for {choice.task_id} ({choice.retries}):",
         choices=choice.actions,
@@ -570,12 +584,58 @@ def _resume_blocked(
     _resume_one(graphs, choice, HumanDecision(action=action, feedback=feedback))
 
 
+def _resume_blocked(
+    graphs: Graphs, saver: SqliteSaver, session_id: str
+) -> None:
+    blocked = list_blocked_tasks(graphs, saver, session_id)
+    if not blocked:
+        console.print("No blocked tasks.")
+        return
+    environment = [b for b in blocked if b.recovery in _ENVIRONMENT_RECOVERIES]
+    choice: BlockedTask | str | None = questionary.select(
+        "Select a blocked task:", choices=_blocked_choices(blocked, environment)
+    ).ask()
+    if choice is None:
+        return
+    if isinstance(choice, str):
+        # The tasks that hit the error re-verify first; the rest follow.
+        for task in sorted(
+            environment, key=lambda b: b.recovery is not RecoveryKind.INFRA
+        ):
+            _resume_one(graphs, task, HumanDecision(action="resume"))
+        return
+    _prompt_and_resume_one(graphs, choice)
+
+
 ResumeOpt = Annotated[
     bool,
     typer.Option(
         "--resume", help="Unblock a paused task thread interactively."
     ),
 ]
+
+
+def _ensure_session(paths: ProjectPaths, session: str | None) -> str:
+    session_id = session or paths.read_current_session()
+    if not session_id:
+        session_id = questionary.text("Session id:").ask()
+    session_id = validate_identifier(session_id or "", "session id")
+    paths.write_current_session(session_id)
+    return session_id
+
+
+def _start_new_session(
+    graphs: Graphs, session_id: str, objective: str | None
+) -> None:
+    objective = objective or questionary.text("Objective:").ask()
+    if not objective:
+        raise SessionError("an objective is required to start a session")
+    with LiveActivity(
+        console,
+        graphs.runtime,
+        "Planning (context → analyst → architect)...",
+    ):
+        start_master(graphs, session_id, objective)
 
 
 @app.command(
@@ -597,11 +657,7 @@ def run(
     """\\[sandbox] Start or continue a session; --resume unblocks tasks."""
     with _cli_errors():
         paths = ProjectPaths.discover()
-        session_id = session or paths.read_current_session()
-        if not session_id:
-            session_id = questionary.text("Session id:").ask()
-        session_id = validate_identifier(session_id or "", "session id")
-        paths.write_current_session(session_id)
+        session_id = _ensure_session(paths, session)
         with _open(paths, with_llm=True, mutating=True) as (
             _rt,
             graphs,
@@ -613,17 +669,7 @@ def run(
             if state is None:
                 if resume:
                     raise SessionError(f"session {session_id!r} does not exist")
-                objective = objective or questionary.text("Objective:").ask()
-                if not objective:
-                    raise SessionError(
-                        "an objective is required to start a session"
-                    )
-                with LiveActivity(
-                    console,
-                    graphs.runtime,
-                    "Planning (context → analyst → architect)...",
-                ):
-                    start_master(graphs, session_id, objective)
+                _start_new_session(graphs, session_id, objective)
             _drive(graphs, session_id)
 
 
@@ -663,6 +709,25 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
     console.print(table)
 
 
+def _print_status_summary(
+    session_id: str, state: MasterState, pending: tuple[str, ...]
+) -> None:
+    summary = Table.grid(padding=(0, 2))
+    summary.add_row("Session", session_id)
+    summary.add_row("Objective", state.objective)
+    summary.add_row("Phase", str(state.phase))
+    summary.add_row("Active node", pending[0] if pending else "(finished)")
+    if pending and pending[0] in GATE_DECISION_FIELD:
+        summary.add_row("Pending approval", f"[bold yellow]{pending[0]}[/]")
+    if state.integration_branch:
+        merged = ", ".join(state.merged) or "-"
+        summary.add_row(
+            "Integration",
+            f"{state.integration_branch} (merged: {merged})",
+        )
+    console.print(Panel(summary, title="Faberflow status"))
+
+
 @app.command(epilog="Blocked tasks: faberflow run --resume.")
 def status(session: SessionOpt = None) -> None:
     """\\[sandbox] Show active nodes, pending approvals and blocked tasks."""
@@ -673,24 +738,7 @@ def status(session: SessionOpt = None) -> None:
             state, pending = _master_state(graphs, session_id)
             if state is None:
                 raise SessionError(f"session {session_id!r} not found")
-            summary = Table.grid(padding=(0, 2))
-            summary.add_row("Session", session_id)
-            summary.add_row("Objective", state.objective)
-            summary.add_row("Phase", str(state.phase))
-            summary.add_row(
-                "Active node", pending[0] if pending else "(finished)"
-            )
-            if pending and pending[0] in GATE_DECISION_FIELD:
-                summary.add_row(
-                    "Pending approval", f"[bold yellow]{pending[0]}[/]"
-                )
-            if state.integration_branch:
-                merged = ", ".join(state.merged) or "-"
-                summary.add_row(
-                    "Integration",
-                    f"{state.integration_branch} (merged: {merged})",
-                )
-            console.print(Panel(summary, title="Faberflow status"))
+            _print_status_summary(session_id, state, pending)
             if state.tasks:
                 _print_tasks(graphs, state)
 
@@ -721,6 +769,19 @@ def docs(
     )
     if count == 0:
         console.print("[dim]No Mermaid diagrams found.[/]")
+
+
+def _print_orphans(paths: ProjectPaths, orphans: list[Orphan]) -> None:
+    table = Table(title="Orphaned worktrees")
+    for column in ("Path", "Reason", "Dirty"):
+        table.add_column(column)
+    for orphan in orphans:
+        table.add_row(
+            str(orphan.worktree.path.relative_to(paths.root)),
+            orphan.reason,
+            "[red]yes[/]" if orphan.dirty else "no",
+        )
+    console.print(table)
 
 
 @app.command(epilog="Dirty worktrees are kept unless --discard-dirty is given.")
@@ -755,16 +816,7 @@ def gc(
                 rt.worktrees.prune()
                 console.print("No orphaned worktrees.")
                 return
-            table = Table(title="Orphaned worktrees")
-            for column in ("Path", "Reason", "Dirty"):
-                table.add_column(column)
-            for orphan in orphans:
-                table.add_row(
-                    str(orphan.worktree.path.relative_to(paths.root)),
-                    orphan.reason,
-                    "[red]yes[/]" if orphan.dirty else "no",
-                )
-            console.print(table)
+            _print_orphans(paths, orphans)
             if (
                 not yes
                 and not questionary.confirm(
@@ -822,6 +874,99 @@ def reset_worktree(
         )
 
 
+def _print_reset_table(title: str, rows: list[tuple[str, str]]) -> None:
+    table = Table(title=title)
+    table.add_column("Kind")
+    table.add_column("Items")
+    for kind, items in rows:
+        table.add_row(kind, items)
+    console.print(table)
+
+
+def _reset_single_session(
+    paths: ProjectPaths,
+    config: FaberflowConfig,
+    session: str,
+    *,
+    yes: bool,
+) -> None:
+    session_id = validate_identifier(session, "session id")
+    with ExitStack() as stack:
+        saver: SqliteSaver | None = None
+        if paths.state_db.resolve().exists():
+            saver = stack.enter_context(open_checkpointer(paths.state_db))
+        stack.enter_context(project_lock(paths.state_db))
+        splan = session_reset_plan(
+            paths,
+            saver,
+            session_id,
+            config.git.branch_prefix,
+            config.git.base_branch,
+        )
+        if splan.empty:
+            console.print(f"Nothing to reset for session {session_id!r}.")
+            return
+        _print_reset_table(
+            f"Session {session_id!r} state to erase",
+            [
+                ("worktrees", str(len(splan.worktrees))),
+                ("branches", "\n".join(splan.branches) or "0"),
+                ("threads", str(len(splan.threads))),
+                ("operations", str(len(splan.operations))),
+                ("logs", "yes" if splan.logs else "no"),
+                ("session pointer", "yes" if splan.session_pointer else "no"),
+            ],
+        )
+        if (
+            not yes
+            and not questionary.confirm(
+                f"Erase all state for session {session_id!r}? "
+                "Uncommitted worktree changes will be lost.",
+                default=False,
+            ).ask()
+        ):
+            console.print("Aborted.")
+            return
+        reset_session(paths, saver, splan)
+    console.print(f"Session {session_id} erased.")
+
+
+def _reset_all_sessions(
+    paths: ProjectPaths, config: FaberflowConfig, *, yes: bool
+) -> None:
+    with project_lock(paths.state_db):
+        plan = reset_plan(
+            paths, config.git.branch_prefix, config.git.base_branch
+        )
+        if plan.empty:
+            console.print("Nothing to reset.")
+            return
+        _print_reset_table(
+            "Faberflow state to erase",
+            [
+                ("worktrees", str(len(plan.worktrees))),
+                ("branches", "\n".join(plan.branches) or "0"),
+                ("state files", str(len(plan.state_files))),
+                ("logs", "yes" if plan.logs else "no"),
+                ("session pointer", "yes" if plan.session_pointer else "no"),
+            ],
+        )
+        if (
+            not yes
+            and not questionary.confirm(
+                "Erase all Faberflow state in this project? "
+                "Uncommitted worktree changes will be lost.",
+                default=False,
+            ).ask()
+        ):
+            console.print("Aborted.")
+            return
+        reset_project(paths, plan)
+    console.print(
+        "Faberflow state erased. The next `faberflow run` starts fresh."
+    )
+
+
 @app.command(
     epilog=(
         "Keeps config, roadmap and the base branch. "
@@ -829,47 +974,27 @@ def reset_worktree(
     )
 )
 def reset(
+    session: Annotated[
+        str | None,
+        typer.Option(
+            "--session",
+            "-s",
+            help="Erase only this session instead of all sessions.",
+        ),
+    ] = None,
     yes: Annotated[
         bool, typer.Option("--yes", "-y", help="Skip confirmation.")
     ] = False,
 ) -> None:
-    """\\[sandbox] Erase all sessions: worktrees, branches, state, logs."""
+    """\\[sandbox] Erase all sessions (or one with --session)."""
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
         require_sandbox_state(paths)
-        with project_lock(paths.state_db):
-            plan = reset_plan(
-                paths, config.git.branch_prefix, config.git.base_branch
-            )
-            if plan.empty:
-                console.print("Nothing to reset.")
-                return
-            table = Table(title="Faberflow state to erase")
-            table.add_column("Kind")
-            table.add_column("Items")
-            table.add_row("worktrees", str(len(plan.worktrees)))
-            table.add_row("branches", "\n".join(plan.branches) or "0")
-            table.add_row("state files", str(len(plan.state_files)))
-            table.add_row("logs", "yes" if plan.logs else "no")
-            table.add_row(
-                "session pointer", "yes" if plan.session_pointer else "no"
-            )
-            console.print(table)
-            if (
-                not yes
-                and not questionary.confirm(
-                    "Erase all Faberflow state in this project? "
-                    "Uncommitted worktree changes will be lost.",
-                    default=False,
-                ).ask()
-            ):
-                console.print("Aborted.")
-                return
-            reset_project(paths, plan)
-    console.print(
-        "Faberflow state erased. The next `faberflow run` starts fresh."
-    )
+        if session is not None:
+            _reset_single_session(paths, config, session, yes=yes)
+        else:
+            _reset_all_sessions(paths, config, yes=yes)
 
 
 @app.command()
@@ -1040,6 +1165,29 @@ def roadmap_status(file: RoadmapFile = None) -> None:
         _print_next(progress, base)
 
 
+def _start_roadmap_feature(
+    rt: Runtime, graphs: Graphs, roadmap: Roadmap, target: FeatureProgress
+) -> None:
+    feature = target.feature
+    rt.audit(target.session_id).master(
+        "roadmap_feature_start",
+        milestone=roadmap.milestone_id,
+        feature=feature.feature_id,
+        depends_on=feature.depends_on,
+    )
+    with LiveActivity(
+        console,
+        graphs.runtime,
+        f"Planning {format_task(feature.feature_id)} "
+        "(context → analyst → architect)...",
+    ):
+        start_master(
+            graphs,
+            target.session_id,
+            feature_objective(roadmap, feature),
+        )
+
+
 @roadmap_app.command("run")
 def roadmap_run(
     file: RoadmapFile = None,
@@ -1065,24 +1213,7 @@ def roadmap_run(
             if resume:
                 _resume_blocked(graphs, saver, session_id)
             elif target.status is FeatureStatus.NOT_STARTED:
-                feature = target.feature
-                rt.audit(session_id).master(
-                    "roadmap_feature_start",
-                    milestone=roadmap.milestone_id,
-                    feature=feature.feature_id,
-                    depends_on=feature.depends_on,
-                )
-                with LiveActivity(
-                    console,
-                    graphs.runtime,
-                    f"Planning {format_task(feature.feature_id)} "
-                    "(context → analyst → architect)...",
-                ):
-                    start_master(
-                        graphs,
-                        session_id,
-                        feature_objective(roadmap, feature),
-                    )
+                _start_roadmap_feature(rt, graphs, roadmap, target)
             _drive(graphs, session_id)
             progress = roadmap_progress(rt, graphs, roadmap)
             current = next(p for p in progress if p.session_id == session_id)
