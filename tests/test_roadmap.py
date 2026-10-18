@@ -474,20 +474,42 @@ def test_cli_roadmap_run_resume_unblocks_the_active_feature(
     assert "No feature is in progress." in no_active.output
     assert project.read_current_session() is None
 
+    _scripted_questionary(monkeypatch, {"Approve the task plan?": None})
+    gate_paused = cli.invoke(app, ["roadmap", "run"])
+    assert gate_paused.exit_code == 0, gate_paused.output
+    assert "Re-run faberflow roadmap run to continue." in gate_paused.output
+
     runner_faults.infra_on = {2}
-    _scripted_questionary(
-        monkeypatch,
-        {
-            "Approve the task plan?": "approve",
-            "Select a blocked task:": lambda choices: choices[0].value,
-            "Action for t-add": "resume",
-            "Approve integration?": "approve",
-        },
-    )
+    fake_suite.green_failures["t-add"] = 10
+    _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
     paused = cli.invoke(app, ["roadmap", "run"])
     assert paused.exit_code == 1, paused.output
     assert "Tests cannot run" in paused.output
+    assert "faberflow roadmap run --resume" in paused.output
 
+    _scripted_questionary(
+        monkeypatch,
+        {
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-add": "resume",
+        },
+    )
+    task_blocked = cli.invoke(app, ["roadmap", "run", "--resume"])
+    assert task_blocked.exit_code == 0, task_blocked.output
+    assert (
+        "Use faberflow roadmap run --resume to unblock them"
+        in task_blocked.output
+    )
+
+    fake_suite.green_failures["t-add"] = 0
+    _scripted_questionary(
+        monkeypatch,
+        {
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-add": "retry",
+            "Approve integration?": "approve",
+        },
+    )
     resumed = cli.invoke(app, ["roadmap", "run", "--resume"])
     assert resumed.exit_code == 0, resumed.output
     assert "Session ms-add-op finished" in resumed.output

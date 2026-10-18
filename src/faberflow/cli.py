@@ -460,7 +460,9 @@ def _ask_gate(
     return None
 
 
-def _report_environment_block(state: MasterState) -> None:
+def _report_environment_block(
+    state: MasterState, run_cmd: str = "faberflow run"
+) -> None:
     infra = {
         task_id: record.error
         for task_id, record in state.tasks.items()
@@ -478,7 +480,7 @@ def _report_environment_block(state: MasterState) -> None:
         body += (
             f"\n\nStopped before calling an agent: {escape(', '.join(halted))}"
         )
-    body += "\n\nAfter fixing it, run [bold]faberflow run --resume[/]."
+    body += f"\n\nAfter fixing it, run [bold]{run_cmd} --resume[/]."
     console.print(
         Panel(body.strip(), title="Tests cannot run", border_style="red")
     )
@@ -503,12 +505,16 @@ def _report_finished(
 
 
 def _drive_gate(
-    graphs: Graphs, session_id: str, node: str, state: MasterState
+    graphs: Graphs,
+    session_id: str,
+    node: str,
+    state: MasterState,
+    run_cmd: str = "faberflow run",
 ) -> bool:
     usage = _session_usage_text(graphs.runtime, session_id)
     decision = _ask_gate(node, state, usage=usage)
     if decision is None:
-        console.print("Paused. Re-run [bold]faberflow run[/] to continue.")
+        console.print(f"Paused. Re-run [bold]{run_cmd}[/] to continue.")
         return False
     apply_gate_decision(graphs, session_id, GATE_DECISION_FIELD[node], decision)
     with LiveActivity(
@@ -520,7 +526,9 @@ def _drive_gate(
     return True
 
 
-def _drive(graphs: Graphs, session_id: str) -> None:
+def _drive(
+    graphs: Graphs, session_id: str, run_cmd: str = "faberflow run"
+) -> None:
     synced = False
     while True:
         state, pending = _master_state(graphs, session_id)
@@ -532,17 +540,17 @@ def _drive(graphs: Graphs, session_id: str) -> None:
             return
         node = pending[0]
         if node in GATE_DECISION_FIELD:
-            if not _drive_gate(graphs, session_id, node, state):
+            if not _drive_gate(graphs, session_id, node, state, run_cmd):
                 return
         elif node == GATE_BLOCKED_TASKS:
             if synced:
                 _print_tasks(graphs, state)
                 if environment_blocked(state.tasks):
-                    _report_environment_block(state)
+                    _report_environment_block(state, run_cmd)
                     raise typer.Exit(1)
                 console.print(
                     "Some tasks are blocked. "
-                    "Use [bold]faberflow run --resume[/] to unblock them, or "
+                    f"Use [bold]{run_cmd} --resume[/] to unblock them, or "
                     "[bold]faberflow reset-worktree <task_id>[/] to restart "
                     "one from scratch."
                 )
@@ -1340,7 +1348,7 @@ def roadmap_run(
                 _resume_blocked(graphs, saver, session_id)
             elif target.status is FeatureStatus.NOT_STARTED:
                 _start_roadmap_feature(rt, graphs, roadmap, target)
-            _drive(graphs, session_id)
+            _drive(graphs, session_id, run_cmd="faberflow roadmap run")
             progress = roadmap_progress(rt, graphs, roadmap)
             current = next(p for p in progress if p.session_id == session_id)
             if current.status is not FeatureStatus.IN_PROGRESS:
