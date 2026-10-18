@@ -226,6 +226,39 @@ def test_ensure_stub(py: PythonDriver) -> None:
     assert "def open(self)" in out
 
 
+def test_ensure_stub_hoists_imports_for_classes_and_methods(
+    py: PythonDriver,
+) -> None:
+    first = (
+        "from dataclasses import dataclass\n\n\n"
+        "@dataclass(frozen=True)\n"
+        "class First:\n"
+        "    x: int\n"
+    )
+    second_stub = (
+        "from dataclasses import dataclass\n"
+        "from datetime import date\n\n"
+        "@dataclass(frozen=True)\n"
+        "class Second:\n"
+        "    day: date\n"
+    )
+    out = py.ensure_stub(first, "Second", second_stub)
+    assert out.count("from dataclasses import dataclass") == 1
+    assert out.index("from datetime import date") < out.index("class First:")
+    assert out.index("class First:") < out.index("class Second:")
+
+    method_stub = (
+        "from pathlib import Path\n\n"
+        "def save(self, target: Path) -> None:\n"
+        "    raise NotImplementedError\n"
+    )
+    out = py.ensure_stub(out, "Second.save", method_stub)
+    assert out.index("from pathlib import Path") < out.index("class First:")
+    assert "def save(self, target: Path) -> None:" in out
+    py.check_syntax(out, "models.py")
+    assert py.ensure_stub(out, "JustImport", "import sys\n") != out
+
+
 def test_check_syntax_reports_location(py: PythonDriver) -> None:
     with pytest.raises(ASTParseError, match="line 2"):
         py.check_syntax("x = 1\ndef f(:\n", "bad.py")

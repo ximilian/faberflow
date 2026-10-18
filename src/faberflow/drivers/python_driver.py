@@ -492,6 +492,28 @@ class PythonDriver(LanguageDriver):
         body.insert(_import_insert_index(body), new_stmt)
         return module.with_changes(body=body).code
 
+    def ensure_stub(self, source: str, symbol: str, stub_code: str) -> str:
+        if self.has_symbol(source, symbol):
+            return source
+        module = _parse(textwrap.dedent(stub_code).strip("\n") + "\n", "<stub>")
+        decls: list[cst.BaseStatement] = []
+        updated = source
+        for stmt in module.body:
+            # Hoist stub imports to the module header instead of appending them
+            # at EOF or inside a target class body.
+            if isinstance(stmt, cst.SimpleStatementLine) and _is_import(stmt):
+                for small in stmt.body:
+                    updated = self.add_import(
+                        updated, module.code_for_node(small).strip()
+                    )
+            else:
+                decls.append(stmt)
+        if not decls:
+            return updated
+        code = module.with_changes(body=decls, header=[], footer=[]).code
+        parent, _, _ = symbol.rpartition(".")
+        return self.insert_node(updated, parent or None, code, "append")
+
     # ----------------------------------------------------- structural merge
 
     def units(self, source: str, filepath: str) -> list[Unit]:
