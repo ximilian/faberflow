@@ -259,6 +259,42 @@ def build_task_graph(
         worktree = Path(state.worktree_path)
         reverted = revert_unexpected(worktree, red_policy(state.task))
         changed = git.changed_paths(worktree)
+        prefix = (
+            f"PhaseRed may only write its declared test files "
+            f"(reverted: {', '.join(reverted)}). "
+            if reverted
+            else ""
+        )
+        # Reject hallucinated AgentReports (e.g. after hitting max_iterations
+        # without calling write_whole_file) before spawning pytest, which would
+        # otherwise report a misleading compilation/collection error on missing
+        # test files.
+        missing = [
+            rel
+            for rel in state.task.test_files
+            if not (worktree / rel).is_file()
+        ]
+        if missing or not changed:
+            reason = (
+                "PhaseRed did not create the declared test files "
+                f"(missing: {', '.join(missing)}); "
+                "call write_whole_file to write them."
+                if missing
+                else "PhaseRed made no changes to the declared test files "
+                f"({', '.join(state.task.test_files)}); "
+                "call write_whole_file to write failing tests."
+            )
+            retries = state.red_retries + 1
+            update: dict[str, Any] = {
+                "red_retries": retries,
+                "feedback": f"{prefix}{reason}",
+            }
+            if retries >= limits.max_red_retries:
+                return {
+                    **update,
+                    **_blocked(f"PhaseRed rejected {retries} times: {reason}"),
+                }
+            return {**update, "route": "phase_red"}
         guarded = run_guarded(
             runner,
             worktree,
@@ -270,12 +306,6 @@ def build_task_graph(
             return paused
         result = guarded.result
         verdict = evaluate_red(result)
-        prefix = (
-            f"PhaseRed may only write its declared test files "
-            f"(reverted: {', '.join(reverted)}). "
-            if reverted
-            else ""
-        )
         if verdict.accepted:
             git.commit_all(
                 worktree,

@@ -135,6 +135,30 @@ def test_red_rejects_tests_that_pass_and_blocks(
     assert done.status is TaskStatus.COMPLETED
 
 
+def test_red_rejects_missing_or_unchanged_test_files_without_running_pytest(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+
+    def noop_red(task, contracts, feedback, cfg, audit=None):
+        fake_suite.calls.append(("phase_red", task.task_id))
+        return report("hallucinated writing tests")
+
+    fake_suite.phase_red = noop_red  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+    snapshot = graphs.task.get_state(config)
+    assert snapshot.next == (HUMAN_BLOCKER_GATE,)
+    blocked = TDDTaskState.model_validate(snapshot.values)
+    assert blocked.status is TaskStatus.BLOCKED and blocked.red_retries == 2
+    assert blocked.latest_test_result is None
+    assert "missing: tests/test_add.py" in blocked.feedback
+    assert "write_whole_file" in blocked.feedback
+    assert "PhaseRed did not create the declared test files" in (
+        blocked.blocker_reason
+    )
+
+
 def test_syntax_error_recovery_injects_error(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
