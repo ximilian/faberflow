@@ -488,6 +488,25 @@ def rule_max_iterations(ev: Evidence) -> Iterator[Finding]:
         )
 
 
+def rule_contract_violation(ev: Evidence) -> Iterator[Finding]:
+    groups = _group_by_task(_by(ev, "contract_violation"))
+    for task_id, group in groups.items():
+        yield Finding(
+            rule="contract-violation",
+            severity="warning",
+            task_id=task_id,
+            title=f"An agent broke the module interface ({len(group)}x)",
+            evidence=_refs(group[-1:]),
+            remedy=(
+                "Contracted signatures must stay identical and public "
+                "declarations must not be removed; the step was sent back or "
+                "reverted with the violations. If it repeats, retry with "
+                "guidance, or reject the plan if the contract itself is wrong."
+            ),
+            command="faberflow run --resume",
+        )
+
+
 def rule_write_restricted(ev: Evidence) -> Iterator[Finding]:
     denied = [
         e
@@ -677,6 +696,7 @@ RULES: tuple[Rule, ...] = (
     rule_stuck_retries,
     rule_repeated_failure,
     rule_max_iterations,
+    rule_contract_violation,
     rule_write_restricted,
     rule_provider_failure,
     rule_planning_failed,
@@ -748,6 +768,8 @@ def _excerpt(event: LogEvent) -> str:
             return f"{record.get('tool')}: {record.get('output', '')}"
         case "max_iterations":
             return f"limit: {record.get('limit')}"
+        case "contract_violation":
+            return "\n".join(str(v) for v in record.get("violations", []))
         case "task_halted":
             return str(record.get("reason", ""))
     return ""

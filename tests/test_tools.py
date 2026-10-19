@@ -83,13 +83,16 @@ def test_search_codebase(cfg) -> None:
 
 
 def test_ast_mutation_tools_format_and_validate(worktree: Path, cfg) -> None:
-    invoke_tool(
+    replaced = invoke_tool(
         "replace_ast_node",
         cfg,
         filepath="pkg/mod.py",
         target_identifier="foo",
         new_code="def foo(x: int) -> int:\n    return x*2",
     )
+    # The formatted result comes back so the agent need not re-read it.
+    assert replaced.startswith("Replaced foo in pkg/mod.py\n")
+    assert "Current pkg/mod.py:" in replaced and "return x * 2" in replaced
     invoke_tool(
         "insert_ast_node",
         cfg,
@@ -134,12 +137,20 @@ def test_ast_tools_reject_invalid_code(worktree: Path, cfg) -> None:
     assert (worktree / "pkg" / "mod.py").read_text() == before
 
 
-def test_write_whole_file_restrictions(
+def test_write_whole_file_rewrites_only_writable_files(
     worktree: Path, cfg, tool_config_for
 ) -> None:
+    assert "Wrote pkg/mod.py" in invoke_tool(
+        "write_whole_file", cfg, filepath="pkg/mod.py", content="x=2\n"
+    )
+    assert (worktree / "pkg" / "mod.py").read_text() == "x = 2\n"
+    read_only = tool_config_for(worktree, writable=())
     with pytest.raises(WriteRestrictedError):
         invoke_tool(
-            "write_whole_file", cfg, filepath="pkg/mod.py", content="x = 1\n"
+            "write_whole_file",
+            read_only,
+            filepath="pkg/mod.py",
+            content="x = 1\n",
         )
     assert "Wrote" in invoke_tool(
         "write_whole_file", cfg, filepath="pkg/new.py", content="x=1\n"
@@ -335,6 +346,9 @@ EXPECTED_MATRIX = {
     "write_whole_file": {
         Role.PHASE_RED,
         Role.PHASE_GREEN,
+        # AST tools cannot parse the broken file it must repair.
+        Role.SYNTAX_RECOVERY,
+        Role.RECONCILIATION,
         Role.TECH_WRITER,
     },
 }

@@ -304,12 +304,23 @@ def test_max_iterations_and_provider_failure(tmp_path: Path) -> None:
         tmp_path,
         events=_events(
             ("t1", {"event": "max_iterations", "limit": 25}),
+            (
+                "t1",
+                {
+                    "event": "contract_violation",
+                    "violations": ["calc/add.py: `helper` was removed"],
+                },
+            ),
             (None, {"event": "node_error", "error": "ProviderError: HTTP 429"}),
             (None, {"event": "node_error", "error": "KeyError: 'x'"}),
         ),
     )
 
-    assert sorted(_rules(examine(ev))) == ["max-iterations", "provider-failure"]
+    assert sorted(_rules(examine(ev))) == [
+        "contract-violation",
+        "max-iterations",
+        "provider-failure",
+    ]
 
 
 def test_master_findings(tmp_path: Path) -> None:

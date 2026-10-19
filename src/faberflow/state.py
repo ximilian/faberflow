@@ -313,6 +313,8 @@ class TDDTaskState(_Model):
     worktree_path: str
     branch: str
     dependency_branches: list[str] = Field(default_factory=list)
+    # Worktree HEAD once dependencies are merged: the interface to preserve.
+    start_commit: str = ""
     phase: TDDPhase = TDDPhase.RED
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""

@@ -25,6 +25,7 @@ FORMATTER_KEY = "formatter"
 POLICY_KEY = "access_policy"
 
 MAX_READ_BYTES = 256_000
+MAX_ECHO_CHARS = 20_000
 MAX_SEARCH_LINES = 200
 MAX_SEARCH_BYTES = 1024 * 1024
 MAX_ARG_CHARS = 48
@@ -180,12 +181,20 @@ def _atomic_write(path: Path, content: str) -> None:
         raise
 
 
-def _commit_source(rt: ToolRuntime, path: Path, source: str) -> None:
+def _commit_source(rt: ToolRuntime, path: Path, source: str) -> str:
     rel = rt.rel(path)
     rt.driver.check_syntax(source, rel)
     formatted = rt.driver.format(source, rel, rt.root)
     rt.driver.check_syntax(formatted, rel)
     _atomic_write(path, formatted)
+    return formatted
+
+
+def _echo(rel: str, source: str) -> str:
+    """The file after an edit, so the agent need not read it again."""
+    if len(source) > MAX_ECHO_CHARS:
+        return f"\n\n[{rel} is too large to echo; read only what you need]"
+    return f"\n\nCurrent {rel}:\n```\n{source}```"
 
 
 # ------------------------------------------------------------------- tools
@@ -273,7 +282,7 @@ def replace_ast_node(
     """
     rt = runtime_from_config(config)
     path, source = _read_writable(rt, filepath)
-    _commit_source(
+    updated = _commit_source(
         rt,
         path,
         rt.driver.replace_node(
@@ -281,7 +290,8 @@ def replace_ast_node(
         ),
     )
     scope = f"{parent_class}." if parent_class else ""
-    return f"Replaced {scope}{target_identifier} in {rt.rel(path)}"
+    rel = rt.rel(path)
+    return f"Replaced {scope}{target_identifier} in {rel}" + _echo(rel, updated)
 
 
 @tool
@@ -298,13 +308,16 @@ def insert_ast_node(
     """
     rt = runtime_from_config(config)
     path, source = _read_writable(rt, filepath)
-    _commit_source(
+    updated = _commit_source(
         rt,
         path,
         rt.driver.insert_node(source, target_class, new_code, position),
     )
     where = target_class or "module"
-    return f"Inserted code into {where} of {rt.rel(path)} ({position})"
+    rel = rt.rel(path)
+    return f"Inserted code into {where} of {rel} ({position})" + _echo(
+        rel, updated
+    )
 
 
 @tool
@@ -321,14 +334,17 @@ def upsert_module_statement(
     """
     rt = runtime_from_config(config)
     path, source = _read_writable(rt, filepath)
-    _commit_source(
+    updated = _commit_source(
         rt,
         path,
         rt.driver.upsert_module_statement(
             source, statement_type, variable_name, statement_code
         ),
     )
-    return f"Upserted {statement_type} {variable_name} in {rt.rel(path)}"
+    rel = rt.rel(path)
+    return f"Upserted {statement_type} {variable_name} in {rel}" + _echo(
+        rel, updated
+    )
 
 
 @tool
@@ -344,28 +360,24 @@ def add_import(
     updated = rt.driver.add_import(source, import_statement)
     if updated == source:
         return f"Import already present in {rt.rel(path)}"
-    _commit_source(rt, path, updated)
-    return f"Added import to {rt.rel(path)}"
+    rel = rt.rel(path)
+    return f"Added import to {rel}" + _echo(
+        rel, _commit_source(rt, path, updated)
+    )
 
 
 @tool
 def write_whole_file(
     filepath: str, content: str, config: RunnableConfig
 ) -> str:
-    """Write a whole file.
+    """Create a file, or rewrite one you may modify, with `content`.
 
-    Allowed for new files and for files your role owns outright (tests,
-    documentation). Edit existing source files with the AST tools.
+    Source files are syntax-checked and formatted. For a small change to a
+    large file, the AST tools are cheaper.
     """
     rt = runtime_from_config(config)
     path = rt.writable(filepath)
     rel = rt.rel(path)
-    whole_file_ok = not rt.driver.handles(rel) or rt.driver.is_test_file(rel)
-    if path.exists() and not whole_file_ok:
-        raise WriteRestrictedError(
-            f"{rel} is an existing source file; use "
-            "replace_ast_node/insert_ast_node/upsert_module_statement"
-        )
     if rt.driver.handles(rel):
         rt.driver.check_syntax(content, rel)
         content = rt.driver.format(content, rel, rt.root)
@@ -411,8 +423,10 @@ TOOL_ACCESS: dict[Role, frozenset[str]] = {
     Role.ARCHITECT: frozenset(_READERS),
     Role.PHASE_RED: frozenset({*_READERS, "write_whole_file"}),
     Role.PHASE_GREEN: frozenset(ALL_TOOLS),
-    Role.SYNTAX_RECOVERY: frozenset({"read_file", *_MUTATORS}),
-    Role.RECONCILIATION: frozenset({*_READERS, *_MUTATORS}),
+    Role.SYNTAX_RECOVERY: frozenset(
+        {"read_file", "write_whole_file", *_MUTATORS}
+    ),
+    Role.RECONCILIATION: frozenset(ALL_TOOLS),
     Role.TECH_WRITER: frozenset({"read_file", "write_whole_file"}),
 }
 

@@ -235,6 +235,19 @@ def test_contract_check_needs_a_module_and_the_toolchain(
         go.check_modules(tmp_path, sources)
 
 
+def test_signatures_ignore_bodies_and_struct_growth(go: GoDriver) -> None:
+    sigs = go.signatures(SOURCE)
+    assert sigs["Box.Grow"] == "func (b *Box) Grow(n int) int"
+    assert sigs["Describe"] == "func Describe(b Box) string"
+    assert sigs["Box"].endswith("Box struct")
+    assert sigs["Small"] == "const Small"
+    implemented = SOURCE.replace("return b.Size + n", "return n").replace(
+        "Size int", "Size int\n\tcache map[string]int"
+    )
+    assert go.signatures(implemented) == sigs
+    assert go.is_public("Box.Grow") and not go.is_public("box.Grow")
+
+
 def test_inspect_exports(go: GoDriver) -> None:
     out = go.inspect_exports(SOURCE, "s.go")
     assert "package shapes" in out

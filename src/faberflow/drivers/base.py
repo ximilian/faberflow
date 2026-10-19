@@ -182,6 +182,20 @@ class LanguageDriver(ABC):
         """Problems that keep the stubbed modules from importing/compiling."""
         return []
 
+    # ------------------------------------------------- interface preservation
+
+    @abstractmethod
+    def signatures(self, source: str) -> dict[str, str]:
+        """Normalized interface of each declaration, keyed `name`/`Type.name`.
+
+        Bodies and constant values are excluded, so implementing a stub
+        keeps its signature.
+        """
+
+    @abstractmethod
+    def is_public(self, key: str) -> bool:
+        """Whether a `signatures` key is part of the module's public API."""
+
 
 def parse_position(position: str) -> tuple[str, str | None]:
     if position in ("append", "prepend"):

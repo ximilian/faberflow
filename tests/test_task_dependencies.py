@@ -10,7 +10,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from faberflow import git
 from faberflow.config import load_config
-from faberflow.contracts import apply_contracts
+from faberflow.contracts import apply_contracts, interface_violations
 from faberflow.drivers import LANGUAGES
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
@@ -464,6 +464,39 @@ def test_import_only_facade_is_assembled_and_idempotent(
 def test_every_language_has_contract_rules() -> None:
     for language in LANGUAGES:
         assert contract_rules(language).startswith("# Contract rules")
+
+
+def test_interface_violations_guard_contracts_and_public_api(
+    runtime: Runtime,
+) -> None:
+    root = runtime.paths.root
+    module = root / "calc" / "add.py"
+    module.write_text(
+        "def add(a: int, b: int) -> int:\n    raise NotImplementedError\n\n\n"
+        "def helper() -> int:\n    return 1\n\n\n"
+        "def _private() -> int:\n    return 2\n"
+    )
+    git.run_git(root, "add", "-A")
+    git.run_git(root, "commit", "-q", "-m", "stub add")
+    base = git.head_commit(root)
+
+    def violations() -> list[str]:
+        return interface_violations(
+            runtime.driver, root, ["calc/add.py"], [contract("add")], base
+        )
+
+    # Implementing bodies and dropping private helpers is fine.
+    module.write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\n\n"
+        "def helper() -> int:\n    return 3\n"
+    )
+    assert violations() == []
+    module.write_text("def add(a: int, b: int, c: int = 0) -> int:\n    ...\n")
+    errors = violations()
+    assert any("contract `add` changed" in e for e in errors), errors
+    assert "calc/add.py: `helper` was removed" in errors
+    module.unlink()
+    assert violations() == ["calc/add.py: the module was deleted"]
 
 
 # ------------------------------------------------------------ scheduling

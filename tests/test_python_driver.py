@@ -332,6 +332,43 @@ def test_set_exports_extends_a_literal_all(py: PythonDriver) -> None:
         py.set_exports("__all__ = names()\n", ["x"])
 
 
+def test_signatures_ignore_bodies_and_values(py: PythonDriver) -> None:
+    sigs = py.signatures(SOURCE)
+    assert sigs == {
+        "LIMIT": "LIMIT",
+        "Box": "class Box()",
+        "Box.size": "size: int",
+        "Box.grow": "def grow(self, n: int) -> int",
+        "helper": "def helper(a)",
+    }
+    implemented = SOURCE.replace("return a", "return a * 2").replace(
+        "LIMIT = 3", "LIMIT = 4"
+    )
+    assert py.signatures(implemented) == sigs
+    decorated = py.signatures(
+        "@dataclass(frozen=True)\nclass P(Base, metaclass=M):\n"
+        "    @property\n    async def x(self) -> int: ...\n"
+    )
+    assert (
+        decorated["P"] == "@dataclass(frozen=True) class P(Base, metaclass=M)"
+    )
+    assert decorated["P.x"] == "@property async def x(self) -> int"
+
+
+@pytest.mark.parametrize(
+    ("key", "public"),
+    [
+        ("Box.grow", True),
+        ("Box.__init__", True),
+        ("_helper", False),
+        ("_Box.grow", False),
+        ("Box._cache", False),
+    ],
+)
+def test_is_public(py: PythonDriver, key: str, public: bool) -> None:
+    assert py.is_public(key) is public
+
+
 def test_check_syntax_reports_location(py: PythonDriver) -> None:
     with pytest.raises(ASTParseError, match="line 2"):
         py.check_syntax("x = 1\ndef f(:\n", "bad.py")

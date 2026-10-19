@@ -13,6 +13,7 @@ from langgraph.graph.state import CompiledStateGraph
 from faberflow import git, operations
 from faberflow.agents import AgentRun
 from faberflow.audit import Activity, AuditHook
+from faberflow.contracts import interface_violations
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
 from faberflow.harness import GuardedResult, evaluate_red, run_guarded
@@ -160,9 +161,12 @@ def build_task_graph(
 
     def prepare_dependencies(state: TDDTaskState) -> dict[str, Any]:
         """Merge completed dependency branches before any task agent runs."""
-        if not state.dependency_branches:
-            return {"route": "phase_red"}
         worktree = Path(state.worktree_path)
+        if not state.dependency_branches:
+            return {
+                "start_commit": git.head_commit(worktree),
+                "route": "phase_red",
+            }
         if git.merge_in_progress(worktree):
             return dependency_pause(
                 state,
@@ -193,7 +197,26 @@ def build_task_graph(
                 f"`git merge {merging}`, resolve the conflict and commit "
                 f"it, then resume.\n{exc}",
             )
-        return {"route": "phase_red"}
+        return {"start_commit": git.head_commit(worktree), "route": "phase_red"}
+
+    def broken_interface(state: TDDTaskState, node: str) -> list[str]:
+        if not state.start_commit:
+            return []
+        violations = interface_violations(
+            rt.driver,
+            Path(state.worktree_path),
+            state.task.mutates_modules,
+            state.contracts,
+            state.start_commit,
+        )
+        if violations:
+            rt.audit(state.session_id).task(
+                state.task.task_id,
+                "contract_violation",
+                node=node,
+                violations=violations,
+            )
+        return violations
 
     def run_agent(
         state: TDDTaskState,
@@ -386,6 +409,25 @@ def build_task_graph(
                     ),
                 }
             return {"route": "syntax_recovery", "syntax_error": issue}
+        violations = broken_interface(state, "verify_green")
+        if violations:
+            bullets = "\n".join(f"- {v}" for v in violations)
+            retries = state.green_retries + 1
+            update = {
+                "green_retries": retries,
+                "feedback": exhaustion_note(state)
+                + "The change broke the module interface; restore these "
+                f"declarations (only bodies may change):\n{bullets}",
+            }
+            if retries >= limits.max_green_retries:
+                return {
+                    **update,
+                    **_blocked(
+                        f"Interface still broken after {retries} PhaseGreen "
+                        f"attempts:\n{bullets}"
+                    ),
+                }
+            return {**update, "route": "phase_green"}
 
         guarded = run_guarded(
             runner,
@@ -554,7 +596,11 @@ def build_task_graph(
         if decided is not None:
             return {"summary": decided["note"], "route": "finalize"}
         changed = git.changed_paths(worktree)
-        broken = find_syntax_issue(rt, worktree) or policy.unexpected(changed)
+        broken = (
+            find_syntax_issue(rt, worktree)
+            or policy.unexpected(changed)
+            or broken_interface(state, "verify_refactor")
+        )
         guarded = (
             None
             if broken
@@ -571,7 +617,10 @@ def build_task_graph(
                 return paused
         if guarded is None or not guarded.result.passed:
             git.hard_reset(worktree, state.green_commit)
-            note = "Refactor reverted (broke syntax, ownership or tests)."
+            note = (
+                "Refactor reverted (broke syntax, ownership, the module "
+                "interface or tests)."
+            )
         else:
             git.commit_all(
                 worktree,

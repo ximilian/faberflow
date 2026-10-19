@@ -247,6 +247,18 @@ def show_stage(cwd: Path, stage: int, path: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def file_at(cwd: Path, commit: str, path: str) -> str | None:
+    """Content of `path` at `commit`, or None if it did not exist there."""
+    proc = subprocess.run(
+        ["git", "show", f"{commit}:{path}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
 def conflicted_files(cwd: Path) -> list[str]:
     return sorted(
         set(run_git(cwd, "diff", "--name-only", "--diff-filter=U").splitlines())

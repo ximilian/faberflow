@@ -481,6 +481,58 @@ def test_failing_refactor_is_rolled_back_to_green(
     assert "return a + b" in (worktree / "calc/add.py").read_text()
 
 
+WIDENED = "def add(a: int, b: int, c: int = 0) -> int:\n    return a + b + c\n"
+
+
+def test_refactor_changing_a_contract_signature_is_reverted(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+
+    def widen(task, cfg, audit=None):
+        fake_suite.calls.append(("phase_refactor", task.task_id))
+        invoke_tool(
+            "write_whole_file", cfg, filepath="calc/add.py", content=WIDENED
+        )
+        return report("widened add")
+
+    fake_suite.phase_refactor = widen  # type: ignore[method-assign]
+    _run(graph, state, config)
+    final = _state_of(graph, config)
+    # Tests still pass, but the contract changed: the refactor is undone.
+    assert final.summary.startswith("Refactor reverted")
+    assert (
+        "c: int" not in (Path(state.worktree_path) / "calc/add.py").read_text()
+    )
+
+
+def test_green_breaking_the_interface_is_sent_back_before_tests(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    original_green = fake_suite.phase_green
+    feedbacks: list[str] = []
+
+    def widening_green(task, contracts, file_cache, feedback, cfg, audit=None):
+        feedbacks.append(feedback)
+        if len(feedbacks) == 1:
+            invoke_tool(
+                "write_whole_file", cfg, filepath="calc/add.py", content=WIDENED
+            )
+            return report("widened")
+        return original_green(task, contracts, file_cache, feedback, cfg, audit)
+
+    fake_suite.phase_green = widening_green  # type: ignore[method-assign]
+    _run(graph, state, config)
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.green_retries == 1
+    assert "broke the module interface" in feedbacks[1]
+    assert "contract `add` changed" in feedbacks[1]
+
+
 def _green_calls(fake_suite: FakeSuite) -> int:
     return sum(c[0] == "phase_green" for c in fake_suite.calls)
 

@@ -18,7 +18,7 @@ from langgraph.types import Send
 from faberflow import __version__, git, operations
 from faberflow.agents import StructuredOutputError
 from faberflow.audit import Activity, AuditHook
-from faberflow.contracts import apply_contracts
+from faberflow.contracts import apply_contracts, interface_violations
 from faberflow.graph.runtime import (
     Runtime,
     agent_audit_hook,
@@ -680,6 +680,32 @@ def build_master_graph(
                 files=unexpected,
                 details="Changes outside the merged tasks' owned modules; "
                 "revert them in the integration worktree and resume.",
+            )
+            return {
+                **progress,
+                "merge_conflict": conflict,
+                "route": GATE_MERGE_CONFLICT,
+            }
+        # Uncommitted reconciliation edits are compared with the merged HEAD.
+        violations = interface_violations(
+            rt.driver,
+            wt,
+            policy.writable,
+            state.plan.contracts,
+            git.head_commit(wt),
+        )
+        if violations:
+            rt.audit(state.session_id).master(
+                "contract_violation",
+                node="reconciliation_agent",
+                violations=violations,
+            )
+            conflict = MergeConflict(
+                task_id=state.current_merge,
+                files=sorted({v.split(":", 1)[0] for v in violations}),
+                details="Reconciliation broke the module interface:\n"
+                + "\n".join(f"- {v}" for v in violations)
+                + "\nRestore it in the integration worktree and resume.",
             )
             return {
                 **progress,

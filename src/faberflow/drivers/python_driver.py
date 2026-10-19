@@ -339,6 +339,7 @@ def _stub_body(body: cst.BaseSuite) -> cst.IndentedBlock:
 
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+type _Definition = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
 
 def _is_doc_expr(stmt: ast.stmt) -> bool:
@@ -406,6 +407,47 @@ def _literal_all(tree: ast.Module) -> list[str] | None:
             return [e.value for e in value.elts]  # type: ignore[attr-defined]
         raise ValueError("cannot extend a non-literal `__all__`")
     return None
+
+
+def _decorated(node: _Definition, header: str) -> str:
+    decorators = " ".join(f"@{ast.unparse(d)}" for d in node.decorator_list)
+    return f"{decorators} {header}".strip()
+
+
+def _collect_signatures(
+    body: Sequence[ast.stmt], prefix: str, sigs: dict[str, str]
+) -> None:
+    """Declaration headers only: bodies and values may change freely."""
+    for node in body:
+        if isinstance(node, _FUNCTIONS):
+            kind = (
+                "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+            )
+            returns = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+            sigs[prefix + node.name] = _decorated(
+                node,
+                f"{kind} {node.name}({ast.unparse(node.args)}){returns}",
+            )
+        elif isinstance(node, ast.ClassDef):
+            bases = ", ".join(
+                ast.unparse(b) for b in (*node.bases, *node.keywords)
+            )
+            sigs[prefix + node.name] = _decorated(
+                node, f"class {node.name}({bases})"
+            )
+            if not prefix:
+                _collect_signatures(node.body, f"{node.name}.", sigs)
+        elif isinstance(node, ast.AnnAssign) and isinstance(
+            node.target, ast.Name
+        ):
+            name = node.target.id
+            sigs[prefix + name] = f"{name}: {ast.unparse(node.annotation)}"
+        elif isinstance(node, ast.TypeAlias):
+            sigs[prefix + node.name.id] = ast.unparse(node)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                for name in _target_names(target):
+                    sigs[prefix + name] = name
 
 
 class PythonDriver(LanguageDriver):
@@ -827,6 +869,20 @@ class PythonDriver(LanguageDriver):
     def binds(self, source: str, name: str) -> bool:
         names, star = _scope_bindings(ast.parse(source).body)
         return star or name in names
+
+    # ------------------------------------------------- interface preservation
+
+    def signatures(self, source: str) -> dict[str, str]:
+        sigs: dict[str, str] = {}
+        _collect_signatures(ast.parse(source).body, "", sigs)
+        return sigs
+
+    def is_public(self, key: str) -> bool:
+        return all(
+            not part.startswith("_")
+            or (part.startswith("__") and part.endswith("__"))
+            for part in key.split(".")
+        )
 
     # ----------------------------------------------------- structural merge
 

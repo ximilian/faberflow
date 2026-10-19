@@ -152,6 +152,12 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   `symbols` may be empty for a module that only re-exports. Invalid contracts go back to the
   architect before approval; per-language rules for the architect live in
   `templates/contracts/<language>.md`.
+- **Interfaces are enforced, not edit styles.** Agents may rewrite any file their role can write
+  (AST tools return the updated file so it need not be re-read). Before green tests run, after a
+  refactor and after reconciliation, each owned module is compared with the commit the step started
+  from: contracted declarations (and members of contracted types) must keep their exact signature,
+  and public declarations must not disappear. Green violations are sent back as a normal retry,
+  refactors are reverted and reconciliation stops at the merge-conflict gate.
 - **Syntax ceiling.** `syntax_retries` counts consecutive parser failures and resets once the worktree
   parses; the exact parser error is injected into each recovery prompt.
 - **Blocker resume** re-runs verification before refactoring, so a manual fix that still fails is not

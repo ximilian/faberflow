@@ -576,6 +576,27 @@ class GoDriver(LanguageDriver):
             source, parent if parent and local else None, code, "append"
         )
 
+    # ------------------------------------------------- interface preservation
+
+    def signatures(self, source: str) -> dict[str, str]:
+        gf = self._parse(source, "<source>")
+        sigs: dict[str, str] = {}
+        for decl in gf.decls:
+            if decl.kind in ("func", "method"):
+                header = gf.text(decl.node_start, decl.header_end)
+            elif decl.kind == "type":
+                text = gf.text(decl.node_start, decl.end)
+                head = text.split("{", 1)[0].strip()
+                # Struct fields may grow; other types are the interface itself.
+                header = head if head.endswith("struct") else text
+            else:
+                header = f"{decl.kind} {decl.name}"
+            sigs[decl.qualified] = " ".join(header.split())
+        return sigs
+
+    def is_public(self, key: str) -> bool:
+        return all(part[:1].isupper() for part in key.split("."))
+
     # ----------------------------------------------------- structural merge
 
     @staticmethod

@@ -8,8 +8,10 @@ free-form snippets.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
+from faberflow import git
 from faberflow.drivers import (
     ASTParseError,
     DuplicateSymbolError,
@@ -107,3 +109,50 @@ def apply_contracts(
         path.write_text(source, encoding="utf-8")
         touched.append(contract.module_path)
     return touched
+
+
+def interface_violations(
+    driver: LanguageDriver,
+    root: Path,
+    modules: Iterable[str],
+    contracts: list[ModuleContract],
+    base_commit: str,
+) -> list[str]:
+    """How `modules` broke the interface they had at `base_commit`.
+
+    Contracted declarations (and members of contracted types) must keep their
+    signature; other public declarations must not disappear. Enforced here
+    rather than by restricting how agents may edit files.
+    """
+    symbols = {c.module_path: [s.symbol for s in c.symbols] for c in contracts}
+    errors: list[str] = []
+    for rel in sorted(modules):
+        if not driver.handles(rel) or driver.is_test_file(rel):
+            continue
+        before = git.file_at(root, base_commit, rel)
+        if before is None:
+            continue
+        path = root / rel
+        if not path.is_file():
+            errors.append(f"{rel}: the module was deleted")
+            continue
+        try:
+            old = driver.signatures(before)
+            new = driver.signatures(path.read_text(encoding="utf-8"))
+        except ASTParseError, SyntaxError:
+            # Syntax errors are reported (and recovered) separately.
+            continue
+        contracted = symbols.get(rel, [])
+        for key, signature in sorted(old.items()):
+            frozen = any(
+                key == s or key.startswith(f"{s}.") for s in contracted
+            )
+            if key not in new:
+                if frozen or driver.is_public(key):
+                    errors.append(f"{rel}: `{key}` was removed")
+            elif frozen and new[key] != signature:
+                errors.append(
+                    f"{rel}: contract `{key}` changed from `{signature}` "
+                    f"to `{new[key]}`"
+                )
+    return errors
