@@ -2,19 +2,67 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 FABERFLOW_DIRNAME = ".faberflow"
 INTEGRATION_WORKTREE = "_integration"
 SETUP_WORKTREE = "_setup"
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+# Runtime state and local secrets are never exposed to agents or stubs.
+_RESTRICTED_DIRS = frozenset({".git", FABERFLOW_DIRNAME})
 
 
 class InvalidIdentifierError(ValueError):
     pass
+
+
+class PathSecurityError(PermissionError):
+    pass
+
+
+def is_restricted(rel: str) -> bool:
+    parts = PurePosixPath(rel).parts
+    return bool(set(parts) & _RESTRICTED_DIRS) or any(
+        p == ".env" or p.startswith(".env.") for p in parts
+    )
+
+
+def resolve_in_root(root: Path, filepath: str, *, write: bool = False) -> Path:
+    """Resolve `filepath` inside `root`, rejecting escapes and restricted paths.
+
+    With `write`, also reject symlink aliases, non-regular files and hard links.
+    """
+    if not filepath or "\x00" in filepath:
+        raise PathSecurityError("empty or invalid path")
+    root = root.resolve()
+    candidate = (root / filepath).resolve()
+    if candidate != root and not candidate.is_relative_to(root):
+        raise PathSecurityError(
+            f"path {filepath!r} escapes the active worktree boundary"
+        )
+    rel = candidate.relative_to(root).as_posix()
+    if ".git" in PurePosixPath(rel).parts:
+        raise PathSecurityError("access to git metadata is not permitted")
+    if is_restricted(rel):
+        raise PathSecurityError(f"{rel} is not accessible to agents")
+    if not write:
+        return candidate
+    lexical = PurePosixPath(os.path.normpath(filepath)).as_posix()
+    if lexical != rel:
+        raise PathSecurityError(
+            f"{filepath!r} reaches {rel!r} through a symlink"
+        )
+    if candidate.is_symlink() or (
+        candidate.exists() and not candidate.is_file()
+    ):
+        raise PathSecurityError(f"{rel} is not a regular file")
+    if candidate.exists() and candidate.stat().st_nlink > 1:
+        raise PathSecurityError(f"{rel} is hard-linked elsewhere")
+    return candidate
 
 
 def validate_identifier(value: str, kind: str = "identifier") -> str:

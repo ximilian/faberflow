@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,6 +10,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from faberflow import git
 from faberflow.config import load_config
+from faberflow.contracts import apply_contracts
+from faberflow.drivers import LANGUAGES
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
     GATE_INTEGRATION,
@@ -16,11 +19,11 @@ from faberflow.graph import (
     Runtime,
     build_graphs,
 )
-from faberflow.graph.master_graph import apply_contract_stubs
 from faberflow.graph.runtime import HaltRegistry
-from faberflow.paths import ProjectPaths
+from faberflow.paths import PathSecurityError, ProjectPaths
 from faberflow.persistence import open_checkpointer
 from faberflow.policy import plan_errors
+from faberflow.prompts import contract_rules
 from faberflow.session import (
     apply_gate_decision,
     continue_master,
@@ -32,10 +35,11 @@ from faberflow.session import (
 from faberflow.state import (
     ArchitecturePlan,
     HumanDecision,
-    InterfaceContract,
     MasterPhase,
     MasterState,
+    ModuleContract,
     RecoveryKind,
+    SymbolStub,
     TaskStatus,
 )
 from tests.conftest import FakeSuite, RunnerFaults, add_task, contract
@@ -187,127 +191,279 @@ def test_plan_requires_contracts_for_new_modules_unless_dependency_creates_them(
     )
 
 
-def test_plan_rejects_invalid_contract_stub_syntax(runtime: Runtime) -> None:
-    bad_contract = contract("add").model_copy(
-        update={"stub_code": "def add(a: int, b: int) ->\n"}
+def test_plan_rejects_invalid_contract_stubs(runtime: Runtime) -> None:
+    def plan_with(code: str) -> ArchitecturePlan:
+        stub = SymbolStub(symbol="add", code=code)
+        return ArchitecturePlan(
+            overview="o",
+            contracts=[
+                ModuleContract(module_path="calc/add.py", symbols=[stub])
+            ],
+            tasks=[add_task("t-add", "add", registry=False)],
+        )
+
+    errors = plan_errors(
+        plan_with("def add(a: int, b: int) ->\n"),
+        runtime.driver,
+        existing_files=[],
     )
-    plan = ArchitecturePlan(
-        overview="o",
-        contracts=[bad_contract],
-        tasks=[add_task("t-add", "add", registry=False)],
+    assert any("calc/add.py :: add: invalid syntax" in e for e in errors)
+    # Regression: one symbol's code carrying a whole module used to be
+    # merged into duplicated docstrings and `__all__` lists.
+    errors = plan_errors(
+        plan_with(
+            '"""Doc."""\n\nfrom x import y\n\n__all__ = ["add"]\n\n'
+            "def add(a: int, b: int) -> int:\n    raise NotImplementedError\n"
+        ),
+        runtime.driver,
+        existing_files=[],
     )
-    errors = plan_errors(plan, runtime.driver, existing_files=[])
-    assert any("invalid stub_code syntax" in e for e in errors), errors
+    assert any("imports belong" in e for e in errors), errors
 
 
-def test_apply_contract_stubs_dedupes_imports_across_new_module_contracts(
+def test_plan_rejects_contract_for_unowned_or_test_modules(
     runtime: Runtime,
 ) -> None:
-    contracts = [
-        InterfaceContract(
-            module_path="calc/models.py",
-            symbol="First",
-            stub_code=(
-                "from dataclasses import dataclass\n\n"
-                "@dataclass(frozen=True)\n"
-                "class First:\n"
-                "    x: int\n"
-            ),
-        ),
-        InterfaceContract(
-            module_path="calc/models.py",
-            symbol="Second",
-            stub_code=(
-                "from dataclasses import dataclass\n\n"
-                "@dataclass(frozen=True)\n"
-                "class Second:\n"
-                "    y: int\n"
-            ),
-        ),
-    ]
+    stub = SymbolStub(symbol="x", code="x = 1")
     plan = ArchitecturePlan(
         overview="o",
-        contracts=contracts,
+        contracts=[
+            ModuleContract(module_path="calc/other.py", symbols=[stub]),
+            ModuleContract(module_path="tests/test_x.py", symbols=[stub]),
+        ],
         tasks=[add_task("t-add", "add", registry=False)],
     )
-    state = MasterState(session_id=SESSION, objective="o", plan=plan)
-    touched = apply_contract_stubs(runtime, runtime.paths.root, state)
-    assert touched == ["calc/models.py", "calc/models.py"]
-    content = (runtime.paths.root / "calc/models.py").read_text(
-        encoding="utf-8"
-    )
-    assert content.count("from dataclasses import dataclass") == 1
-    assert content.index("from dataclasses import dataclass") < content.index(
-        "class First:"
+    errors = plan_errors(plan, runtime.driver)
+    assert "contract calc/other.py: not owned by any task" in errors
+    assert "contract tests/test_x.py: not a python source module" in errors
+
+
+MODELS = ModuleContract(
+    module_path="calc/models.py",
+    doc="Calculator records.",
+    imports=[
+        "from dataclasses import dataclass",
+        "from pathlib import Path",
+        "from dataclasses import field",
+    ],
+    exports=["First", "Second"],
+    symbols=[
+        SymbolStub(
+            symbol="First.save",
+            code="def save(self, target: Path) -> None:\n"
+            "    raise NotImplementedError\n",
+        ),
+        SymbolStub(
+            symbol="First",
+            code="@dataclass(frozen=True)\nclass First:\n    x: int\n",
+        ),
+        SymbolStub(
+            symbol="Second",
+            code="@dataclass\nclass Second:\n"
+            "    ys: list[int] = field(default_factory=list)\n",
+        ),
+    ],
+)
+
+
+def test_apply_contracts_builds_one_module_in_a_fixed_layout(
+    runtime: Runtime,
+) -> None:
+    root = runtime.paths.root
+    assert contract_errors_for(runtime, MODELS) == []
+    assert apply_contracts(runtime.driver, root, [MODELS]) == ["calc/models.py"]
+    content = (root / "calc/models.py").read_text(encoding="utf-8")
+    assert content.startswith('"""Calculator records."""')
+    assert content.count("Calculator records.") == 1
+    assert content.count("__all__") == 1
+    assert content.count("import dataclass") == 1
+    assert (
+        content.index("from pathlib import Path")
+        < content.index("__all__")
+        < content.index("class First:")
+        < content.index("def save")
+        < content.index("class Second:")
     )
     ns: dict[str, object] = {}
     exec(compile(content, "calc/models.py", "exec"), ns)
-    assert "First" in ns and "Second" in ns
+    assert ns["__doc__"] == "Calculator records."
+    assert ns["__all__"] == ["First", "Second"]
+    # Replays converge: nothing left to stub.
+    assert apply_contracts(runtime.driver, root, [MODELS]) == []
 
 
-def test_plan_rejects_unimported_names_in_contract_stubs(
+def test_apply_contracts_extends_existing_modules_without_overwriting(
     runtime: Runtime,
 ) -> None:
-    missing_decorator = InterfaceContract(
-        module_path="calc/add.py",
-        symbol="Sprint",
-        stub_code=(
-            "@dataclass(frozen=True)\n"
-            "class Sprint:\n"
-            "    start_date: date\n"
-            "    def __post_init__(self) -> None:\n"
-            "        raise NotImplementedError\n"
-        ),
+    root = runtime.paths.root
+    registry = root / "calc/registry.py"
+    registry.write_text(
+        '"""Operation registry."""\n\nOPS = {}\n\n\n'
+        "class Registry:\n    def get(self):\n        return 1\n"
     )
-    missing_base = InterfaceContract(
-        module_path="calc/mul.py",
-        symbol="SqliteStore",
-        stub_code="class SqliteStore(SprintMixin, StoreBase):\n    pass\n",
+    contract = ModuleContract(
+        module_path="calc/registry.py",
+        doc="Ignored for existing files.",
+        imports=["from collections.abc import Callable"],
+        symbols=[
+            SymbolStub(
+                symbol="Registry.get",
+                code="def get(self):\n    raise NotImplementedError\n",
+            ),
+            SymbolStub(
+                symbol="Registry.add",
+                code="def add(self, op: Callable[[int, int], int]) -> None:\n"
+                "    raise NotImplementedError\n",
+            ),
+        ],
+    )
+    assert apply_contracts(runtime.driver, root, [contract]) == [
+        "calc/registry.py"
+    ]
+    content = registry.read_text(encoding="utf-8")
+    assert "Ignored" not in content
+    assert "return 1" in content
+    assert content.index("def get") < content.index("def add")
+    assert content.index("Callable") < content.index("OPS = {}")
+
+
+@pytest.mark.parametrize("kind", ["protected-dir", "file-symlink", "hardlink"])
+def test_contract_paths_reject_aliases(runtime: Runtime, kind: str) -> None:
+    root = runtime.paths.root
+    (root / ".faberflow").mkdir(exist_ok=True)
+    target = (
+        root / ".faberflow" / "settings.py"
+        if kind == "protected-dir"
+        else root / "calc" / "target.py"
+    )
+    target.write_text("SETTING = 1\n")
+    if kind == "protected-dir":
+        (root / "public").symlink_to(
+            root / ".faberflow", target_is_directory=True
+        )
+        module = "public/settings.py"
+    elif kind == "file-symlink":
+        (root / "calc" / "alias.py").symlink_to(target)
+        module = "calc/alias.py"
+    else:
+        os.link(target, root / "calc" / "linked.py")
+        module = "calc/linked.py"
+    stub = ModuleContract(
+        module_path=module,
+        symbols=[
+            SymbolStub(
+                symbol="added",
+                code="def added():\n    raise NotImplementedError\n",
+            )
+        ],
+    )
+    errors = contract_errors_for(runtime, stub)
+    assert any(
+        f"contract {module}: cannot build the module" in e for e in errors
+    ), errors
+    with pytest.raises(PathSecurityError):
+        apply_contracts(runtime.driver, root, [stub])
+    assert target.read_text() == "SETTING = 1\n"
+
+
+def contract_errors_for(
+    runtime: Runtime, *contracts: ModuleContract
+) -> list[str]:
+    owner = add_task("t-add", "add", registry=False).model_copy(
+        update={"mutates_modules": [c.module_path for c in contracts]}
     )
     plan = ArchitecturePlan(
-        overview="o",
-        contracts=[missing_decorator, missing_base],
-        tasks=[
-            add_task("t-add", "add", registry=False),
-            add_task("t-mul", "mul", registry=False),
-        ],
+        overview="o", contracts=list(contracts), tasks=[owner]
     )
-    errors = plan_errors(
+    return plan_errors(
         plan, runtime.driver, existing_files=[], root=runtime.paths.root
     )
+
+
+def test_plan_rejects_unimported_names_and_undefined_exports(
+    runtime: Runtime,
+) -> None:
+    sprint = ModuleContract(
+        module_path="calc/add.py",
+        exports=["Sprint", "Missing"],
+        symbols=[
+            SymbolStub(
+                symbol="Sprint",
+                code="@dataclass(frozen=True)\nclass Sprint(StoreBase):\n"
+                "    start_date: date\n",
+            )
+        ],
+    )
+    errors = contract_errors_for(runtime, sprint)
     assert any("undefined name 'dataclass'" in e for e in errors), errors
     assert any("undefined name 'date'" in e for e in errors), errors
-    assert any("undefined name 'SprintMixin'" in e for e in errors), errors
+    assert any("undefined name 'StoreBase'" in e for e in errors), errors
+    assert any("export 'Missing' is not defined" in e for e in errors)
 
-    fixed = ArchitecturePlan(
-        overview="o",
-        contracts=[
-            missing_decorator.model_copy(
-                update={
-                    "stub_code": (
-                        "from dataclasses import dataclass\n"
-                        "from datetime import date\n\n"
-                        + missing_decorator.stub_code
-                    )
-                }
-            ),
-            missing_base.model_copy(
-                update={
-                    "stub_code": (
-                        "from calc.sprints import SprintMixin, StoreBase\n\n"
-                        + missing_base.stub_code
-                    )
-                }
-            ),
+    fixed = sprint.model_copy(
+        update={
+            "exports": ["Sprint"],
+            "imports": [
+                "from dataclasses import dataclass",
+                "from datetime import date",
+                "from calc.base import StoreBase",
+            ],
+        }
+    )
+    assert contract_errors_for(runtime, fixed) == []
+
+
+def test_plan_rejects_methods_of_unknown_classes(runtime: Runtime) -> None:
+    orphan = ModuleContract(
+        module_path="calc/add.py",
+        symbols=[
+            SymbolStub(
+                symbol="Nope.run",
+                code="def run(self):\n    raise NotImplementedError\n",
+            )
         ],
-        tasks=plan.tasks,
     )
-    assert (
-        plan_errors(
-            fixed, runtime.driver, existing_files=[], root=runtime.paths.root
-        )
-        == []
+    errors = contract_errors_for(runtime, orphan)
+    assert any("class 'Nope' not found" in e for e in errors), errors
+
+
+def test_package_facade_may_export_reexported_names(runtime: Runtime) -> None:
+    facade = ModuleContract(
+        module_path="calc/facade.py",
+        imports=["from calc.registry import REGISTRY"],
+        exports=["REGISTRY", "lookup"],
+        symbols=[
+            SymbolStub(
+                symbol="lookup",
+                code="def lookup(name: str) -> int:\n"
+                "    raise NotImplementedError\n",
+            )
+        ],
     )
+    assert contract_errors_for(runtime, facade) == []
+
+
+def test_import_only_facade_is_assembled_and_idempotent(
+    runtime: Runtime,
+) -> None:
+    root = runtime.paths.root
+    facade = ModuleContract(
+        module_path="calc/facade.py",
+        doc="Public API.",
+        imports=["from calc.registry import REGISTRY"],
+        exports=["REGISTRY"],
+    )
+    assert contract_errors_for(runtime, facade) == []
+    assert apply_contracts(runtime.driver, root, [facade]) == ["calc/facade.py"]
+    content = (root / "calc/facade.py").read_text(encoding="utf-8")
+    assert content.startswith('"""Public API."""')
+    assert '__all__ = ["REGISTRY"]' in content
+    assert apply_contracts(runtime.driver, root, [facade]) == []
+
+
+def test_every_language_has_contract_rules() -> None:
+    for language in LANGUAGES:
+        assert contract_rules(language).startswith("# Contract rules")
 
 
 # ------------------------------------------------------------ scheduling

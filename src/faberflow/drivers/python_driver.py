@@ -338,6 +338,76 @@ def _stub_body(body: cst.BaseSuite) -> cst.IndentedBlock:
     return cst.IndentedBlock(body=statements)
 
 
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _is_doc_expr(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
+
+
+def _signals_not_implemented(stmt: ast.stmt) -> bool:
+    # `...` is the Protocol/overload idiom; `pass` would silently return None.
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and stmt.value.value is Ellipsis
+    ):
+        return True
+    if isinstance(stmt, ast.Raise) and stmt.exc is not None:
+        exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
+        return isinstance(exc, ast.Name) and exc.id == "NotImplementedError"
+    return False
+
+
+def _implemented_parts(node: ast.stmt, where: str) -> list[str]:
+    """Places where a contract stub implements behaviour instead of a stub."""
+    if isinstance(node, _FUNCTIONS):
+        body = node.body[1:] if _is_doc_expr(node.body[0]) else node.body
+        if len(body) == 1 and _signals_not_implemented(body[0]):
+            return []
+        return [f"{where}: body must only `raise NotImplementedError`"]
+    if not isinstance(node, ast.ClassDef):
+        return []
+    errors: list[str] = []
+    for stmt in node.body:
+        if isinstance(stmt, (*_FUNCTIONS, ast.ClassDef)):
+            errors.extend(_implemented_parts(stmt, f"{where}.{stmt.name}"))
+        elif not (
+            isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Pass))
+            or _is_doc_expr(stmt)
+            or _signals_not_implemented(stmt)
+        ):
+            errors.append(
+                f"{where}: class bodies may only declare fields and stubs"
+            )
+    return errors
+
+
+def _literal_all(tree: ast.Module) -> list[str] | None:
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets, value = [stmt.target], stmt.value
+        else:
+            continue
+        if not any(
+            isinstance(t, ast.Name) and t.id == "__all__" for t in targets
+        ):
+            continue
+        if isinstance(value, (ast.List, ast.Tuple)) and all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str)
+            for e in value.elts
+        ):
+            return [e.value for e in value.elts]  # type: ignore[attr-defined]
+        raise ValueError("cannot extend a non-literal `__all__`")
+    return None
+
+
 class PythonDriver(LanguageDriver):
     name = "python"
     extensions = (".py", ".pyi")
@@ -377,20 +447,24 @@ class PythonDriver(LanguageDriver):
             ) from exc
         _parse(source, filepath)
 
-    def check_stub_module(self, source: str, filepath: str) -> list[str]:
-        self.check_syntax(source, filepath)
-        tree = ast.parse(source, filename=filepath)
-        mod_names, star = _scope_bindings(tree.body)
-        if star:
-            return []
-        missing: dict[str, int] = {}
-        enclosing = set(_BUILTINS)
-        _check_scope(tree.body, enclosing | mod_names, enclosing, missing)
-        return [
-            f"contract module {filepath}: undefined name {name!r} "
-            f"(line {lineno}); import it in stub_code"
-            for name, lineno in missing.items()
-        ]
+    def check_modules(
+        self, root: Path | None, sources: dict[str, str]
+    ) -> list[str]:
+        errors: list[str] = []
+        for rel, source in sources.items():
+            tree = ast.parse(source, filename=rel)
+            mod_names, star = _scope_bindings(tree.body)
+            if star:
+                continue
+            missing: dict[str, int] = {}
+            enclosing = set(_BUILTINS)
+            _check_scope(tree.body, enclosing | mod_names, enclosing, missing)
+            errors.extend(
+                f"contract {rel}: undefined name {name!r} (line {lineno}); "
+                "add its import to the contract's `imports`"
+                for name, lineno in missing.items()
+            )
+        return errors
 
     # ------------------------------------------------------------- inspection
 
@@ -700,47 +774,59 @@ class PythonDriver(LanguageDriver):
         body.insert(_import_insert_index(body), new_stmt)
         return module.with_changes(body=body).code
 
-    def ensure_stub(self, source: str, symbol: str, stub_code: str) -> str:
-        if self.has_symbol(source, symbol):
+    # --------------------------------------------------- interface contracts
+
+    def new_module(self, root: Path | None, rel: str, doc: str) -> str:
+        text = doc.strip()
+        if not text:
+            return ""
+        if '"""' in text or text.endswith("\\"):
+            raise ValueError('doc must not contain """ or end with a backslash')
+        return f'"""{text}"""\n'
+
+    def stub_errors(self, symbol: str, code: str) -> list[str]:
+        try:
+            tree = ast.parse(textwrap.dedent(code).strip("\n") + "\n")
+        except SyntaxError as exc:
+            return [f"invalid syntax (line {exc.lineno}): {exc.msg}"]
+        body = tree.body
+        if any(isinstance(s, (ast.Import, ast.ImportFrom)) for s in body):
+            return ["imports belong in the contract's `imports`, not `code`"]
+        if len(body) != 1:
+            return [
+                "`code` must hold exactly one declaration, "
+                f"found {len(body)} statements"
+            ]
+        node = body[0]
+        parent, _, name = symbol.rpartition(".")
+        if parent:
+            if not isinstance(node, _FUNCTIONS) or node.name != name:
+                return [f"`code` must be a single `def {name}` method"]
+        elif isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
+            if node.name != name:
+                return [f"`code` declares {node.name!r}, expected {name!r}"]
+        elif (
+            not isinstance(node, (ast.Assign, ast.AnnAssign, ast.TypeAlias))
+            or name not in _scope_bindings([node])[0]
+        ):
+            return [f"`code` must be a def, class or assignment of {name!r}"]
+        return _implemented_parts(node, symbol)
+
+    def set_exports(self, source: str, names: list[str]) -> str:
+        if not names:
             return source
-        module = _parse(textwrap.dedent(stub_code).strip("\n") + "\n", "<stub>")
-        parent, _, _ = symbol.rpartition(".")
-        # Contracts for one module often each repeat its docstring and
-        # `__all__`: keep only the first copy.
-        bound = (
-            set()
-            if parent
-            else {
-                name
-                for stmt in _parse(source, "<source>").body
-                for name in _assigned_names(stmt)
-            }
+        current = _literal_all(ast.parse(source)) or []
+        merged = current + [n for n in names if n not in current]
+        if merged == current:
+            return source
+        items = ", ".join(f'"{n}"' for n in merged)
+        return self.upsert_module_statement(
+            source, "export", "__all__", f"__all__ = [{items}]"
         )
-        decls: list[cst.BaseStatement] = []
-        updated = source
-        for index, stmt in enumerate(module.body):
-            # Hoist stub imports to the module header instead of appending them
-            # at EOF or inside a target class body.
-            if isinstance(stmt, cst.SimpleStatementLine) and _is_import(stmt):
-                for small in stmt.body:
-                    updated = self.add_import(
-                        updated, module.code_for_node(small).strip()
-                    )
-            elif not parent and index == 0 and _is_docstring(stmt):
-                if not updated.strip():
-                    updated = module.code_for_node(stmt).strip() + "\n"
-            elif (
-                not parent
-                and (names := _assigned_names(stmt))
-                and names <= bound
-            ):
-                continue
-            else:
-                decls.append(stmt)
-        if not decls:
-            return updated
-        code = module.with_changes(body=decls, header=[], footer=[]).code
-        return self.insert_node(updated, parent or None, code, "append")
+
+    def binds(self, source: str, name: str) -> bool:
+        names, star = _scope_bindings(ast.parse(source).body)
+        return star or name in names
 
     # ----------------------------------------------------- structural merge
 

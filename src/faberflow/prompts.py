@@ -24,6 +24,11 @@ def packaged_template(relative: str) -> str:
     )
 
 
+def contract_rules(language: str) -> str:
+    """What contract fields mean for `language`'s driver."""
+    return packaged_template(f"contracts/{language}.md").strip()
+
+
 class PromptLibrary:
     def __init__(self, paths: ProjectPaths) -> None:
         self.paths = paths

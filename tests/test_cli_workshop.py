@@ -27,7 +27,15 @@ from faberflow.graph.runtime import HaltRegistry
 from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import ProjectPaths
 from faberflow.session import BlockedTask
-from faberflow.state import MasterState, RecoveryKind, TaskRecord, TaskStatus
+from faberflow.state import (
+    ArchitecturePlan,
+    MasterState,
+    ModuleContract,
+    RecoveryKind,
+    SymbolStub,
+    TaskRecord,
+    TaskStatus,
+)
 from faberflow.workshop import (
     WorkshopClient,
     WorkshopError,
@@ -843,6 +851,38 @@ def test_environment_block_report_survives_markup_in_errors(
     output = sink.getvalue()
     assert "[/oops] [notice] pytest is missing" in output
     assert "t-mul" in output
+
+
+def test_plan_view_shows_module_metadata_literally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sink = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=sink, width=160))
+    stub = SymbolStub(
+        symbol="f",
+        code="def f(x: list[int]) -> None:\n    raise NotImplementedError",
+    )
+    plan = ArchitecturePlan.model_construct(
+        overview="o",
+        contracts=[
+            ModuleContract(
+                module_path="pkg/__init__.py",
+                doc="Facade [bold]x[/].",
+                imports=["from pkg.client import Client"],
+                exports=["Client"],
+            ),
+            ModuleContract(module_path="pkg/empty.py"),
+            ModuleContract(module_path="pkg/api.py", symbols=[stub]),
+        ],
+        tasks=[],
+    )
+    cli._render_plan(MasterState.model_construct(plan=plan))
+    output = sink.getvalue()
+    assert "Facade [bold]x[/]." in output
+    assert "import: from pkg.client import Client" in output
+    assert "exports: Client" in output
+    assert "pkg/empty.py" in output and "(empty)" in output
+    assert "def f(x: list[int]) -> None:" in output
 
 
 def test_integration_infra_pause_is_presented_as_verification(

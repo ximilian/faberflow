@@ -15,6 +15,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from faberflow import format_version
 from faberflow.agents import LLMAgentSuite
@@ -327,7 +328,20 @@ def _render_plan(state: MasterState, usage: str = "") -> None:
         contracts.add_column("Symbol")
         contracts.add_column("Stub")
         for c in state.plan.contracts:
-            contracts.add_row(c.module_path, c.symbol, c.stub_code.strip())
+            rows = [(stub.symbol, stub.code.strip()) for stub in c.symbols]
+            meta = [f"doc: {c.doc.strip()}"] if c.doc.strip() else []
+            meta += [f"import: {statement}" for statement in c.imports]
+            if c.exports:
+                meta.append(f"exports: {', '.join(c.exports)}")
+            if meta or not rows:
+                rows.insert(0, ("(module)", "\n".join(meta) or "(empty)"))
+            # Text keeps model-written brackets from being read as markup.
+            for index, (symbol, text) in enumerate(rows):
+                contracts.add_row(
+                    Text(c.module_path if index == 0 else ""),
+                    Text(symbol),
+                    Text(text),
+                )
         console.print(contracts)
 
 

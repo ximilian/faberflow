@@ -57,10 +57,13 @@ def test_driver_registry(tmp_path: Path) -> None:
     assert detect_language(tmp_path) == "go"
 
 
-def test_python_new_file_header_is_empty(
+def test_python_new_module_holds_only_the_docstring(
     py: PythonDriver, tmp_path: Path
 ) -> None:
-    assert py.new_file_header(tmp_path, tmp_path / "a.py") == ""
+    assert py.new_module(tmp_path, "a.py", "") == ""
+    assert py.new_module(None, "a.py", " Values. ") == '"""Values."""\n'
+    with pytest.raises(ValueError, match='"""'):
+        py.new_module(None, "a.py", 'say """hi"""')
 
 
 def test_inspect_exports_strips_bodies_but_keeps_docs(py: PythonDriver) -> None:
@@ -239,82 +242,94 @@ def test_has_symbol(py: PythonDriver, symbol: str, expected: bool) -> None:
     assert py.has_symbol(SOURCE, symbol) is expected
 
 
-def test_ensure_stub(py: PythonDriver) -> None:
-    assert (
-        py.ensure_stub(
-            SOURCE, "helper", "def helper(): raise NotImplementedError"
-        )
-        == SOURCE
-    )
-    out = py.ensure_stub(
-        SOURCE, "Box.open", "def open(self):\n    raise NotImplementedError"
-    )
-    assert "def open(self)" in out
-
-
-def test_ensure_stub_hoists_imports_for_classes_and_methods(
-    py: PythonDriver,
+@pytest.mark.parametrize(
+    ("symbol", "code"),
+    [
+        ("f", "def f(a: int) -> int:\n    raise NotImplementedError"),
+        (
+            "f",
+            'async def f():\n    """Doc."""\n    raise NotImplementedError()',
+        ),
+        ("Box.open", "def open(self) -> None:\n    ..."),
+        ("LIMIT", "LIMIT: int = 3"),
+        ("Size", "type Size = int"),
+        (
+            "Box",
+            "@dataclass\nclass Box:\n    '''A box.'''\n\n    size: int = 1\n"
+            "    KIND = 'box'\n\n"
+            "    def grow(self) -> int:\n        raise NotImplementedError\n",
+        ),
+    ],
+    ids=["function", "async-doc", "method", "constant", "alias", "class"],
+)
+def test_stub_errors_accepts_single_stub_declarations(
+    py: PythonDriver, symbol: str, code: str
 ) -> None:
-    first = (
-        "from dataclasses import dataclass\n\n\n"
-        "@dataclass(frozen=True)\n"
-        "class First:\n"
-        "    x: int\n"
-    )
-    second_stub = (
-        "from dataclasses import dataclass\n"
-        "from datetime import date\n\n"
-        "@dataclass(frozen=True)\n"
-        "class Second:\n"
-        "    day: date\n"
-    )
-    out = py.ensure_stub(first, "Second", second_stub)
-    assert out.count("from dataclasses import dataclass") == 1
-    assert out.index("from datetime import date") < out.index("class First:")
-    assert out.index("class First:") < out.index("class Second:")
-
-    method_stub = (
-        "from pathlib import Path\n\n"
-        "def save(self, target: Path) -> None:\n"
-        "    raise NotImplementedError\n"
-    )
-    out = py.ensure_stub(out, "Second.save", method_stub)
-    assert out.index("from pathlib import Path") < out.index("class First:")
-    assert "def save(self, target: Path) -> None:" in out
-    py.check_syntax(out, "models.py")
-    assert py.ensure_stub(out, "JustImport", "import sys\n") != out
+    assert py.stub_errors(symbol, code) == []
 
 
-def test_ensure_stub_keeps_one_module_docstring_and_all(
-    py: PythonDriver,
+@pytest.mark.parametrize(
+    ("symbol", "code", "message"),
+    [
+        ("f", "def f(:", "invalid syntax"),
+        (
+            "f",
+            "from x import y\n\ndef f():\n    raise NotImplementedError",
+            "imports belong",
+        ),
+        # Regression: a whole module per symbol used to be merged heuristically.
+        (
+            "f",
+            '"""Doc."""\n__all__ = ["f"]\ndef f():\n    raise NotImplementedError',
+            "exactly one declaration",
+        ),
+        ("f", "def g():\n    raise NotImplementedError", "expected 'f'"),
+        (
+            "Box.open",
+            "class Box:\n    def open(self):\n        raise NotImplementedError",
+            "single `def open` method",
+        ),
+        ("f", "def f():\n    return 1", "raise NotImplementedError"),
+        ("f", "def f():\n    pass", "raise NotImplementedError"),
+        (
+            "Box",
+            "class Box:\n    def m(self):\n        return 1",
+            "Box.m: body",
+        ),
+        ("Box", "class Box:\n    if True:\n        x = 1", "class bodies"),
+        ("LIMIT", "OTHER = 3", "assignment of 'LIMIT'"),
+    ],
+    ids=[
+        "syntax",
+        "import",
+        "whole-module",
+        "wrong-name",
+        "method-as-class",
+        "implemented",
+        "pass-body",
+        "implemented-method",
+        "class-logic",
+        "wrong-assignment",
+    ],
+)
+def test_stub_errors_rejects_anything_but_one_stub(
+    py: PythonDriver, symbol: str, code: str, message: str
 ) -> None:
-    header = (
-        '"""Value helpers."""\n\n'
-        "from datetime import datetime\n\n"
-        '__all__ = ["decode", "encode"]\n\n\n'
-    )
-    out = ""
-    for name in ("encode", "decode"):
-        out = py.ensure_stub(
-            out,
-            name,
-            f"{header}def {name}(v: datetime) -> str:\n"
-            "    raise NotImplementedError\n",
-        )
-    assert out.startswith('"""Value helpers."""')
-    assert out.count("Value helpers.") == 1
+    errors = py.stub_errors(symbol, code)
+    assert any(message in e for e in errors), errors
+
+
+def test_set_exports_extends_a_literal_all(py: PythonDriver) -> None:
+    assert py.set_exports(SOURCE, []) == SOURCE
+    out = py.set_exports(SOURCE, ["Box", "helper"])
+    assert '__all__ = ["Box", "helper"]' in out
+    assert out.index("import os") < out.index("__all__")
+    out = py.set_exports(out, ["helper", "LIMIT"])
+    assert '__all__ = ["Box", "helper", "LIMIT"]' in out
     assert out.count("__all__") == 1
-    assert out.count("from datetime import datetime") == 1
-    assert out.index("__all__") < out.index("def encode")
-    assert out.index("def encode") < out.index("def decode")
-    ns: dict[str, object] = {}
-    exec(compile(out, "values.py", "exec"), ns)
-    assert ns["__doc__"] == "Value helpers."
-
-    existing = "# license\nimport os\n"
-    out = py.ensure_stub(existing, "encode", header + "def encode(): ...\n")
-    assert "Value helpers." not in out
-    assert out.startswith("# license\n")
+    assert py.set_exports(out, ["Box"]) == out
+    with pytest.raises(ValueError, match="non-literal"):
+        py.set_exports("__all__ = names()\n", ["x"])
 
 
 def test_check_syntax_reports_location(py: PythonDriver) -> None:

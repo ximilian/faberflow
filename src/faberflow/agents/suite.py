@@ -11,12 +11,12 @@ from pydantic import BaseModel
 from faberflow.agents.runner import AgentRun, AuditHook
 from faberflow.audit import Activity
 from faberflow.config import AgentName, LimitsConfig, LLMConfig
-from faberflow.prompts import PromptLibrary
+from faberflow.prompts import PromptLibrary, contract_rules
 from faberflow.providers import AgentSpec, EngineSource
 from faberflow.state import (
     AgentReport,
     ArchitecturePlan,
-    InterfaceContract,
+    ModuleContract,
     ProjectContext,
     Requirements,
     SyntaxIssue,
@@ -27,7 +27,19 @@ from faberflow.tools import Role, tools_for
 MAX_CACHED_FILE_CHARS = 12_000
 
 
-def task_brief(task: TechnicalTask, contracts: list[InterfaceContract]) -> str:
+def _contract_lines(contract: ModuleContract) -> list[str]:
+    lines = [f"- `{contract.module_path}`"]
+    for stub in contract.symbols:
+        line = f"  - `{stub.symbol}`"
+        if stub.description:
+            line += f" — {stub.description}"
+        if stub.mock_behavior:
+            line += f" (mock: {stub.mock_behavior})"
+        lines.append(line)
+    return lines
+
+
+def task_brief(task: TechnicalTask, contracts: list[ModuleContract]) -> str:
     relevant = [
         c for c in contracts if c.module_path in task.mutates_modules
     ] or contracts
@@ -45,10 +57,7 @@ def task_brief(task: TechnicalTask, contracts: list[InterfaceContract]) -> str:
         + "\n".join(f"- {m}" for m in task.mock_behaviors)
         + "\n\n"
         "### Interface contracts (pre-stubbed)\n"
-        + "\n".join(
-            f"- `{c.module_path}` :: `{c.symbol}` — {c.description}"
-            for c in relevant
-        )
+        + "\n".join(line for c in relevant for line in _contract_lines(c))
     )
 
 
@@ -82,7 +91,7 @@ class AgentSuite(Protocol):
     def phase_red(
         self,
         task: TechnicalTask,
-        contracts: list[InterfaceContract],
+        contracts: list[ModuleContract],
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
@@ -91,7 +100,7 @@ class AgentSuite(Protocol):
     def phase_green(
         self,
         task: TechnicalTask,
-        contracts: list[InterfaceContract],
+        contracts: list[ModuleContract],
         file_cache: dict[str, str],
         feedback: str,
         config: RunnableConfig,
@@ -204,7 +213,8 @@ class LLMAgentSuite:
         instruction = (
             f"# Objective\n{objective}\n\n"
             f"# Requirements\n{requirements.model_dump_json(indent=2)}\n\n"
-            f"# Project context\n{context_brief(context)}"
+            f"# Project context\n{context_brief(context)}\n\n"
+            f"{contract_rules(context.language)}"
         )
         if feedback:
             instruction += (
@@ -225,7 +235,7 @@ class LLMAgentSuite:
     def phase_red(
         self,
         task: TechnicalTask,
-        contracts: list[InterfaceContract],
+        contracts: list[ModuleContract],
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
@@ -246,7 +256,7 @@ class LLMAgentSuite:
     def phase_green(
         self,
         task: TechnicalTask,
-        contracts: list[InterfaceContract],
+        contracts: list[ModuleContract],
         file_cache: dict[str, str],
         feedback: str,
         config: RunnableConfig,
@@ -356,8 +366,7 @@ class LLMAgentSuite:
             "contracts": [
                 {
                     "module": c.module_path,
-                    "symbol": c.symbol,
-                    "description": c.description,
+                    "symbols": {s.symbol: s.description for s in c.symbols},
                 }
                 for c in plan.contracts
             ],

@@ -10,13 +10,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from faberflow.drivers import (
-    ASTParseError,
-    DuplicateSymbolError,
-    LanguageDriver,
-    SymbolNotFoundError,
-)
-from faberflow.state import ArchitecturePlan, InterfaceContract, TechnicalTask
+from faberflow.contracts import contract_errors
+from faberflow.drivers import LanguageDriver
+from faberflow.state import ArchitecturePlan, TechnicalTask
 
 # Build, dependency and test-runner configuration stays human-owned.
 PROTECTED_NAMES = frozenset(
@@ -88,70 +84,6 @@ def _transitive_dependencies(
     return seen
 
 
-def _check_contract_stub(
-    contract: InterfaceContract, driver: LanguageDriver
-) -> str | None:
-    code = contract.stub_code.strip()
-    if not code:
-        return f"contract {contract.symbol}: stub_code is empty"
-    source = (
-        f"package stub\n\n{code}\n"
-        if driver.name == "go" and not code.startswith("package ")
-        else f"{code}\n"
-    )
-    try:
-        driver.check_syntax(source, contract.module_path)
-    except ASTParseError as exc:
-        return (
-            f"contract {contract.symbol} ({contract.module_path}): "
-            f"invalid stub_code syntax: {exc.message}"
-        )
-    return None
-
-
-def _check_assembled_contracts(
-    contracts: list[InterfaceContract],
-    driver: LanguageDriver,
-    root: Path | None,
-) -> list[str]:
-    by_module: dict[str, list[InterfaceContract]] = {}
-    for contract in contracts:
-        if driver.handles(contract.module_path) and not is_protected(
-            contract.module_path
-        ):
-            by_module.setdefault(contract.module_path, []).append(contract)
-    errors: list[str] = []
-    for module_path, group in by_module.items():
-        target = (root / module_path) if root is not None else None
-        if target is not None and target.is_file():
-            source = target.read_text(encoding="utf-8")
-        elif root is not None and target is not None:
-            source = driver.new_file_header(root, target)
-        else:
-            source = "package stub\n\n" if driver.name == "go" else ""
-        assembled = True
-        for contract in group:
-            try:
-                source = driver.ensure_stub(
-                    source, contract.symbol, contract.stub_code
-                )
-            except (
-                ASTParseError,
-                DuplicateSymbolError,
-                SymbolNotFoundError,
-                ValueError,
-            ) as exc:
-                errors.append(
-                    f"contract {contract.symbol} ({module_path}): "
-                    f"cannot apply stub_code: {exc}"
-                )
-                assembled = False
-                break
-        if assembled:
-            errors.extend(driver.check_stub_module(source, module_path))
-    return errors
-
-
 def plan_errors(
     plan: ArchitecturePlan,
     driver: LanguageDriver,
@@ -212,29 +144,24 @@ def plan_errors(
                     and rel not in dep_modules
                 ):
                     errors.append(
-                        f"{task.task_id}: new module {rel} has no "
-                        "InterfaceContract stub in `contracts` (PhaseRed "
-                        "cannot create production files; add a contract stub "
-                        f"for {rel} or list the task that creates it in "
-                        "`depends_on`)"
+                        f"{task.task_id}: new module {rel} has no module "
+                        "contract in `contracts` (PhaseRed cannot create "
+                        f"production files; add a contract for {rel} or list "
+                        "the task that creates it in `depends_on`)"
                     )
     owned = {m for t in plan.tasks for m in t.mutates_modules}
-    bad_modules: set[str] = set()
     for contract in plan.contracts:
         if contract.module_path not in owned:
             errors.append(
-                f"contract {contract.symbol}: {contract.module_path} is not "
-                "owned by any task"
+                f"contract {contract.module_path}: not owned by any task"
             )
         if is_protected(contract.module_path):
-            errors.append(f"contract {contract.symbol}: path is human-owned")
-        if driver.handles(contract.module_path):
-            stub_err = _check_contract_stub(contract, driver)
-            if stub_err is not None:
-                errors.append(stub_err)
-                bad_modules.add(contract.module_path)
-    valid_contracts = [
-        c for c in plan.contracts if c.module_path not in bad_modules
-    ]
-    errors.extend(_check_assembled_contracts(valid_contracts, driver, root))
+            errors.append(f"contract {contract.module_path}: human-owned")
+    errors.extend(
+        contract_errors(
+            [c for c in plan.contracts if not is_protected(c.module_path)],
+            driver,
+            root,
+        )
+    )
     return errors

@@ -65,25 +65,57 @@ class Requirements(_Model):
     constraints: list[str] = Field(default_factory=list)
 
 
-class InterfaceContract(_Model):
-    module_path: str = Field(
-        description="Repository-relative source file owning the symbol."
-    )
-    symbol: str = Field(
-        description="Function/class/struct name; `Type.method` for methods."
-    )
-    stub_code: str = Field(
+class SymbolStub(_Model):
+    symbol: str = Field(description="Declared name; `Type.method` for methods.")
+    code: str = Field(
         description=(
-            "Compilable stub source; bodies raise NotImplementedError / panic."
+            "Exactly one declaration of `symbol`, without imports; function "
+            "bodies only signal 'not implemented' in the language's idiom."
         )
     )
     description: str = ""
     mock_behavior: str = ""
 
+
+class ModuleContract(_Model):
+    """Pre-stubbed interface of one module; Faberflow owns its layout."""
+
+    module_path: str = Field(description="Repository-relative source file.")
+    doc: str = Field(
+        default="",
+        description=(
+            "Module documentation (Python docstring, Go package comment); "
+            "used for new files only."
+        ),
+    )
+    imports: list[str] = Field(
+        default_factory=list,
+        description="One import per entry, in the language's import syntax.",
+    )
+    exports: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Names the module exposes as its public API (Python: `__all__`, "
+            "may include re-exports; Go: capitalised declared names)."
+        ),
+    )
+    symbols: list[SymbolStub] = Field(default_factory=list)
+
     @field_validator("module_path")
     @classmethod
     def _normalize(cls, value: str) -> str:
         return normalize_repo_path(value)
+
+    @model_validator(mode="after")
+    def _unique_names(self) -> ModuleContract:
+        symbols = [s.symbol for s in self.symbols]
+        duplicates = sorted({s for s in symbols if symbols.count(s) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate symbols: {duplicates}")
+        invalid = [n for n in self.exports if not n.isidentifier()]
+        if invalid:
+            raise ValueError(f"exports must be identifiers: {invalid}")
+        return self
 
 
 class TechnicalTask(_Model):
@@ -126,15 +158,21 @@ class TechnicalTask(_Model):
 
 class ArchitecturePlan(_Model):
     overview: str
-    contracts: list[InterfaceContract] = Field(default_factory=list)
+    contracts: list[ModuleContract] = Field(default_factory=list)
     tasks: list[TechnicalTask] = Field(min_length=1)
 
     @model_validator(mode="after")
-    def _unique_task_ids(self) -> ArchitecturePlan:
+    def _unique_ids(self) -> ArchitecturePlan:
         ids = [t.task_id for t in self.tasks]
         duplicates = sorted({i for i in ids if ids.count(i) > 1})
         if duplicates:
             raise ValueError(f"duplicate task ids: {duplicates}")
+        modules = [c.module_path for c in self.contracts]
+        repeated = sorted({m for m in modules if modules.count(m) > 1})
+        if repeated:
+            raise ValueError(
+                f"one contract per module; repeated modules: {repeated}"
+            )
         return self
 
     def task(self, task_id: str) -> TechnicalTask:
@@ -269,7 +307,7 @@ class TDDPhase(StrEnum):
 class TDDTaskState(_Model):
     session_id: str
     task: TechnicalTask
-    contracts: list[InterfaceContract] = Field(default_factory=list)
+    contracts: list[ModuleContract] = Field(default_factory=list)
     worktree_path: str
     branch: str
     dependency_branches: list[str] = Field(default_factory=list)
@@ -303,7 +341,7 @@ class TDDTaskState(_Model):
 class TaskDispatch(_Model):
     session_id: str
     task: TechnicalTask
-    contracts: list[InterfaceContract] = Field(default_factory=list)
+    contracts: list[ModuleContract] = Field(default_factory=list)
     base_commit: str
     # Branches of completed `depends_on` tasks, merged into a fresh worktree.
     dependency_branches: list[str] = Field(default_factory=list)
@@ -365,7 +403,8 @@ class MasterState(_Model):
 
 STATE_TYPES: tuple[type[BaseModel], ...] = (
     Requirements,
-    InterfaceContract,
+    SymbolStub,
+    ModuleContract,
     TechnicalTask,
     ArchitecturePlan,
     AgentReport,

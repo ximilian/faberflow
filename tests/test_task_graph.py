@@ -57,7 +57,7 @@ def runtime(project: ProjectPaths, fake_suite: FakeSuite) -> Runtime:
 
 def _prepare(rt: Runtime, op: str) -> tuple[TDDTaskState, dict]:
     root = rt.paths.root
-    (root / "calc" / f"{op}.py").write_text(contract(op).stub_code)
+    (root / "calc" / f"{op}.py").write_text(contract(op).symbols[0].code)
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", f"stub {op}")
     task = add_task(f"t-{op}", op)

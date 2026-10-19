@@ -26,6 +26,7 @@ from faberflow.drivers.base import (
     run_formatter,
 )
 from faberflow.drivers.test_profiles import GoTestProfile
+from faberflow.execution import run_bounded
 
 _BUILD_LOCK = threading.Lock()
 _IMPORT_RE = re.compile(
@@ -42,6 +43,11 @@ _STATEMENT_KINDS = {
     "assignment": "var",
 }
 _LONG_DECL = 300
+_PANIC_BODY = re.compile(r"\{\s*panic\([^\n;]*\)\s*\}")
+_GO_ERROR = re.compile(
+    r"^(?P<file>[^\s:][^:]*\.go):(?P<line>\d+):\d+: (?P<message>.+)$"
+)
+_CHECK_TIMEOUT_SECONDS = 300
 
 
 class GoToolchainError(RuntimeError):
@@ -175,6 +181,57 @@ def _strip_keyword(code: str, keyword: str) -> str:
     )
 
 
+def _module_root(root: Path, rel: str) -> Path | None:
+    """Nearest directory holding `go.mod` between `rel` and `root`."""
+    for directory in (root / rel).parents:
+        if (directory / "go.mod").is_file():
+            return directory
+        if directory == root:
+            return None
+    return None
+
+
+def _build_errors(
+    go: str,
+    module: Path,
+    overlay: Path,
+    target: str,
+    owners: dict[Path, str],
+    tmp: str,
+) -> list[str]:
+    proc = run_bounded(
+        [go, "build", "-overlay", str(overlay), "-o", f"{tmp}/out", target],
+        module,
+        timeout=_CHECK_TIMEOUT_SECONDS,
+    )
+    if proc.timed_out or proc.output_limited:
+        raise GoToolchainError(
+            f"`go build {target}` in {module} did not finish: "
+            + ("timed out" if proc.timed_out else "output limit reached")
+        )
+    if proc.returncode == 0:
+        return []
+    errors: list[str] = []
+    # Indented lines detail the error above them (e.g. "other declaration").
+    current = ""
+    for line in proc.output.splitlines():
+        match = _GO_ERROR.match(line.strip())
+        if match is None:
+            continue
+        if not line[:1].isspace():
+            current = match["message"]
+        rel = owners.get((module / match["file"]).resolve())
+        if rel is not None and current:
+            errors.append(f"contract {rel}: line {match['line']}: {current}")
+    if not errors:
+        # No diagnostic blames a contract file: repository or toolchain fault.
+        raise GoToolchainError(
+            f"`go build {target}` in {module} failed outside the contracts:\n"
+            f"{proc.output.strip()}"
+        )
+    return errors
+
+
 class GoDriver(LanguageDriver):
     name = "go"
     extensions = (".go",)
@@ -187,9 +244,6 @@ class GoDriver(LanguageDriver):
 
     def is_test_file(self, filepath: str) -> bool:
         return filepath.endswith("_test.go")
-
-    def new_file_header(self, root: Path, target: Path) -> str:
-        return f"package {self._package_for(root, target)}\n\n"
 
     def _package_for(self, root: Path, target: Path) -> str:
         for sibling in sorted(target.parent.glob("*.go")):
@@ -427,6 +481,99 @@ class GoDriver(LanguageDriver):
             return _splice(gf.data, single["start"], single["end"], block)
         return _splice(
             gf.data, gf.package_end, gf.package_end, f"\n\nimport {spec}\n"
+        )
+
+    # --------------------------------------------------- interface contracts
+
+    def new_module(self, root: Path | None, rel: str, doc: str) -> str:
+        package = (
+            self._package_for(root, root / rel) if root is not None else "stub"
+        )
+        comment = "".join(
+            f"// {line}".rstrip() + "\n" for line in doc.strip().splitlines()
+        )
+        return f"{comment}package {package}\n\n"
+
+    def set_exports(self, source: str, names: list[str]) -> str:
+        # Go exports by capitalisation, so there is nothing to render.
+        unexported = [n for n in names if not n[:1].isupper()]
+        if unexported:
+            raise ValueError(
+                f"Go exports must be capitalised identifiers: {unexported}"
+            )
+        return source
+
+    def check_modules(
+        self, root: Path | None, sources: dict[str, str]
+    ) -> list[str]:
+        """Compile the stubbed packages through `go build -overlay`.
+
+        The overlay keeps the repository untouched. Only errors located in
+        the stubbed files are contract errors; any other failure raises
+        GoToolchainError. `root=None` skips compilation (static checks only).
+        """
+        if root is None or not sources:
+            return []
+        go = shutil.which("go")
+        if go is None:
+            raise GoToolchainError("`go` is required to check Go contracts")
+        root = root.resolve()
+        errors: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            replace: dict[str, str] = {}
+            owners: dict[Path, str] = {}
+            packages: dict[Path, set[str]] = {}
+            for index, (rel, source) in enumerate(sorted(sources.items())):
+                module = _module_root(root, rel)
+                if module is None:
+                    raise GoToolchainError(
+                        f"no go.mod found for {rel}; Go contracts need a module"
+                    )
+                copy = Path(tmp, f"{index}_{PurePosixPath(rel).name}")
+                copy.write_text(source, encoding="utf-8")
+                replace[str(root / rel)] = str(copy)
+                # go reports the original path or the overlay copy.
+                owners[copy.resolve()] = rel
+                owners[(root / rel).resolve()] = rel
+                package = (root / rel).parent.relative_to(module).as_posix()
+                packages.setdefault(module, set()).add(f"./{package}")
+            overlay = Path(tmp, "overlay.json")
+            overlay.write_text(json.dumps({"Replace": replace}))
+            for module, targets in sorted(packages.items()):
+                for target in sorted(targets):
+                    errors.extend(
+                        _build_errors(go, module, overlay, target, owners, tmp)
+                    )
+        return list(dict.fromkeys(errors))
+
+    def stub_errors(self, symbol: str, code: str) -> list[str]:
+        snippet = parse_go(f"package snippet\n\n{code.strip()}\n", "stub")
+        if snippet.errors:
+            return [f"invalid syntax: {_errors_text(snippet.errors)}"]
+        if snippet.imports:
+            return ["imports belong in the contract's `imports`, not `code`"]
+        if len(self._spans(snippet)) != 1:
+            return ["`code` must hold exactly one declaration"]
+        parent, _, name = symbol.rpartition(".")
+        decl = next(
+            (d for d in snippet.decls if d.name == name and d.recv == parent),
+            None,
+        )
+        if decl is None:
+            return [f"`code` must declare {symbol}"]
+        if decl.kind in ("func", "method") and not _PANIC_BODY.fullmatch(
+            snippet.text(decl.header_end, decl.end).strip()
+        ):
+            return [f'{symbol}: body must only call panic("not implemented")']
+        return []
+
+    def insert_stub(self, source: str, symbol: str, code: str) -> str:
+        parent, _, _ = symbol.rpartition(".")
+        gf = self._parse(source, "<source>")
+        # A method may live in a different file of the package than its type.
+        local = any(d.kind == "type" and d.name == parent for d in gf.decls)
+        return self.insert_node(
+            source, parent if parent and local else None, code, "append"
         )
 
     # ----------------------------------------------------- structural merge

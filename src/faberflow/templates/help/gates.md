@@ -10,12 +10,15 @@ Nothing is written to the repository before this gate. Check that:
 - each task is small and testable on its own, with its own `test_files`;
 - `Mutates (lock)` sets of different tasks are disjoint wherever work can run in parallel (tasks
   sharing a file run one after another, at most 3 at once);
-- every symbol shared between tasks appears under *Interface contracts* (these get stubbed on the
+- every symbol shared between tasks appears under *Interface contracts* (one contract per module,
+  with its documentation, imports and exports; Faberflow builds the stub modules on the
   `<prefix>/<session>/setup` branch after approval);
 - no build, dependency or CI file is touched (those are human-owned).
 
 `reject` asks the architect again with your feedback; `abort` ends the session. Plans with missing
-contract stubs or stubs that would fail to import are sent back to the architect automatically; after
+contracts, stubs that are not a single not-implemented declaration, or modules that fail the
+static (Python) or compile (Go) check are sent back to the architect automatically; a missing Go
+toolchain or `go.mod` stops planning with an error instead; fix it and resume. After
 three invalid plans the gate offers `retry` (with guidance) or `abort`.
 
 ## 2. Blocked tasks (TDD runs unattended until then)

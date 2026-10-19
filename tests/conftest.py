@@ -20,9 +20,10 @@ from faberflow.scaffold import scaffold
 from faberflow.state import (
     AgentReport,
     ArchitecturePlan,
-    InterfaceContract,
+    ModuleContract,
     ProjectContext,
     Requirements,
+    SymbolStub,
     SyntaxIssue,
     TechnicalTask,
     TestOutcome,
@@ -101,12 +102,19 @@ def add_task(task_id: str, op: str, *, registry: bool = True) -> TechnicalTask:
     )
 
 
-def contract(op: str) -> InterfaceContract:
-    return InterfaceContract(
+def contract(op: str) -> ModuleContract:
+    return ModuleContract(
         module_path=f"calc/{op}.py",
-        symbol=op,
-        stub_code=f"def {op}(a: int, b: int) -> int:\n    raise NotImplementedError\n",
-        description=f"{op} two ints",
+        symbols=[
+            SymbolStub(
+                symbol=op,
+                code=(
+                    f"def {op}(a: int, b: int) -> int:\n"
+                    "    raise NotImplementedError\n"
+                ),
+                description=f"{op} two ints",
+            )
+        ],
     )
 
 

@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -16,6 +16,7 @@ from langchain_core.tools import BaseTool, tool
 
 from faberflow.drivers import LanguageDriver, get_driver
 from faberflow.execution import run_bounded
+from faberflow.paths import PathSecurityError, resolve_in_root
 from faberflow.policy import AccessPolicy
 
 WORKTREE_KEY = "worktree_path"
@@ -27,8 +28,6 @@ MAX_READ_BYTES = 256_000
 MAX_SEARCH_LINES = 200
 MAX_SEARCH_BYTES = 1024 * 1024
 MAX_ARG_CHARS = 48
-# Runtime state and local secrets are never exposed to agents.
-_UNREADABLE_DIRS = frozenset({".git", ".faberflow"})
 
 TOOL_EMOJI: dict[str, str] = {
     "read_file": "📖",
@@ -103,19 +102,8 @@ def describe_tool_call(
     return f"{emoji} {detail}"
 
 
-class PathSecurityError(PermissionError):
-    pass
-
-
 class WriteRestrictedError(PermissionError):
     pass
-
-
-def _unreadable(rel: str) -> bool:
-    parts = PurePosixPath(rel).parts
-    return bool(set(parts) & _UNREADABLE_DIRS) or any(
-        p == ".env" or p.startswith(".env.") for p in parts
-    )
 
 
 @dataclass(frozen=True)
@@ -125,37 +113,15 @@ class ToolRuntime:
     policy: AccessPolicy | None = None
 
     def resolve(self, filepath: str) -> Path:
-        if not filepath or "\x00" in filepath:
-            raise PathSecurityError("empty or invalid path")
-        candidate = (self.root / filepath).resolve()
-        if candidate != self.root and not candidate.is_relative_to(self.root):
-            raise PathSecurityError(
-                f"path {filepath!r} escapes the active worktree boundary"
-            )
-        rel = candidate.relative_to(self.root).as_posix()
-        if ".git" in PurePosixPath(rel).parts:
-            raise PathSecurityError("access to git metadata is not permitted")
-        if _unreadable(rel):
-            raise PathSecurityError(f"{rel} is not accessible to agents")
-        return candidate
+        return resolve_in_root(self.root, filepath)
 
     def writable(self, filepath: str) -> Path:
         """Resolve a write target the trusted policy allows, without aliases."""
-        path = self.resolve(filepath)
-        rel = self.rel(path)
-        lexical = PurePosixPath(os.path.normpath(filepath)).as_posix()
-        if lexical != rel:
-            raise PathSecurityError(
-                f"{filepath!r} reaches {rel!r} through a symlink"
-            )
+        rel = self.rel(self.resolve(filepath))
         if self.policy is None or not self.policy.can_write(rel):
             role = self.policy.role if self.policy else "this agent"
             raise WriteRestrictedError(f"{role} may not modify {rel}")
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise PathSecurityError(f"{rel} is not a regular file")
-        if path.exists() and path.stat().st_nlink > 1:
-            raise PathSecurityError(f"{rel} is hard-linked elsewhere")
-        return path
+        return resolve_in_root(self.root, filepath, write=True)
 
     def rel(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()

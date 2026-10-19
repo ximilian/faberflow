@@ -18,6 +18,7 @@ from langgraph.types import Send
 from faberflow import __version__, git, operations
 from faberflow.agents import StructuredOutputError
 from faberflow.audit import Activity, AuditHook
+from faberflow.contracts import apply_contracts
 from faberflow.graph.runtime import (
     Runtime,
     agent_audit_hook,
@@ -55,7 +56,6 @@ from faberflow.state import (
     TestOutcome,
     utcnow,
 )
-from faberflow.tools import ToolRuntime
 
 GATE_TASK_APPROVAL = "gate_human_task_approval"
 GATE_BLOCKED_TASKS = "gate_blocked_tasks"
@@ -138,39 +138,6 @@ def resolve_context(rt: Runtime) -> ProjectContext:
         style_guide=rt.prompts.style_guide(),
         file_tree=git.ls_files(rt.paths.root),
     )
-
-
-def apply_contract_stubs(
-    rt: Runtime, root: Path, state: MasterState
-) -> list[str]:
-    """Pre-stub every shared interface contract; never overwrite symbols.
-
-    Idempotent, so a replay after a partial run converges.
-    """
-    assert state.plan is not None
-    tool_rt = ToolRuntime(root.resolve(), rt.driver)
-    touched: list[str] = []
-    for contract in state.plan.contracts:
-        path = tool_rt.resolve(contract.module_path)
-        existed = path.exists()
-        source = (
-            path.read_text(encoding="utf-8")
-            if existed
-            else rt.driver.new_file_header(root, path)
-        )
-        updated = rt.driver.ensure_stub(
-            source, contract.symbol, contract.stub_code
-        )
-        if existed and updated == source:
-            continue
-        rt.driver.check_syntax(updated, contract.module_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            rt.driver.format(updated, contract.module_path, root),
-            encoding="utf-8",
-        )
-        touched.append(contract.module_path)
-    return touched
 
 
 def child_record(
@@ -302,9 +269,6 @@ def build_master_graph(
                 )
             except StructuredOutputError as exc:
                 return {"errors": exc.errors}
-            errors = plan_errors(plan, rt.driver, context.file_tree, root=root)
-            if errors:
-                return {"errors": errors}
             return {"plan": plan.model_dump(mode="json")}
 
         _attempt, done = operations.run_once(
@@ -316,10 +280,21 @@ def build_master_graph(
             audit=audit,
         )
         progress: dict[str, Any] = {"agent_runs": state.agent_runs + 1}
-        if "plan" in done:
+        plan = (
+            ArchitecturePlan.model_validate(done["plan"])
+            if "plan" in done
+            else None
+        )
+        # Not journaled: a toolchain error must not rerun the model.
+        errors = (
+            plan_errors(plan, rt.driver, context.file_tree, root=root)
+            if plan is not None
+            else done["errors"]
+        )
+        if plan is not None and not errors:
             return {
                 **progress,
-                "plan": ArchitecturePlan.model_validate(done["plan"]),
+                "plan": plan,
                 "plan_attempts": 0,
                 "plan_diagnostics": "",
                 "task_approval": None,
@@ -330,7 +305,7 @@ def build_master_graph(
         update = {
             **progress,
             "plan_attempts": attempts,
-            "plan_diagnostics": "\n".join(f"- {e}" for e in done["errors"]),
+            "plan_diagnostics": "\n".join(f"- {e}" for e in errors),
         }
         if attempts < MAX_PLAN_ATTEMPTS:
             return {**update, "route": "software_architect"}
@@ -372,7 +347,7 @@ def build_master_graph(
                     f"setup worktree {wt} has unexpected changes: "
                     f"{', '.join(stray)}"
                 )
-            touched = apply_contract_stubs(rt, wt, state)
+            touched = apply_contracts(rt.driver, wt, state.plan.contracts)
             message = git.with_operation(
                 "chore(faberflow): pre-stub interface contracts "
                 f"[{state.session_id}]",

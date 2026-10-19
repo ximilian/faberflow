@@ -114,6 +114,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
 | `providers/` | One self-contained class per LLM provider (OpenAI, OpenRouter, Copilot) behind a generic `AgentEngine`; credentials from fixed env vars. Adding a provider is one class plus one `_PROVIDERS` entry |
 | `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
+| `contracts.py` | Module contracts: validates each symbol stub and builds/pre-stubs whole modules deterministically |
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
 | `audit.py` | JSONL debug trail (`faberflow help logs`) and normalized LLM usage/cost aggregation (`UsageTotals`) |
@@ -141,6 +142,16 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   `NotImplementedError` / `panic("not implemented")`, since tests are written against stubs. Syntax,
   import/unresolved-symbol and other runtime errors are rejected. PhaseRed changes outside its test
   files are reverted.
+- **Contracts are data, not code fragments.** The architect writes one contract per module
+  (`doc`, `imports`, `exports`, and one declaration per symbol). The language driver gives the
+  fields their meaning (Python `__all__` vs Go capitalisation), validates that each symbol stub is a
+  single not-implemented declaration, builds the module in a fixed layout and checks it. Python is
+  checked statically (syntax, undefined names, exports); imports are never executed. Go is compiled
+  (`go build -overlay`, without touching the repository); a missing toolchain or `go.mod`, or a
+  build failure outside the contracts, stops planning with a resumable error instead of passing.
+  `symbols` may be empty for a module that only re-exports. Invalid contracts go back to the
+  architect before approval; per-language rules for the architect live in
+  `templates/contracts/<language>.md`.
 - **Syntax ceiling.** `syntax_retries` counts consecutive parser failures and resets once the worktree
   parses; the exact parser error is injected into each recovery prompt.
 - **Blocker resume** re-runs verification before refactoring, so a manual fix that still fails is not

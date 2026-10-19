@@ -10,6 +10,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from faberflow.audit import INVOCATION, AuditLog
 from faberflow.config import load_config
+from faberflow.drivers.go_driver import GoToolchainError
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
     GATE_INTEGRATION,
@@ -17,6 +18,7 @@ from faberflow.graph import (
     GATE_TASK_APPROVAL,
     Runtime,
     build_graphs,
+    master_graph,
 )
 from faberflow.paths import ProjectPaths
 from faberflow.persistence import list_thread_ids, open_checkpointer
@@ -358,7 +360,7 @@ def test_unstubbed_new_modules_in_plan_are_sent_back_to_the_architect(
     fake_suite.software_architect = unstubbed_architect  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
     feedback = [c[1] for c in fake_suite.calls if c[0] == "software_architect"]
-    assert len(feedback) == 2 and "no InterfaceContract stub" in feedback[1]
+    assert len(feedback) == 2 and "no module contract" in feedback[1]
     assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
 
 
@@ -719,6 +721,31 @@ def test_failed_read_only_planning_call_reruns_on_continue(
 
 def _architect_feedback(fake_suite: FakeSuite) -> list[str]:
     return [c[1] for c in fake_suite.calls if c[0] == "software_architect"]
+
+
+def test_plan_validation_failure_resumes_without_the_architect(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    real = master_graph.plan_errors
+    failures: list[str] = []
+
+    def flaky(*args, **kwargs):
+        if not failures:
+            failures.append("x")
+            raise GoToolchainError("go build timed out")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(master_graph, "plan_errors", flaky)
+    with pytest.raises(GoToolchainError):
+        start_master(graphs, SESSION, "objective")
+    snapshot = continue_master(graphs, SESSION)
+    assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
+    assert len(_architect_feedback(fake_suite)) == 1
+    assert _state(graphs).plan_attempts == 0
 
 
 def test_invalid_plans_get_bounded_feedback(

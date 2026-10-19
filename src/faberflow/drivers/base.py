@@ -154,19 +154,32 @@ class LanguageDriver(ABC):
     @abstractmethod
     def test_targets(self, files: list[str]) -> list[str]: ...
 
-    def new_file_header(self, root: Path, target: Path) -> str:
-        """Boilerplate for the top of a new file (e.g. Go's package clause)."""
-        return ""
+    # --------------------------------------------------- interface contracts
 
-    def ensure_stub(self, source: str, symbol: str, stub_code: str) -> str:
-        """Insert `stub_code` unless `symbol` exists (never overwrite it)."""
-        if self.has_symbol(source, symbol):
-            return source
+    @abstractmethod
+    def new_module(self, root: Path | None, rel: str, doc: str) -> str:
+        """Source of a new module at `rel` holding only its documentation."""
+
+    @abstractmethod
+    def stub_errors(self, symbol: str, code: str) -> list[str]:
+        """Why `code` is not one not-implemented declaration of `symbol`."""
+
+    @abstractmethod
+    def set_exports(self, source: str, names: list[str]) -> str:
+        """Expose `names` as the module's public API, in the language's way."""
+
+    def binds(self, source: str, name: str) -> bool:
+        """`name` is defined (or re-exported) at module level."""
+        return self.has_symbol(source, name)
+
+    def insert_stub(self, source: str, symbol: str, code: str) -> str:
         parent, _, _ = symbol.rpartition(".")
-        return self.insert_node(source, parent or None, stub_code, "append")
+        return self.insert_node(source, parent or None, code, "append")
 
-    def check_stub_module(self, source: str, filepath: str) -> list[str]:
-        """Problems that prevent an assembled stub module from importing."""
+    def check_modules(
+        self, root: Path | None, sources: dict[str, str]
+    ) -> list[str]:
+        """Problems that keep the stubbed modules from importing/compiling."""
         return []
 
 

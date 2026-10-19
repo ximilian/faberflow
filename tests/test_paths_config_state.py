@@ -22,7 +22,12 @@ from faberflow.paths import (
     task_thread_id,
     validate_identifier,
 )
-from faberflow.state import ArchitecturePlan, InterfaceContract, TechnicalTask
+from faberflow.state import (
+    ArchitecturePlan,
+    ModuleContract,
+    SymbolStub,
+    TechnicalTask,
+)
 
 
 @pytest.mark.parametrize("value", ["proj-alpha-001", "a", "T_1"])
@@ -247,8 +252,22 @@ def test_plan_rejects_duplicate_task_ids() -> None:
         ArchitecturePlan(overview="o", tasks=[task, task])
 
 
-def test_contract_path_validation() -> None:
-    with pytest.raises(ValueError):
-        InterfaceContract(
-            module_path="../a.py", symbol="a", stub_code="def a(): ..."
-        )
+def test_contract_validation() -> None:
+    stub = SymbolStub(symbol="a", code="def a(): ...")
+    with pytest.raises(ValueError, match="relative"):
+        ModuleContract(module_path="../a.py", symbols=[stub])
+    with pytest.raises(ValueError, match="duplicate symbols"):
+        ModuleContract(module_path="a.py", symbols=[stub, stub])
+    with pytest.raises(ValueError, match="identifiers"):
+        ModuleContract(module_path="a.py", exports=["a-b"], symbols=[stub])
+    assert ModuleContract(module_path="a.py").symbols == []
+    task = TechnicalTask(
+        task_id="t1",
+        title="x",
+        description="y",
+        mutates_modules=["a.py"],
+        test_files=["t.py"],
+    )
+    one = ModuleContract(module_path="a.py", symbols=[stub])
+    with pytest.raises(ValueError, match="one contract per module"):
+        ArchitecturePlan(overview="o", contracts=[one, one], tasks=[task])
