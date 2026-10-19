@@ -133,12 +133,3 @@ def window_messages(
         start -= 1
     keep = sorted(set(pinned) | set(range(start, len(messages))))
     return [messages[i] for i in keep]
-
-
-def compact_history(
-    existing: Sequence[AnyMessage],
-    new: Sequence[AnyMessage],
-    window: int,
-) -> list[AnyMessage]:
-    """Append, sanitize old tool output and window the persisted history."""
-    return window_messages(sanitize_tool_history([*existing, *new]), window)

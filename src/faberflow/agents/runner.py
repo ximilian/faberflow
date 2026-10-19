@@ -32,6 +32,7 @@ from faberflow.sanitize import (
     sanitize_tool_history,
     window_messages,
 )
+from faberflow.state import RunOutcome
 from faberflow.tools import describe_tool_call
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
@@ -47,8 +48,9 @@ MAX_TOOL_OUTPUT_CHARS = 60_000
 #    short synthetic `ToolMessage`s rather than being silently dropped.
 MAX_TOOL_CALLS_PER_TURN = 16
 MAX_ERROR_CHARS = 300
+MAX_SUMMARY_CHARS = 2_000
 STRUCTURED_OUTPUT_ATTEMPTS = 2
-_MUTATING_TOOLS = frozenset(
+MUTATING_TOOLS = frozenset(
     {
         "replace_ast_node",
         "insert_ast_node",
@@ -169,11 +171,79 @@ def _reply_metadata(reply: BaseMessage) -> dict[str, Any]:
 
 
 @dataclass
-class AgentRun[T: BaseModel]:
-    output: T | None
+class AgentRun[T: BaseModel = BaseModel]:
+    """One agent run.
+
+    Coding agents return no `output`: verification, not the model's account
+    of its own work, decides whether their edits succeeded.
+    """
+
+    output: T | None = None
     messages: list[AnyMessage] = field(default_factory=list)
     tool_errors: list[str] = field(default_factory=list)
     usage: UsageTotals = field(default_factory=UsageTotals)
+    outcome: RunOutcome = RunOutcome.COMPLETED
+    summary: str = ""
+    files_edited: list[str] = field(default_factory=list)
+
+
+def edited_files(messages: Sequence[AnyMessage]) -> list[str]:
+    """Files changed by successful mutating tool calls, in call order."""
+    succeeded = {
+        m.tool_call_id
+        for m in messages
+        if isinstance(m, ToolMessage) and m.status != "error"
+    }
+    files: list[str] = []
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        for call in message.tool_calls:
+            path = call.get("args", {}).get("filepath")
+            if (
+                call["name"] in MUTATING_TOOLS
+                and call["id"] in succeeded
+                and isinstance(path, str)
+                and path not in files
+            ):
+                files.append(path)
+    return files
+
+
+def run_summary(
+    messages: Sequence[AnyMessage], files: list[str], outcome: RunOutcome
+) -> str:
+    """The model's closing message, else a digest of what its tools did."""
+    final = messages[-1] if messages else None
+    text = (
+        _text_of(final).strip()
+        if isinstance(final, AIMessage) and not final.tool_calls
+        else ""
+    )
+    if not text:
+        text = f"Edited {', '.join(files)}." if files else "No files edited."
+    if outcome is RunOutcome.EXHAUSTED:
+        text += " Stopped at the tool-call limit."
+    return text[:MAX_SUMMARY_CHARS]
+
+
+def finish_run[T: BaseModel](
+    output: T | None,
+    messages: list[AnyMessage],
+    tool_errors: list[str],
+    usage: UsageTotals,
+    outcome: RunOutcome,
+) -> AgentRun[T]:
+    files = edited_files(messages)
+    return AgentRun(
+        output=output,
+        messages=messages,
+        tool_errors=tool_errors,
+        usage=usage,
+        outcome=outcome,
+        summary=run_summary(messages, files, outcome),
+        files_edited=files,
+    )
 
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -407,6 +477,7 @@ class ToolCallingAgent:
             else self.llm
         )
         run_usage = UsageTotals()
+        outcome = RunOutcome.COMPLETED
         if self.tools:
             for iteration in range(self.max_iterations):
                 sent = window_messages(messages, self.window)
@@ -461,7 +532,7 @@ class ToolCallingAgent:
                         executed_in_turn += 1
                         result = self._execute(call, config)
                         if result.status != "error":
-                            if call["name"] in _MUTATING_TOOLS:
+                            if call["name"] in MUTATING_TOOLS:
                                 seen_in_turn.clear()
                             else:
                                 seen_in_turn.add(key)
@@ -470,6 +541,7 @@ class ToolCallingAgent:
                     messages.append(result)
                 messages = sanitize_tool_history(messages)
             else:
+                outcome = RunOutcome.EXHAUSTED
                 self.audit("max_iterations", {"limit": self.max_iterations})
 
         output: T | None = None
@@ -508,11 +580,12 @@ class ToolCallingAgent:
                 "usage": None if run_usage.empty else run_usage,
             },
         )
-        return AgentRun(
-            output=output,
-            messages=sanitize_tool_history(messages),
-            tool_errors=tool_errors,
-            usage=run_usage,
+        return finish_run(
+            output,
+            sanitize_tool_history(messages),
+            tool_errors,
+            run_usage,
+            outcome,
         )
 
     def _invoke_structured[T: BaseModel](

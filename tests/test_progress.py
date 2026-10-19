@@ -19,7 +19,6 @@ from faberflow.progress import (
 from faberflow.prompts import PromptLibrary
 from faberflow.providers import AgentSpec
 from faberflow.state import (
-    AgentReport,
     ArchitecturePlan,
     ProjectContext,
     Requirements,
@@ -52,7 +51,7 @@ class _CapturingEngines:
                     overview="ok", tasks=[add_task("t-add", "add")]
                 )
             )
-        return AgentRun(output=AgentReport(summary="ok"))
+        return AgentRun(summary="ok")
 
 
 def test_every_agent_and_tool_defines_activity_presentation(

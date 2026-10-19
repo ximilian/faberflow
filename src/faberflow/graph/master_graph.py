@@ -811,7 +811,7 @@ def build_master_graph(
                     rt.tool_config(wt, policy),
                     audit,
                 ),
-                lambda r: {"summary": r.output.summary if r.output else ""},
+                lambda r: {"summary": r.summary},
                 audit=audit,
             )
         except operations.UncertainOperation as exc:

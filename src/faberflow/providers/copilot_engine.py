@@ -27,11 +27,13 @@ from faberflow.agents.runner import (
     LLMDeadlineError,
     StructuredOutputError,
     execute_tool_call,
+    finish_run,
     schema_errors,
 )
 from faberflow.audit import Activity, AuditHook, UsageTotals
 from faberflow.providers.base import AgentSpec
 from faberflow.providers.schema import strict_schema
+from faberflow.state import RunOutcome
 
 
 def _no_audit(_event: str, _fields: dict[str, Any]) -> None:
@@ -137,6 +139,7 @@ class _ToolGate:
         self._calls = 0
         self._active = 0
         self._closed = False
+        self.exhausted = False
         self._cond = threading.Condition()
 
     def enter(self) -> None:
@@ -144,6 +147,7 @@ class _ToolGate:
             if self._closed:
                 raise _GateRefused("this agent run has ended")
             if self._calls >= self._limit:
+                self.exhausted = True
                 raise _GateRefused(
                     f"tool call limit ({self._limit}) reached; "
                     "give your final answer now"
@@ -262,11 +266,12 @@ class CopilotEngine:
                 "usage": None if run_usage.empty else run_usage,
             },
         )
-        return AgentRun(
-            output=output,
-            messages=messages,
-            tool_errors=tool_errors,
-            usage=run_usage,
+        return finish_run(
+            output,
+            messages,
+            tool_errors,
+            run_usage,
+            RunOutcome.EXHAUSTED if gate.exhausted else RunOutcome.COMPLETED,
         )
 
     async def _session[T: BaseModel](

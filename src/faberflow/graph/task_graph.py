@@ -6,7 +6,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import AnyMessage, SystemMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -18,10 +17,9 @@ from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
 from faberflow.harness import GuardedResult, evaluate_red, run_guarded
 from faberflow.policy import AccessPolicy
-from faberflow.sanitize import compact_history
 from faberflow.state import (
-    AgentReport,
     RecoveryKind,
+    RunOutcome,
     SyntaxIssue,
     TaskAgentNode,
     TaskRecovery,
@@ -40,12 +38,15 @@ AGENT_FOR: dict[str, TaskAgentNode] = {
     "verify_green": "phase_green",
     "verify_refactor": "phase_refactor",
 }
+# Fed back after a run that hit `llm.max_tool_iterations` and still failed.
+EXHAUSTED_NOTE = (
+    "Your previous attempt stopped at the tool-call limit before finishing. "
+    "Make the required edits early instead of re-reading files.\n\n"
+)
 
 
-def _persistable(messages: list[AnyMessage]) -> list[AnyMessage]:
-    # System prompts are reproducible from templates; storing them would bloat
-    # every checkpoint.
-    return [m for m in messages if not isinstance(m, SystemMessage)]
+def exhaustion_note(state: TDDTaskState) -> str:
+    return EXHAUSTED_NOTE if state.last_outcome is RunOutcome.EXHAUSTED else ""
 
 
 def find_syntax_issue(rt: Runtime, worktree: Path) -> SyntaxIssue | None:
@@ -197,7 +198,7 @@ def build_task_graph(
     def run_agent(
         state: TDDTaskState,
         node: TaskAgentNode,
-        invoke: Callable[[], AgentRun[AgentReport]],
+        invoke: Callable[[], AgentRun],
         route: TaskVerifyNode,
     ) -> dict[str, Any]:
         """Run the phase agent once per operation; replays reuse its result."""
@@ -215,11 +216,15 @@ def build_task_graph(
                 ),
             }
         try:
-            run, done = operations.run_once(
+            _run, done = operations.run_once(
                 Path(state.worktree_path),
                 operation_id(state, node),
                 invoke,
-                lambda r: {"summary": r.output.summary if r.output else ""},
+                lambda r: {
+                    "summary": r.summary,
+                    "outcome": r.outcome.value,
+                    "files_edited": r.files_edited,
+                },
                 audit=hook(state, node),
             )
         except operations.UncertainOperation as exc:
@@ -230,13 +235,10 @@ def build_task_graph(
                 attempt=exc.attempt,
             )
             return {"recovery": recovery, **_blocked(str(exc))}
-        new = _persistable(run.messages) if run else []
         return {
             "agent_runs": state.agent_runs + 1,
-            "messages": compact_history(
-                state.messages, new, limits.message_window
-            ),
             "summary": done["summary"],
+            "last_outcome": RunOutcome(done["outcome"]),
             "route": route,
         }
 
@@ -259,16 +261,15 @@ def build_task_graph(
         worktree = Path(state.worktree_path)
         reverted = revert_unexpected(worktree, red_policy(state.task))
         changed = git.changed_paths(worktree)
-        prefix = (
+        prefix = exhaustion_note(state) + (
             f"PhaseRed may only write its declared test files "
             f"(reverted: {', '.join(reverted)}). "
             if reverted
             else ""
         )
-        # Reject hallucinated AgentReports (e.g. after hitting max_iterations
-        # without calling write_whole_file) before spawning pytest, which would
-        # otherwise report a misleading compilation/collection error on missing
-        # test files.
+        # The agent may stop (e.g. at the tool-call limit) without writing its
+        # tests: reject that before spawning the test command, which would
+        # report a misleading collection error on missing test files.
         missing = [
             rel
             for rel in state.task.test_files
@@ -417,7 +418,10 @@ def build_task_graph(
                 "green_commit": sha,
             }
         retries = state.green_retries + 1
-        update |= {"green_retries": retries, "feedback": result.output}
+        update |= {
+            "green_retries": retries,
+            "feedback": exhaustion_note(state) + result.output,
+        }
         if retries >= limits.max_green_retries:
             return {
                 **update,

@@ -6,7 +6,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from faberflow import operations
@@ -18,11 +17,13 @@ from faberflow.graph import (
     build_graphs,
     thread_config,
 )
+from faberflow.graph.task_graph import EXHAUSTED_NOTE
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
 from faberflow.persistence import open_checkpointer
 from faberflow.state import (
     HumanDecision,
     RecoveryKind,
+    RunOutcome,
     TaskRecovery,
     TaskStatus,
     TDDPhase,
@@ -276,26 +277,30 @@ def test_agent_node_replay_after_crash_does_not_repeat_work(
     assert len(subjects) == len(set(subjects))
 
 
-def test_history_uses_configured_window(
+def test_exhausted_run_is_verified_and_its_failure_fed_back(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
-    runtime.config.limits.message_window = 3
     graphs = build_graphs(runtime, saver)
     state, config = _prepare(runtime, "add")
+    fake_suite.green_failures["t-add"] = 1
     original_green = fake_suite.phase_green
+    feedbacks: list[str] = []
 
-    def chatty_green(*args, **kwargs):
-        run = original_green(*args, **kwargs)
-        run.messages = [HumanMessage("task")] + [
-            AIMessage(f"thought {i}") for i in range(10)
-        ]
+    def exhausted_green(task, contracts, file_cache, feedback, cfg, audit=None):
+        feedbacks.append(feedback)
+        run = original_green(task, contracts, file_cache, feedback, cfg, audit)
+        run.outcome = RunOutcome.EXHAUSTED
         return run
 
-    fake_suite.phase_green = chatty_green  # type: ignore[method-assign]
+    fake_suite.phase_green = exhausted_green  # type: ignore[method-assign]
     _run(graphs.task, state, config)
+
     final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    # Hitting the tool-call limit is a coding failure, not a human gate.
     assert final.status is TaskStatus.COMPLETED
-    assert 0 < len(final.messages) <= 4  # window + pinned task message
+    assert final.green_retries == 1
+    assert len(feedbacks) == 2
+    assert feedbacks[1].startswith(EXHAUSTED_NOTE)
 
 
 def _state_of(graph, config) -> TDDTaskState:

@@ -180,11 +180,7 @@ def _head(worktree: str | None) -> str:
 def _update_fields(update: Any) -> dict[str, Any]:
     if not isinstance(update, dict):
         return {"update": type(update).__name__}
-    # Agent messages are already traced turn by turn.
-    return {
-        "route": update.get("route", ""),
-        "update": {k: v for k, v in update.items() if k != "messages"},
-    }
+    return {"route": update.get("route", ""), "update": update}
 
 
 def _logged[S: BaseModel](

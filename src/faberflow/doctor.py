@@ -480,8 +480,10 @@ def rule_max_iterations(ev: Evidence) -> Iterator[Finding]:
             title=f"An agent hit the tool-call limit ({len(group)}x)",
             evidence=_refs(group[-1:]),
             remedy=(
-                "Raise llm.max_tool_iterations, or retry with narrower "
-                "guidance; loops often re-read the same files."
+                "Its edits were still verified and a failure used a normal "
+                "retry. If it keeps happening, raise llm.max_tool_iterations "
+                "or retry with narrower guidance; loops often re-read the "
+                "same files."
             ),
         )
 

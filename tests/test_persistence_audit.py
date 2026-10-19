@@ -20,7 +20,7 @@ from faberflow.persistence import (
     open_checkpointer,
     project_lock,
 )
-from faberflow.state import AgentReport
+from faberflow.state import SyntaxIssue
 
 MOUNTINFO = """\
 22 1 0:20 / / rw,relatime - ext4 /dev/sda1 rw
@@ -336,7 +336,11 @@ def test_records_are_models_aware_and_carry_the_invocation(
     tmp_path: Path,
 ) -> None:
     log = AuditLog(tmp_path / "s1")
-    log.task("t-add", "node_end", update={"report": AgentReport(summary="ok")})
+    log.task(
+        "t-add",
+        "node_end",
+        update={"issue": SyntaxIssue(filepath="a.py", message="ok")},
+    )
     (record,) = [
         json.loads(line)
         for line in (tmp_path / "s1" / "task_t-add.jsonl")
@@ -344,5 +348,5 @@ def test_records_are_models_aware_and_carry_the_invocation(
         .splitlines()
     ]
     assert record["invocation"] == INVOCATION
-    assert record["update"]["report"]["summary"] == "ok"
+    assert record["update"]["issue"]["message"] == "ok"
     assert record["task_id"] == "t-add" and record["event"] == "node_end"

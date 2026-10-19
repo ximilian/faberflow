@@ -23,9 +23,9 @@ from faberflow.agents.suite import task_brief
 from faberflow.paths import ProjectPaths
 from faberflow.prompts import PROMPT_NAMES, PromptLibrary
 from faberflow.sanitize import RECEIPT_KEY
-from faberflow.state import AgentReport
+from faberflow.state import RunOutcome
 from faberflow.tools import Role, tools_for
-from tests.conftest import add_task, contract
+from tests.conftest import AgentReport, add_task, contract
 
 
 class ScriptedChatModel(BaseChatModel):
@@ -314,6 +314,59 @@ def test_agent_stops_at_max_iterations_and_cleans_dangling_calls(
     )
     run = agent.run("go", tool_config_for(tmp_path), AgentReport)
     assert run.output == AgentReport(summary="partial")
+    assert run.outcome is RunOutcome.EXHAUSTED
+
+
+def test_coding_run_without_schema_never_asks_for_a_report(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(
+        responses=[
+            _call("write_whole_file", "w1", filepath="new.py", content="A=1\n"),
+            _call("write_whole_file", "w2", filepath="../x.py", content=""),
+            AIMessage(content="Implemented A."),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+        window=12,
+    ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
+    assert run.output is None
+    assert run.outcome is RunOutcome.COMPLETED
+    assert run.summary == "Implemented A."
+    assert run.files_edited == ["new.py"]  # the rejected write is not counted
+    assert len(model.seen) == 3
+    assert "JSON" not in model.seen[0][1].content
+
+
+def test_exhausted_coding_run_is_summarised_from_its_tool_calls(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(
+        responses=[
+            _call("write_whole_file", "w1", filepath="new.py", content="A=1\n"),
+            _call("read_file", "r1", filepath="new.py"),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=2,
+        window=12,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
+    assert run.outcome is RunOutcome.EXHAUSTED
+    assert run.summary == "Edited new.py. Stopped at the tool-call limit."
+    assert [e for e, _ in events if e == "structured_output"] == []
 
 
 def test_drop_dangling_tool_calls() -> None:
@@ -465,7 +518,6 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
         structured={
             Requirements: requirements,
             ArchitecturePlan: plan,
-            AgentReport: AgentReport(summary="r"),
         },
     )
     suite = LLMAgentSuite(
@@ -484,19 +536,17 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
         == plan
     )
     assert "Reviewer feedback" in model.seen[-2][1].content
-    assert (
-        suite.phase_red(
-            task, [contract("add")], "rejected: passes", cfg
-        ).output.summary
-        == "r"
-    )
-    assert "REJECTED" in model.seen[-2][1].content
+    assert "# Contract rules (Python)" in model.seen[-2][1].content
+    # Coding agents end with their final message: no structured call.
+    red = suite.phase_red(task, [contract("add")], "rejected: passes", cfg)
+    assert red.output is None and red.summary == "done"
+    assert "REJECTED" in model.seen[-1][1].content
     suite.phase_green(
         task, [], {"tests/test_add.py": "def test(): ..."}, "assert 0 == 5", cfg
     )
     assert (
-        "assert 0 == 5" in model.seen[-2][1].content
-        and "tests/test_add.py" in model.seen[-2][1].content
+        "assert 0 == 5" in model.seen[-1][1].content
+        and "tests/test_add.py" in model.seen[-1][1].content
     )
     suite.syntax_recovery(
         task,
@@ -506,14 +556,14 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
         cfg,
     )
     assert (
-        "attempt 2/3" in model.seen[-2][1].content
-        and "invalid syntax (line 2)" in model.seen[-2][1].content
+        "attempt 2/3" in model.seen[-1][1].content
+        and "invalid syntax (line 2)" in model.seen[-1][1].content
     )
     suite.phase_refactor(task, cfg)
     suite.reconciliation([task], "FAILED x", cfg)
-    assert "FAILED x" in model.seen[-2][1].content
+    assert "FAILED x" in model.seen[-1][1].content
     suite.technical_writer(plan, requirements, cfg)
-    assert "## Project Style Guidelines" in model.seen[-2][0].content
+    assert "## Project Style Guidelines" in model.seen[-1][0].content
 
 
 def test_suite_routes_each_agent_to_its_engine(

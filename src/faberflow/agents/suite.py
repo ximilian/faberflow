@@ -14,7 +14,6 @@ from faberflow.config import AgentName, LimitsConfig, LLMConfig
 from faberflow.prompts import PromptLibrary, contract_rules
 from faberflow.providers import AgentSpec, EngineSource
 from faberflow.state import (
-    AgentReport,
     ArchitecturePlan,
     ModuleContract,
     ProjectContext,
@@ -95,7 +94,7 @@ class AgentSuite(Protocol):
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]: ...
+    ) -> AgentRun: ...
 
     def phase_green(
         self,
@@ -105,7 +104,7 @@ class AgentSuite(Protocol):
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]: ...
+    ) -> AgentRun: ...
 
     def syntax_recovery(
         self,
@@ -115,14 +114,14 @@ class AgentSuite(Protocol):
         max_attempts: int,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]: ...
+    ) -> AgentRun: ...
 
     def phase_refactor(
         self,
         task: TechnicalTask,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]: ...
+    ) -> AgentRun: ...
 
     def reconciliation(
         self,
@@ -130,7 +129,7 @@ class AgentSuite(Protocol):
         test_output: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]: ...
+    ) -> AgentRun: ...
 
     def technical_writer(
         self,
@@ -138,7 +137,7 @@ class AgentSuite(Protocol):
         requirements: Requirements | None,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]: ...
+    ) -> AgentRun: ...
 
 
 class LLMAgentSuite:
@@ -154,17 +153,14 @@ class LLMAgentSuite:
         self.llm_config = llm_config
         self.limits = limits
 
-    def _run[T: BaseModel](
+    def _spec(
         self,
         agent: AgentName,
         role: Role | None,
         audit: AuditHook | None,
-        instruction: str,
-        config: RunnableConfig,
-        schema: type[T],
         activity: Activity,
-    ) -> AgentRun[T]:
-        spec = AgentSpec(
+    ) -> AgentSpec:
+        return AgentSpec(
             name=agent.value,
             system_prompt=self.prompts.system_prompt(agent.value),
             tools=tools_for(role) if role else [],
@@ -173,15 +169,41 @@ class LLMAgentSuite:
             audit=audit,
             activity=activity,
         )
-        return self.engines.for_agent(agent).run(
-            spec, instruction, config, schema
-        )
 
-    @staticmethod
-    def _require[T: BaseModel](run: AgentRun[T], agent: str) -> T:
+    def _ask[T: BaseModel](
+        self,
+        agent: AgentName,
+        role: Role | None,
+        audit: AuditHook | None,
+        instruction: str,
+        config: RunnableConfig,
+        schema: type[T],
+        activity: Activity,
+    ) -> T:
+        """Planning roles: their structured answer is the product."""
+        run = self.engines.for_agent(agent).run(
+            self._spec(agent, role, audit, activity),
+            instruction,
+            config,
+            schema,
+        )
         if run.output is None:
-            raise RuntimeError(f"{agent} returned no structured output")
+            raise RuntimeError(f"{agent.value} returned no structured output")
         return run.output
+
+    def _work(
+        self,
+        agent: AgentName,
+        role: Role,
+        audit: AuditHook | None,
+        instruction: str,
+        config: RunnableConfig,
+        activity: Activity,
+    ) -> AgentRun:
+        """Coding roles: their edits are the product, judged by verification."""
+        return self.engines.for_agent(agent).run(
+            self._spec(agent, role, audit, activity), instruction, config
+        )
 
     def business_analyst(
         self,
@@ -189,7 +211,7 @@ class LLMAgentSuite:
         context: ProjectContext,
         audit: AuditHook | None = None,
     ) -> Requirements:
-        run = self._run(
+        return self._ask(
             AgentName.BUSINESS_ANALYST,
             None,
             audit,
@@ -199,7 +221,6 @@ class LLMAgentSuite:
             Requirements,
             Activity("📋", "Analyzing requirements"),
         )
-        return self._require(run, "business_analyst")
 
     def software_architect(
         self,
@@ -221,7 +242,7 @@ class LLMAgentSuite:
                 "\n\n# Reviewer feedback on the previous plan "
                 f"(address all points)\n{feedback}"
             )
-        run = self._run(
+        return self._ask(
             AgentName.SOFTWARE_ARCHITECT,
             Role.ARCHITECT,
             audit,
@@ -230,7 +251,6 @@ class LLMAgentSuite:
             ArchitecturePlan,
             Activity("🏛️", "Designing architecture & task plan"),
         )
-        return self._require(run, "software_architect")
 
     def phase_red(
         self,
@@ -239,17 +259,16 @@ class LLMAgentSuite:
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]:
+    ) -> AgentRun:
         instruction = task_brief(task, contracts)
         if feedback:
             instruction += f"\n\n## Previous attempt was REJECTED\n{feedback}"
-        return self._run(
+        return self._work(
             AgentName.PHASE_RED,
             Role.PHASE_RED,
             audit,
             instruction,
             config,
-            AgentReport,
             Activity("🔴", "Writing failing tests"),
         )
 
@@ -261,7 +280,7 @@ class LLMAgentSuite:
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]:
+    ) -> AgentRun:
         instruction = task_brief(task, contracts)
         for path, content in file_cache.items():
             instruction += (
@@ -271,13 +290,12 @@ class LLMAgentSuite:
             instruction += (
                 f"\n\n## Latest test failure (filtered)\n```\n{feedback}\n```"
             )
-        return self._run(
+        return self._work(
             AgentName.PHASE_GREEN,
             Role.PHASE_GREEN,
             audit,
             instruction,
             config,
-            AgentReport,
             Activity("🟢", "Implementing solution"),
         )
 
@@ -289,19 +307,18 @@ class LLMAgentSuite:
         max_attempts: int,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]:
+    ) -> AgentRun:
         instruction = (
             f"{task_brief(task, [])}\n\n"
             f"## Parser error (attempt {attempt}/{max_attempts})\n"
             f"File: `{issue.filepath}`\n```\n{issue.message}\n```"
         )
-        return self._run(
+        return self._work(
             AgentName.SYNTAX_RECOVERY,
             Role.SYNTAX_RECOVERY,
             audit,
             instruction,
             config,
-            AgentReport,
             Activity("🛠️", "Fixing syntax error"),
         )
 
@@ -310,14 +327,13 @@ class LLMAgentSuite:
         task: TechnicalTask,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]:
-        return self._run(
+    ) -> AgentRun:
+        return self._work(
             AgentName.PHASE_REFACTOR,
             Role.PHASE_GREEN,
             audit,
             task_brief(task, []),
             config,
-            AgentReport,
             Activity("✨", "Refactoring implementation"),
         )
 
@@ -327,7 +343,7 @@ class LLMAgentSuite:
         test_output: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]:
+    ) -> AgentRun:
         instruction = (
             "## Merged tasks\n"
             + "\n".join(
@@ -336,13 +352,12 @@ class LLMAgentSuite:
             )
             + f"\n\n## Failing unit tests (filtered)\n```\n{test_output}\n```"
         )
-        return self._run(
+        return self._work(
             AgentName.RECONCILIATION,
             Role.RECONCILIATION,
             audit,
             instruction,
             config,
-            AgentReport,
             Activity("🩹", "Reconciling integration seams"),
         )
 
@@ -352,7 +367,7 @@ class LLMAgentSuite:
         requirements: Requirements | None,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AgentReport]:
+    ) -> AgentRun:
         summary = {
             "overview": plan.overview,
             "tasks": [
@@ -374,12 +389,11 @@ class LLMAgentSuite:
         }
         payload = json.dumps(summary, indent=2)
         instruction = f"## Integrated change\n```json\n{payload}\n```"
-        return self._run(
+        return self._work(
             AgentName.TECHNICAL_WRITER,
             Role.TECH_WRITER,
             audit,
             instruction,
             config,
-            AgentReport,
             Activity("📚", "Updating architecture documentation"),
         )

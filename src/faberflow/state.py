@@ -7,7 +7,6 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
-from langchain_core.messages import AnyMessage
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -182,11 +181,6 @@ class ArchitecturePlan(_Model):
         raise KeyError(task_id)
 
 
-class AgentReport(_Model):
-    summary: str = Field(description="Concise description of what was done.")
-    files_touched: list[str] = Field(default_factory=list)
-
-
 class ProjectContext(_Model):
     language: str
     readme: str = ""
@@ -234,6 +228,14 @@ class TestResult(_Model):
 class SyntaxIssue(_Model):
     filepath: str
     message: str
+
+
+class RunOutcome(StrEnum):
+    """How an agent's tool loop ended; its edits are judged by verification."""
+
+    COMPLETED = "completed"
+    # Stopped at `llm.max_tool_iterations` before giving a final answer.
+    EXHAUSTED = "exhausted"
 
 
 class HumanDecision(_Model):
@@ -315,8 +317,6 @@ class TDDTaskState(_Model):
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""
 
-    # Already compacted by the writing node with `limits.message_window`.
-    messages: list[AnyMessage] = Field(default_factory=list)
     file_cache: Annotated[dict[str, str], merge_dicts] = Field(
         default_factory=dict
     )
@@ -334,6 +334,7 @@ class TDDTaskState(_Model):
     recovery: TaskRecovery | None = None
     green_commit: str = ""
     summary: str = ""
+    last_outcome: RunOutcome = RunOutcome.COMPLETED
     # Checkpointed counter that makes agent operation ids replay-stable.
     agent_runs: int = 0
 
@@ -407,7 +408,6 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     ModuleContract,
     TechnicalTask,
     ArchitecturePlan,
-    AgentReport,
     ProjectContext,
     TestResult,
     SyntaxIssue,
@@ -426,4 +426,5 @@ ENUM_TYPES: tuple[type[StrEnum], ...] = (
     TDDPhase,
     MasterPhase,
     RecoveryKind,
+    RunOutcome,
 )

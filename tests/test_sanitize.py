@@ -10,7 +10,6 @@ from langchain_core.messages import (
 
 from faberflow.sanitize import (
     RECEIPT_KEY,
-    compact_history,
     make_receipt,
     sanitize_tool_history,
     window_messages,
@@ -173,17 +172,3 @@ def test_window_pins_system_and_initial_task_without_orphaning_tool_messages() -
 def test_window_noop_when_short() -> None:
     messages = [SystemMessage("s"), HumanMessage("h")]
     assert window_messages(messages, 12) == messages
-
-
-def test_compact_history_appends_sanitizes_and_windows() -> None:
-    history = [HumanMessage("task", id="h")]
-    for i in range(20):
-        history = compact_history(
-            history, _tool_turn(str(i), "payload" * 100, f"[r{i}]"), 12
-        )
-    assert history[0].content == "task"
-    assert len(history) <= 13
-    tool_messages = [m for m in history if isinstance(m, ToolMessage)]
-    assert all(m.content.startswith("[r") for m in tool_messages[:-3])
-    assert all(m.content.startswith("payload") for m in tool_messages[-3:])
-    assert len(compact_history(history, [], 4)) < len(history)

@@ -24,8 +24,9 @@ from faberflow.providers.langchain_engine import LangChainEngine
 from faberflow.providers.openrouter import BASE_URL
 from faberflow.providers.schema import strict_schema
 from faberflow.sanitize import RECEIPT_KEY
-from faberflow.state import AgentReport, ArchitecturePlan
+from faberflow.state import ArchitecturePlan, RunOutcome
 from faberflow.tools import Role, tools_for
+from tests.conftest import AgentReport
 
 
 def test_openrouter_provider_configures_gateway(
@@ -306,12 +307,13 @@ def test_copilot_tool_call_limit_and_closed_run(
         return _reply('{"summary": "s"}')
 
     engine, client = _engine(script)
-    engine.run(
+    run = engine.run(
         _spec(Role.ARCHITECT, [], max_iterations=2),
         "go",
         tool_config_for(tmp_path),
         AgentReport,
     )
+    assert run.outcome is RunOutcome.EXHAUSTED
     assert [r.result_type for r in outcome] == [
         "success",
         "success",
@@ -366,6 +368,8 @@ def test_copilot_without_schema_returns_text_only(
     run = engine.run(_spec(None, []), "go", tool_config_for(tmp_path))
     assert run.output is None
     assert run.messages[-1].content == "plain answer"
+    assert run.outcome is RunOutcome.COMPLETED
+    assert run.summary == "plain answer"
 
 
 def test_copilot_engine_enforces_call_deadline(

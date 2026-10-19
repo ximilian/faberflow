@@ -110,7 +110,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | --- | --- |
 | `state.py` | Pydantic v2 contracts: `MasterState`, `TDDTaskState`, `TechnicalTask` (`mutates_modules` lock), agent outputs |
 | `persistence.py` | `SqliteSaver` with WAL, `synchronous=NORMAL`, 30 s timeout, msgpack allow-list, host-mount guard |
-| `sanitize.py` | Tool-output receipts for older turns, message windowing, compacting reducer |
+| `sanitize.py` | Tool-output receipts for older turns and message windowing |
 | `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
 | `providers/` | One self-contained class per LLM provider (OpenAI, OpenRouter, Copilot) behind a generic `AgentEngine`; credentials from fixed env vars. Adding a provider is one class plus one `_PROVIDERS` entry |
 | `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
@@ -169,10 +169,16 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   their branches before any agent runs. A dependency merge conflict pauses that task; merge the
   dependency branch manually, resolve and commit the result in its worktree, then resume. A failed
   dependency strands its dependants and aborts the session at reconciliation.
-- **Plan parsing is lossless.** Tool-using agents are asked to end with a JSON object matching the
-  output schema; that answer is validated directly and only falls back to a second structured-output
-  call when it holds no matching JSON. Model calls have a wall-clock deadline
-  (`llm.call_deadline_seconds`; on Copilot one send covers the tool loop, so it caps the whole agent run).
+- **Plan parsing is lossless.** Planning agents (business analyst, architect) are asked to end with
+  a JSON object matching the output schema; that answer is validated directly and only falls back to
+  a second structured-output call when it holds no matching JSON. Model calls have a wall-clock
+  deadline (`llm.call_deadline_seconds`; on Copilot one send covers the tool loop, so it caps the
+  whole agent run).
+- **Coding agents report nothing.** Red, green, refactor, syntax-recovery, reconciliation and writer
+  agents return no structured answer: the worktree diff and the tests are the only evidence. Their
+  summary is the closing message (or a digest of the files their tools edited). A run that stops at
+  `llm.max_tool_iterations` is verified like any other and, if it fails, uses a normal retry with
+  that fact in the feedback; only a run interrupted mid-loop needs a human retry.
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
 - **LLM usage & cost tracking.** Every model call records token counts (input, output, cached,
   reasoning) and provider-native cost metrics (USD on OpenRouter via `usage.include: true`, premium

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 from langchain_core.runnables import RunnableConfig
+from pydantic import BaseModel, ConfigDict
 
 from faberflow.agents import AgentRun, StructuredOutputError
 from faberflow.config import default_config, dump_config
@@ -18,7 +19,6 @@ from faberflow.paths import ProjectPaths
 from faberflow.policy import AccessPolicy
 from faberflow.scaffold import scaffold
 from faberflow.state import (
-    AgentReport,
     ArchitecturePlan,
     ModuleContract,
     ProjectContext,
@@ -81,8 +81,17 @@ def invoke_tool(name: str, config: RunnableConfig, **args: object) -> str:
     return str(ALL_TOOLS[name].invoke(args, config=config))
 
 
-def report(summary: str = "ok") -> AgentRun[AgentReport]:
-    return AgentRun(output=AgentReport(summary=summary))
+def report(summary: str = "ok") -> AgentRun:
+    return AgentRun(summary=summary)
+
+
+class AgentReport(BaseModel):
+    """Structured schema for runner/engine tests; coding agents return none."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    files_touched: list[str] = []
 
 
 def add_task(task_id: str, op: str, *, registry: bool = True) -> TechnicalTask:
