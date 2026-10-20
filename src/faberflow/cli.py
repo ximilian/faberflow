@@ -526,6 +526,11 @@ def _report_finished(
         )
     if usage:
         console.print(f"Usage: {escape(usage)}")
+    if state.phase is MasterPhase.COMPLETED and state.integration_branch:
+        console.print(
+            f"Next: [bold]git merge --no-ff {state.integration_branch}[/]"
+            " && [bold]faberflow gc -y[/]"
+        )
 
 
 def _drive_gate(

@@ -687,6 +687,10 @@ def test_run_command_end_to_end(
     result = runner.invoke(app, ["run", "--resume"])
     assert result.exit_code == 0, result.output
     assert "Session cli-run finished" in result.output
+    assert (
+        "Next: git merge --no-ff faberflow/cli-run/integration"
+        " && faberflow gc -y" in result.output
+    )
     assert asked == [
         "Approve the task plan?",
         "Select a blocked task:",
