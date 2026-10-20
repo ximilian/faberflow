@@ -81,8 +81,10 @@ def invoke_tool(name: str, config: RunnableConfig, **args: object) -> str:
     return str(ALL_TOOLS[name].invoke(args, config=config))
 
 
-def report(summary: str = "ok") -> AgentRun:
-    return AgentRun(summary=summary)
+def report(
+    summary: str = "ok", files_edited: list[str] | None = None
+) -> AgentRun:
+    return AgentRun(summary=summary, files_edited=files_edited or [])
 
 
 class AgentReport(BaseModel):
@@ -203,7 +205,7 @@ class FakeSuite:
             (worktree / f"calc/{op}.py").write_text(
                 f"def {op}(a, b) -> int:\n    return (a\n"
             )
-            return report("broke syntax")
+            return report("broke syntax", [f"calc/{op}.py"])
         if self.green_failures.get(task.task_id, 0) > 0:
             self.green_failures[task.task_id] -= 1
             impl = "0"
@@ -216,6 +218,7 @@ class FakeSuite:
             target_identifier=op,
             new_code=f"def {op}(a: int, b: int) -> int:\n    return {impl}\n",
         )
+        edited = [f"calc/{op}.py"]
         if self.register_in_registry and impl != "0":
             registry = (worktree / "calc/registry.py").read_text()
             if f"def register_{op}" not in registry:
@@ -225,7 +228,8 @@ class FakeSuite:
                     filepath="calc/registry.py",
                     new_code=f'def register_{op}() -> str:\n    return "{op}"\n',
                 )
-        return report("implemented")
+                edited.append("calc/registry.py")
+        return report("implemented", edited)
 
     def syntax_recovery(
         self,

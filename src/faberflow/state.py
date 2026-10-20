@@ -330,6 +330,12 @@ class TDDTaskState(_Model):
     # Consecutive parser failures; reset once the worktree parses cleanly again.
     syntax_retries: int = 0
     syntax_error: SyntaxIssue | None = None
+    # Files the last agent run actually edited. Failed green attempts are not
+    # reverted, so the worktree diff cannot tell "no edits this attempt" apart
+    # from "edits left by an earlier attempt".
+    last_files_edited: list[str] = Field(default_factory=list)
+    # Consecutive PhaseGreen attempts that edited nothing; reset by any edit.
+    no_edit_attempts: int = 0
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None

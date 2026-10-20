@@ -17,7 +17,11 @@ from faberflow.graph import (
     build_graphs,
     thread_config,
 )
-from faberflow.graph.task_graph import EXHAUSTED_NOTE, NO_GREEN_EDITS_NOTE
+from faberflow.graph.task_graph import (
+    EXHAUSTED_NOTE,
+    MAX_NO_EDIT_ATTEMPTS,
+    NO_GREEN_EDITS_NOTE,
+)
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
 from faberflow.persistence import open_checkpointer
 from faberflow.state import (
@@ -326,6 +330,58 @@ def test_green_no_edits_prepends_explicit_note_to_feedback(
     assert final.green_retries == 1
     assert len(feedbacks) == 2
     assert feedbacks[1].startswith(NO_GREEN_EDITS_NOTE)
+
+
+def test_green_blocks_after_consecutive_no_edit_attempts(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """Two attempts that edit nothing mean the tests, not the code, are wrong."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    # A generous ceiling proves the no-edit guard fires first.
+    runtime.limits.max_green_retries = 5
+    fake_suite.green_failures["t-add"] = 10
+
+    def never_edits(task, contracts, file_cache, feedback, cfg, audit=None):
+        fake_suite.calls.append(("phase_green", task.task_id))
+        return report("No files edited.")
+
+    fake_suite.phase_green = never_edits  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+
+    snapshot = graphs.task.get_state(config)
+    assert snapshot.next == (HUMAN_BLOCKER_GATE,)
+    blocked = TDDTaskState.model_validate(snapshot.values)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert blocked.no_edit_attempts == MAX_NO_EDIT_ATTEMPTS
+    # Blocked well before the green retry ceiling.
+    assert blocked.green_retries < runtime.limits.max_green_retries
+    assert "edited nothing" in blocked.blocker_reason
+    assert "disagree" in blocked.blocker_reason
+
+
+def test_green_edit_resets_the_no_edit_streak(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """One real edit clears the streak, so a later no-edit attempt starts over."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    original_green = fake_suite.phase_green
+    attempts: list[int] = []
+
+    def noop_then_edit(task, contracts, file_cache, feedback, cfg, audit=None):
+        attempts.append(len(attempts))
+        if len(attempts) == 1:
+            fake_suite.calls.append(("phase_green", task.task_id))
+            return report("No files edited.")
+        return original_green(task, contracts, file_cache, feedback, cfg, audit)
+
+    fake_suite.phase_green = noop_then_edit  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.no_edit_attempts == 0
 
 
 def _state_of(graph, config) -> TDDTaskState:

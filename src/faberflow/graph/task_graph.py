@@ -49,6 +49,9 @@ NO_GREEN_EDITS_NOTE = (
     "Modify the owned modules directly with write_whole_file or the AST "
     "tools.\n\n"
 )
+# Two consecutive no-edit attempts mean the agent cannot satisfy the tests by
+# editing what it owns; a human has to look at the tests themselves.
+MAX_NO_EDIT_ATTEMPTS = 2
 
 
 def exhaustion_note(state: TDDTaskState) -> str:
@@ -290,6 +293,7 @@ def build_task_graph(
             "agent_runs": state.agent_runs + 1,
             "summary": done["summary"],
             "last_outcome": RunOutcome(done["outcome"]),
+            "last_files_edited": list(done.get("files_edited") or []),
             "route": route,
         }
 
@@ -480,13 +484,31 @@ def build_task_graph(
                 "route": "phase_refactor",
                 "phase": TDDPhase.REFACTOR,
                 "green_commit": sha,
+                "no_edit_attempts": 0,
             }
         retries = state.green_retries + 1
-        no_edits = NO_GREEN_EDITS_NOTE if not changed else ""
+        # Judge "did this attempt edit anything" from the agent run, not from
+        # the worktree diff: failed attempts are never reverted, so `changed`
+        # stays non-empty from the second attempt onwards.
+        edited = bool(state.last_files_edited)
+        no_edit_attempts = 0 if edited else state.no_edit_attempts + 1
+        no_edits = "" if edited else NO_GREEN_EDITS_NOTE
         update |= {
             "green_retries": retries,
+            "no_edit_attempts": no_edit_attempts,
             "feedback": exhaustion_note(state) + no_edits + result.output,
         }
+        if no_edit_attempts >= MAX_NO_EDIT_ATTEMPTS:
+            return {
+                **update,
+                **_blocked(
+                    f"PhaseGreen edited nothing in {no_edit_attempts} "
+                    "consecutive attempts while the tests kept failing. It "
+                    "cannot satisfy the tests by changing the owned modules, "
+                    "so the tests and the implementation probably disagree. "
+                    f"Last failure:\n{result.output}"
+                ),
+            }
         if retries >= limits.max_green_retries:
             return {
                 **update,
@@ -529,6 +551,9 @@ def build_task_graph(
             "blocker_reason": "",
             "status": TaskStatus.RUNNING,
             "recovery": None,
+            # A human decision starts a fresh attempt: the no-edit streak must
+            # not re-block the task on its very next verification.
+            "no_edit_attempts": 0,
         }
         stay = {"human_decision": None, "route": HUMAN_BLOCKER_GATE}
         if decision is None:
