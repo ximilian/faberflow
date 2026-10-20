@@ -30,6 +30,8 @@ blocked tasks, `faberflow run --resume` lists them:
 | Blocker | What to do |
 | --- | --- |
 | Red rejected / green attempts exhausted / syntax ceiling | Read the reason and inspect the worktree. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified), or `abort` |
+| PhaseGreen reports a defective test | The agent called `report_test_defect`: a test contradicts the task's acceptance criteria and it may not edit tests. Fix the test (or the acceptance criteria) in the task worktree, commit it, then `resume` |
+| PhaseGreen edited nothing twice, or the same failure repeated | The tests and the implementation disagree, so another attempt cannot help. Inspect the test against the acceptance criteria, fix whichever is wrong, then `resume` |
 | Test command could not start (or the Python toolchain/pytest is missing), or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification. A start failure stops the whole run with exit code 1 and no new tasks start; tasks that were still going stop before their next agent call (`halted`). After the fix, `faberflow run --resume` and pick *Resume all* |
 | Completed dependency branches cannot merge | In the dependant task worktree, run `git merge <dependency-branch>`, resolve the conflict and commit it. Then `resume` re-runs dependency setup; `abort` ends the task. No agent has run for this task yet. |
 | Agent run interrupted (timeout, crash) | Inspect the edits it left; `retry` authorizes exactly one new attempt |

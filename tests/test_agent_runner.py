@@ -573,6 +573,16 @@ def test_prompt_library_injects_style_and_prefers_overrides(
     assert library.system_prompt("phase_red").startswith("CUSTOM RED")
 
 
+def test_phase_green_prompt_names_the_test_defect_escape_hatch(
+    project: ProjectPaths,
+) -> None:
+    """The tool is useless if the prompt never tells the agent it exists."""
+    prompt = PromptLibrary(project).system_prompt("phase_green")
+    assert "report_test_defect" in prompt
+    # The prohibition stays; the escape hatch is its counterpart.
+    assert "Never edit the tests" in prompt
+
+
 def test_task_brief_contains_contract_and_locks() -> None:
     brief = task_brief(
         add_task("t-add", "add"), [contract("add"), contract("mul")]
