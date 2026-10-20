@@ -1,25 +1,40 @@
-"""State-blob bloat mitigation: tool-output receipts and message windowing."""
+"""Agent context: tool-output receipts, a file working set and a token budget.
+
+Each turn the model sees its task, one up-to-date copy of every file it read
+or edited (the working set) and as much recent history as fits the budget.
+Older tool payloads are replaced by short receipts.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import posixpath
+from collections import OrderedDict
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
     HumanMessage,
-    SystemMessage,
     ToolMessage,
 )
 
+from faberflow.traceback_filter import CHARS_PER_TOKEN
+
 RECEIPT_KEY = "faberflow_receipt"
-# Keep the full content of the 3 most recent successful `read_file` calls across
-# turns. Agents commonly inspect 2-3 files across consecutive turns before
-# mutating code; replacing `read_file` outputs with receipts on the very next
-# turn caused models to mistake receipts for empty/broken reads and loop
-# re-reading the same files until `max_tool_iterations` was exhausted.
-MAX_RECENT_READ_FILES = 3
+DEFAULT_HISTORY_TOKENS = 24_000
+DEFAULT_WORKING_SET_TOKENS = 16_000
+# Tools whose output is a file's content (read) or changes it (edit).
+FILE_TOOLS = frozenset(
+    {
+        "read_file",
+        "replace_ast_node",
+        "insert_ast_node",
+        "upsert_module_statement",
+        "add_import",
+        "write_whole_file",
+    }
+)
 # Bare receipts made models believe the tool had returned nothing.
 _OMITTED = "; content omitted from older history to save context"
 
@@ -73,63 +88,153 @@ def _last_tool_turn_start(messages: Sequence[AnyMessage]) -> int:
     return len(messages)
 
 
-def _is_retained_read(message: AnyMessage) -> bool:
-    if not isinstance(message, ToolMessage):
-        return False
-    if message.name != "read_file" or message.status == "error":
-        return False
-    receipt = message.additional_kwargs.get(RECEIPT_KEY)
-    return bool(receipt and message.content != receipt)
+def normalize_path(path: str) -> str:
+    return posixpath.normpath(path.replace("\\", "/")).removeprefix("./")
 
 
-def sanitize_tool_history(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
-    """Replace heavy tool payloads with receipts in all but the current turn.
+def file_tool_path(name: str, args: Any) -> str | None:
+    """The file a file tool read or edited, if any."""
+    path = args.get("filepath") if isinstance(args, Mapping) else None
+    if name in FILE_TOOLS and isinstance(path, str) and path:
+        return normalize_path(path)
+    return None
 
-    The `MAX_RECENT_READ_FILES` most recent successful `read_file` outputs are
-    also kept expanded across turns so the model can reference recently read
-    files without re-reading them.
+
+class WorkingSet:
+    """Latest content of each file the agent read or edited, LRU-bounded.
+
+    Models given only receipts of earlier reads re-read the same files until
+    they ran out of tool calls; one current copy per file replaces that.
+    """
+
+    def __init__(self, budget_tokens: int) -> None:
+        self.budget_chars = budget_tokens * CHARS_PER_TOKEN
+        self._files: OrderedDict[str, str] = OrderedDict()
+
+    def put(self, path: str, content: str) -> None:
+        self._files.pop(path, None)
+        self._files[path] = content
+        while (
+            len(self._files) > 1
+            and sum(map(len, self._files.values())) > self.budget_chars
+        ):
+            self._files.popitem(last=False)
+
+    def drop(self, path: str) -> None:
+        self._files.pop(path, None)
+
+    def paths(self) -> frozenset[str]:
+        return frozenset(self._files)
+
+    def render(self) -> HumanMessage | None:
+        if not self._files:
+            return None
+        parts = [
+            "## Current file views",
+            "The latest content of every file you read or edited in this "
+            "run, refreshed after each edit. Do not read these files again.",
+        ]
+        for path, content in self._files.items():
+            if len(content) > self.budget_chars:
+                content = content[: self.budget_chars] + "\n[truncated]"
+            parts.append(f"### `{path}`\n```\n{content}\n```")
+        return HumanMessage("\n\n".join(parts))
+
+
+def _view_receipt(name: str, path: str, output: str) -> str:
+    action = "read" if name == "read_file" else _first_line(output)
+    return (
+        f"[Tool Output: {name}: {action}; the current content of {path} "
+        "is under Current file views]"
+    )
+
+
+def sanitize_tool_history(
+    messages: Sequence[AnyMessage], viewed: Collection[str] = ()
+) -> list[AnyMessage]:
+    """Replace tool payloads with receipts outside the current turn.
+
+    Payloads of files in `viewed` are receipts even in the current turn: the
+    working set already shows their content once.
     """
     current_turn = _last_tool_turn_start(messages)
-    recent_reads = set(
-        [i for i, m in enumerate(messages) if _is_retained_read(m)][
-            -MAX_RECENT_READ_FILES:
-        ]
-    )
+    paths = {
+        call["id"]: path
+        for m in messages
+        if isinstance(m, AIMessage)
+        for call in m.tool_calls
+        if (path := file_tool_path(call["name"], call.get("args")))
+    }
     result: list[AnyMessage] = []
     for index, message in enumerate(messages):
-        if (
-            isinstance(message, ToolMessage)
-            and index < current_turn
-            and index not in recent_reads
-        ):
+        if isinstance(message, ToolMessage):
             receipt = message.additional_kwargs.get(RECEIPT_KEY)
+            path = paths.get(message.tool_call_id)
+            # Already-compact outputs (e.g. duplicate-call notices) stay as is.
+            if (
+                path is not None
+                and path in viewed
+                and message.status != "error"
+                and message.content != receipt
+            ):
+                receipt = _view_receipt(
+                    message.name or "", path, str(message.content)
+                )
+            elif index >= current_turn:
+                receipt = None
             if receipt and message.content != receipt:
                 message = message.model_copy(update={"content": receipt})
         result.append(message)
     return result
 
 
-def window_messages(
-    messages: Sequence[AnyMessage], window: int
-) -> list[AnyMessage]:
-    """Keep system prompts, the initial task and the latest `window` messages.
+def _chars(message: AnyMessage) -> int:
+    size = len(str(message.content))
+    if isinstance(message, AIMessage):
+        size += sum(len(str(c.get("args", ""))) for c in message.tool_calls)
+    return size
 
-    The window start is moved backwards so ToolMessages are never orphaned from
-    the AIMessage that issued their tool calls (providers reject such
-    histories).
+
+def _to_receipt(message: AnyMessage) -> AnyMessage:
+    if not isinstance(message, ToolMessage):
+        return message
+    receipt = message.additional_kwargs.get(RECEIPT_KEY)
+    if receipt and message.content != receipt:
+        return message.model_copy(update={"content": receipt})
+    return message
+
+
+def window_messages(
+    head: Sequence[AnyMessage],
+    history: Sequence[AnyMessage],
+    budget_tokens: int,
+) -> list[AnyMessage]:
+    """`head` always, then the newest `history` that fits the token budget.
+
+    Older tool payloads are collapsed to receipts only when needed to fit the
+    budget. The newest turn is always kept whole, and the cut is moved back so
+    ToolMessages are never orphaned from the AIMessage that issued their calls
+    (providers reject such histories).
     """
-    if len(messages) <= window:
-        return list(messages)
-    pinned: list[int] = [
-        i for i, m in enumerate(messages) if isinstance(m, SystemMessage)
-    ]
-    first_human = next(
-        (i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), None
-    )
-    if first_human is not None:
-        pinned.append(first_human)
-    start = max(len(messages) - window, 0)
-    while start > 0 and isinstance(messages[start], ToolMessage):
+    budget = budget_tokens * CHARS_PER_TOKEN
+    items = list(history)
+    current_turn = _last_tool_turn_start(items)
+    total = sum(map(_chars, items))
+    for index in range(current_turn):
+        if total <= budget:
+            break
+        compacted = _to_receipt(items[index])
+        if compacted is not items[index]:
+            total -= _chars(items[index]) - _chars(compacted)
+            items[index] = compacted
+    start = len(items)
+    used = 0
+    while start > 0:
+        size = _chars(items[start - 1])
+        if used + size > budget and start < len(items):
+            break
+        used += size
         start -= 1
-    keep = sorted(set(pinned) | set(range(start, len(messages))))
-    return [messages[i] for i in keep]
+    while 0 < start < len(items) and isinstance(items[start], ToolMessage):
+        start -= 1
+    return [*head, *items[start:]]

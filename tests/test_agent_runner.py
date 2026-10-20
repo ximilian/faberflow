@@ -110,7 +110,6 @@ def test_agent_loop_executes_tools_with_receipts(
         system_prompt="sys",
         tools=tools_for(Role.PHASE_GREEN),
         max_iterations=10,
-        window=12,
         audit=lambda e, f: events.append((e, f)),
     )
     run = agent.run("implement", tool_config_for(tmp_path), AgentReport)
@@ -124,14 +123,17 @@ def test_agent_loop_executes_tools_with_receipts(
         "[Tool Output: read_file successfully read main.py (142 lines); "
         "content omitted from older history to save context]"
     )
-    assert "x = 1" in tool_messages[0].content
-    assert tool_messages[0].additional_kwargs[RECEIPT_KEY] == expected_receipt
+    assert tool_messages[0].content == expected_receipt
     assert (
         tool_messages[1].content
         == tool_messages[1].additional_kwargs[RECEIPT_KEY]
     )
-    # second LLM call saw the full payload of the current turn
-    assert "x = 1" in model.seen[1][-1].content
+    # Later calls see the file once, in the pinned views, not in the history.
+    second = model.seen[1]
+    assert second[2].content.startswith("## Current file views")
+    assert "### `main.py`" in second[2].content and "x = 1" in second[2].content
+    assert "Current file views" in second[-1].content
+    assert "x = 1" not in second[-1].content
     assert [e for e, _ in events].count("tool_call") == 3
     start = events[0]
     assert start[0] == "agent_start"
@@ -171,7 +173,6 @@ def test_written_file_content_reaches_the_trail(
         system_prompt="s",
         tools=tools_for(Role.PHASE_GREEN),
         max_iterations=5,
-        window=12,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)), AgentReport)
     (call,) = [f for e, f in events if e == "tool_call"]
@@ -223,14 +224,13 @@ def test_duplicate_tool_calls_in_same_turn_are_deduplicated(
         system_prompt="s",
         tools=tools_for(Role.PHASE_RED),
         max_iterations=5,
-        window=12,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path, writable=("test_a.py",)), AgentReport)
     # Only r1, w1, and r3 (after mutation cleared the turn cache) actually ran.
     executed = [f["call_id"] for e, f in events if e == "tool_call"]
     assert executed == ["r1", "w1", "r3"]
     # The second LLM call saw all 4 tool_call_ids answered, with r2 deduplicated
-    # and r3 reflecting the updated file content.
+    # and the views reflecting the updated file content.
     second_turn_tools = [m for m in model.seen[1] if isinstance(m, ToolMessage)]
     assert [m.tool_call_id for m in second_turn_tools] == [
         "r1",
@@ -238,11 +238,11 @@ def test_duplicate_tool_calls_in_same_turn_are_deduplicated(
         "w1",
         "r3",
     ]
-    assert "VALUE = 1" in second_turn_tools[0].content
     assert (
         "Duplicate tool call in the same turn" in second_turn_tools[1].content
     )
-    assert "VALUE = 2" in second_turn_tools[3].content
+    views = model.seen[1][2].content
+    assert "VALUE = 2" in views and "VALUE = 1" not in views
     assert not run.tool_errors
 
 
@@ -276,7 +276,6 @@ def test_tool_calls_exceeding_per_turn_cap_are_rejected(
         system_prompt="s",
         tools=tools_for(Role.PHASE_GREEN),
         max_iterations=5,
-        window=12,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path), AgentReport)
     executed = [f["call_id"] for e, f in events if e == "tool_call"]
@@ -310,7 +309,6 @@ def test_agent_stops_at_max_iterations_and_cleans_dangling_calls(
         system_prompt="s",
         tools=tools_for(Role.PHASE_RED),
         max_iterations=2,
-        window=4,
     )
     run = agent.run("go", tool_config_for(tmp_path), AgentReport)
     assert run.output == AgentReport(summary="partial")
@@ -334,7 +332,6 @@ def test_coding_run_without_schema_never_asks_for_a_report(
         system_prompt="s",
         tools=tools_for(Role.PHASE_GREEN),
         max_iterations=5,
-        window=12,
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
     assert run.output is None
     assert run.outcome is RunOutcome.COMPLETED
@@ -361,7 +358,6 @@ def test_exhausted_coding_run_is_summarised_from_its_tool_calls(
         system_prompt="s",
         tools=tools_for(Role.PHASE_GREEN),
         max_iterations=2,
-        window=12,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
     assert run.outcome is RunOutcome.EXHAUSTED
@@ -391,7 +387,6 @@ def test_agent_without_tools_goes_straight_to_structured_output() -> None:
         system_prompt="s",
         tools=[],
         max_iterations=3,
-        window=4,
     ).run("q", {}, Out)
     assert run.output == Out(value=3)
 
@@ -404,7 +399,6 @@ def _structured_agent(structured: Any) -> ToolCallingAgent:
         system_prompt="s",
         tools=[],
         max_iterations=3,
-        window=4,
     )
 
 
@@ -455,7 +449,6 @@ def test_structured_output_retries_once_when_first_attempt_returns_none() -> (
         system_prompt="s",
         tools=[],
         max_iterations=3,
-        window=4,
     )
     run = agent.run("q", {}, AgentReport)
     assert run.output == AgentReport(summary="recovered on retry")
@@ -663,7 +656,6 @@ def _agent_with_answer(
         system_prompt="s",
         tools=tools_for(Role.PHASE_RED),
         max_iterations=3,
-        window=4,
     )
     return agent, model
 
@@ -817,7 +809,6 @@ def test_agent_tracks_openrouter_cost_and_structured_raw_usage(
         system_prompt="s",
         tools=tools_for(Role.PHASE_GREEN),
         max_iterations=5,
-        window=12,
         audit=lambda e, f: events.append((e, f)),
     )
     run = agent.run("go", tool_config_for(tmp_path), AgentReport)

@@ -165,7 +165,8 @@ class LLMAgentSuite:
             system_prompt=self.prompts.system_prompt(agent.value),
             tools=tools_for(role) if role else [],
             max_iterations=self.llm_config.max_tool_iterations,
-            window=self.limits.message_window,
+            history_tokens=self.limits.history_tokens,
+            working_set_tokens=self.limits.working_set_tokens,
             audit=audit,
             activity=activity,
         )

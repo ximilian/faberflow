@@ -1,4 +1,4 @@
-"""Tool-calling agent loop with tool-output sanitization and windowing."""
+"""Tool-calling agent loop with a file working set and budgeted history."""
 
 from __future__ import annotations
 
@@ -27,21 +27,24 @@ from pydantic import BaseModel, ValidationError
 
 from faberflow.audit import Activity, AuditHook, UsageTotals
 from faberflow.sanitize import (
+    DEFAULT_HISTORY_TOKENS,
+    DEFAULT_WORKING_SET_TOKENS,
     RECEIPT_KEY,
+    WorkingSet,
+    file_tool_path,
     make_receipt,
     sanitize_tool_history,
     window_messages,
 )
 from faberflow.state import RunOutcome
-from faberflow.tools import describe_tool_call
+from faberflow.tools import describe_tool_call, read_file
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
 # Cap and deduplicate tool calls inside a single AIMessage turn:
 # 1. Models can enter token-repetition loops inside `tool_calls` and emit
 #    thousands of duplicate `read_file` calls in one response.
-# 2. `sanitize_tool_history` keeps the current turn expanded and
-#    `window_messages` never orphans ToolMessages from their AIMessage, so an
-#    unbounded batch of tool calls in one turn bypasses `message_window` and
+# 2. `window_messages` always keeps the newest turn whole, so an unbounded
+#    batch of tool calls in one turn bypasses the history budget and
 #    overflows the provider's context limit on the next turn.
 # 3. Chat-completions APIs require every `tool_call["id"]` in `AIMessage` to
 #    have a matching `ToolMessage`, so duplicate or excess calls must receive
@@ -409,7 +412,8 @@ class ToolCallingAgent:
         system_prompt: str,
         tools: Sequence[BaseTool],
         max_iterations: int,
-        window: int,
+        history_tokens: int = DEFAULT_HISTORY_TOKENS,
+        working_set_tokens: int = DEFAULT_WORKING_SET_TOKENS,
         audit: AuditHook | None = None,
         structured_method: str | None = None,
         deadline_seconds: float | None = None,
@@ -420,7 +424,8 @@ class ToolCallingAgent:
         self.system_prompt = system_prompt
         self.tools = {t.name: t for t in tools}
         self.max_iterations = max_iterations
-        self.window = window
+        self.history_tokens = history_tokens
+        self.working_set_tokens = working_set_tokens
         self.audit = audit or (lambda _event, _fields: None)
         self.structured_method = structured_method
         self.deadline_seconds = deadline_seconds
@@ -445,6 +450,39 @@ class ToolCallingAgent:
         return execute_tool_call(
             self.tools, call, config, self.audit, self.name
         )
+
+    def _context(
+        self, messages: Sequence[AnyMessage], views: WorkingSet
+    ) -> list[AnyMessage]:
+        """System prompt, task and file views, then budgeted history."""
+        head = list(messages[:2])
+        view = views.render()
+        if view is not None:
+            head.append(view)
+        history = sanitize_tool_history(
+            messages[2:], views.paths(), compact_older=False
+        )
+        return window_messages(head, history, self.history_tokens)
+
+    @staticmethod
+    def _track(
+        call: ToolCall,
+        result: ToolMessage,
+        views: WorkingSet,
+        config: RunnableConfig,
+    ) -> None:
+        path = file_tool_path(call["name"], call.get("args"))
+        if path is None or result.status == "error":
+            return
+        if call["name"] == "read_file":
+            views.put(path, str(result.content))
+            return
+        try:
+            fresh = read_file.invoke({"filepath": path}, config=config)
+        except Exception:  # an unreadable file must not keep a stale view
+            views.drop(path)
+        else:
+            views.put(path, str(fresh))
 
     def run[T: BaseModel](
         self,
@@ -478,9 +516,10 @@ class ToolCallingAgent:
         )
         run_usage = UsageTotals()
         outcome = RunOutcome.COMPLETED
+        views = WorkingSet(self.working_set_tokens)
         if self.tools:
             for iteration in range(self.max_iterations):
-                sent = window_messages(messages, self.window)
+                sent = self._context(messages, views)
                 reply = self._invoke(bound, sent, config)
                 messages.append(reply)
                 calls = reply.tool_calls if isinstance(reply, AIMessage) else []
@@ -531,6 +570,7 @@ class ToolCallingAgent:
                     else:
                         executed_in_turn += 1
                         result = self._execute(call, config)
+                        self._track(call, result, views, config)
                         if result.status != "error":
                             if call["name"] in MUTATING_TOOLS:
                                 seen_in_turn.clear()
@@ -539,7 +579,6 @@ class ToolCallingAgent:
                     if result.status == "error":
                         tool_errors.append(str(result.content))
                     messages.append(result)
-                messages = sanitize_tool_history(messages)
             else:
                 outcome = RunOutcome.EXHAUSTED
                 self.audit("max_iterations", {"limit": self.max_iterations})
@@ -569,7 +608,7 @@ class ToolCallingAgent:
             )
         elif output_schema is not None:
             output, struct_usage = self._invoke_structured(
-                output_schema, messages, config
+                output_schema, messages, views, config
             )
             run_usage = run_usage + struct_usage
         self.audit(
@@ -592,6 +631,7 @@ class ToolCallingAgent:
         self,
         output_schema: type[T],
         messages: list[AnyMessage],
+        views: WorkingSet,
         config: RunnableConfig,
     ) -> tuple[T, UsageTotals]:
         structured = (
@@ -626,10 +666,7 @@ class ToolCallingAgent:
                     f"Respond with a valid `{output_schema.__name__}` object."
                 )
             )
-            context = window_messages(
-                sanitize_tool_history([*messages, HumanMessage(prompt)]),
-                self.window,
-            )
+            context = self._context([*messages, HumanMessage(prompt)], views)
             last_sent = len(context)
             last_usage = None
             try:

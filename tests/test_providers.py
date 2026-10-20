@@ -207,7 +207,6 @@ def _spec(
         system_prompt="You are the red phase.",
         tools=tools_for(role) if role else [],
         max_iterations=max_iterations,
-        window=12,
         audit=lambda event, _fields: events.append(event),
     )
 
@@ -468,7 +467,6 @@ def test_copilot_engine_captures_assistant_usage_events(
         system_prompt="sys",
         tools=[],
         max_iterations=5,
-        window=8,
         audit=lambda ev, fields: recorded.append((ev, fields)),
     )
     engine, _ = _engine(script)

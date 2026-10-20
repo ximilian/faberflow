@@ -13,6 +13,10 @@ from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from faberflow.audit import Activity, AuditHook
+from faberflow.sanitize import (
+    DEFAULT_HISTORY_TOKENS,
+    DEFAULT_WORKING_SET_TOKENS,
+)
 
 if TYPE_CHECKING:
     from faberflow.agents.runner import AgentRun
@@ -36,7 +40,8 @@ class AgentSpec:
     system_prompt: str
     tools: Sequence[BaseTool]
     max_iterations: int
-    window: int
+    history_tokens: int = DEFAULT_HISTORY_TOKENS
+    working_set_tokens: int = DEFAULT_WORKING_SET_TOKENS
     audit: AuditHook | None = None
     activity: Activity = _DEFAULT_AGENT_ACTIVITY
 

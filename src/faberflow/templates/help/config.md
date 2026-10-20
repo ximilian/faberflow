@@ -29,7 +29,8 @@ limits:
   max_syntax_retries: 3
   max_reconcile_retries: 3
   traceback_token_budget: 1500
-  message_window: 12
+  history_tokens: 24000              # recent agent history kept per model call
+  working_set_tokens: 16000          # latest copy of files the agent read or edited
   stale_worktree_hours: 24           # gc reports (never deletes) idle worktrees
 git: {base_branch: main, branch_prefix: faberflow}
 sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}

@@ -52,8 +52,9 @@ A Copilot session runs the whole tool loop itself: Faberflow registers only its 
 `AccessPolicy` still decides every write. Planning answers (requirements, plan) use the SDK's strict
 structured output; the full model validation still runs locally with one corrective retry. Coding
 agents return no structured answer on any provider: their edits are judged by the tests. Context
-management is the SDK's,
-so Faberflow's message windowing and tool-output receipts apply to other providers only. One agent
+management is the SDK's, so Faberflow's working set, tool-output receipts and `limits.history_tokens`
+/ `limits.working_set_tokens` apply to other providers only (edit tools still return the updated
+file). One agent
 run costs one Copilot prompt, and `max_tool_iterations` caps its tool calls. Per-call token counts
 and native premium-request multipliers from `assistant.usage` events are recorded in the audit trail
 and shown when `llm.show_usage` is enabled.

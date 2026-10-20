@@ -110,7 +110,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | --- | --- |
 | `state.py` | Pydantic v2 contracts: `MasterState`, `TDDTaskState`, `TechnicalTask` (`mutates_modules` lock), agent outputs |
 | `persistence.py` | `SqliteSaver` with WAL, `synchronous=NORMAL`, 30 s timeout, msgpack allow-list, host-mount guard |
-| `sanitize.py` | Tool-output receipts for older turns and message windowing |
+| `sanitize.py` | Agent context: file working set, tool-output receipts, token-budgeted history |
 | `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
 | `providers/` | One self-contained class per LLM provider (OpenAI, OpenRouter, Copilot) behind a generic `AgentEngine`; credentials from fixed env vars. Adding a provider is one class plus one `_PROVIDERS` entry |
 | `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
@@ -213,8 +213,12 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 - **Commit-bound approval.** Documentation is written before the final full-suite run; the human
   approves that exact verified commit, and any later change sends the session back to verification.
   `NO_TESTS` never counts as a pass, and a failed or aborted task aborts the session.
-- **Message history** persisted in checkpoints is sanitized and windowed with
-  `limits.message_window`, the same window agents use for their live context.
+- **Agent context** is rebuilt for every model call: system prompt, task, a *working set* holding
+  the latest content of each file the agent read or edited (refreshed after every edit, oldest
+  evicted beyond `limits.working_set_tokens`), then the newest history that fits
+  `limits.history_tokens`. Older tool output becomes short receipts, so the model sees one current
+  copy of each file instead of re-reading it. Agent conversations are not persisted in checkpoints;
+  the audit trail keeps every turn.
 - **Copilot structured output.** The schema sent to the SDK is the Pydantic model made closed
   (`additionalProperties: false`) with every field required and validation keywords such as
   `minItems` removed (`providers/schema.py`); the full model validation still runs locally with one

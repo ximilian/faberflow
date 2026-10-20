@@ -26,6 +26,10 @@ from faberflow.drivers import (
 from faberflow.harness import build_command
 from faberflow.paths import ProjectPaths
 from faberflow.providers import CREDENTIAL_ENV, PROVIDERS, provider_class
+from faberflow.sanitize import (
+    DEFAULT_HISTORY_TOKENS,
+    DEFAULT_WORKING_SET_TOKENS,
+)
 
 
 def _known_language(value: str) -> str:
@@ -193,7 +197,10 @@ class LimitsConfig(_Strict):
     max_syntax_retries: int = Field(default=3, ge=1)
     max_reconcile_retries: int = Field(default=3, ge=1)
     traceback_token_budget: int = Field(default=1500, ge=100)
-    message_window: int = Field(default=12, ge=2)
+    # Agent context per model call (LangChain providers; Copilot's SDK manages
+    # its own): recent history, and the latest copy of files read or edited.
+    history_tokens: int = Field(default=DEFAULT_HISTORY_TOKENS, ge=1000)
+    working_set_tokens: int = Field(default=DEFAULT_WORKING_SET_TOKENS, ge=1000)
     stale_worktree_hours: float = Field(default=24.0, gt=0)
 
 
