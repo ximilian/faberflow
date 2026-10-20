@@ -9,3 +9,4 @@ dist/
 .github/agents/
 .github/hooks/
 .github/copilot-instructions.md
+.enola
