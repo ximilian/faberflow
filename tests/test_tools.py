@@ -361,6 +361,10 @@ EXPECTED_MATRIX = {
         Role.RECONCILIATION,
         Role.TECH_WRITER,
     },
+    "report_test_defect": {
+        # Only the phase that is blocked by a wrong test may judge it.
+        Role.PHASE_GREEN,
+    },
 }
 
 
@@ -385,3 +389,25 @@ def test_tool_registry_matches_spec() -> None:
 @pytest.mark.parametrize("tool_name", sorted(ALL_TOOLS))
 def test_tool_schemas_hide_runnable_config(tool_name: str) -> None:
     assert "config" not in ALL_TOOLS[tool_name].args
+
+
+def test_report_test_defect_changes_no_files(cfg, worktree: Path) -> None:
+    before = sorted(p.name for p in (worktree / "pkg").iterdir())
+    out = invoke_tool(
+        "report_test_defect",
+        cfg,
+        test_id="tests/test_add.py::test_add",
+        why="3600 / 7200 is 0.5, not 1.0",
+        expected="1.0",
+        actual="0.5",
+    )
+    assert "tests/test_add.py::test_add" in out
+    assert "0.5" in out and "1.0" in out
+    assert sorted(p.name for p in (worktree / "pkg").iterdir()) == before
+
+
+def test_report_test_defect_requires_a_worktree() -> None:
+    with pytest.raises(PathSecurityError):
+        ALL_TOOLS["report_test_defect"].invoke(
+            {"test_id": "t", "why": "w"}, config={"configurable": {}}
+        )

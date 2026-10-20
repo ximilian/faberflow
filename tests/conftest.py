@@ -26,6 +26,7 @@ from faberflow.state import (
     SymbolStub,
     SyntaxIssue,
     TechnicalTask,
+    TestDefect,
     TestOutcome,
     TestResult,
 )
@@ -82,9 +83,15 @@ def invoke_tool(name: str, config: RunnableConfig, **args: object) -> str:
 
 
 def report(
-    summary: str = "ok", files_edited: list[str] | None = None
+    summary: str = "ok",
+    files_edited: list[str] | None = None,
+    test_defect: TestDefect | None = None,
 ) -> AgentRun:
-    return AgentRun(summary=summary, files_edited=files_edited or [])
+    return AgentRun(
+        summary=summary,
+        files_edited=files_edited or [],
+        test_defect=test_defect,
+    )
 
 
 class AgentReport(BaseModel):

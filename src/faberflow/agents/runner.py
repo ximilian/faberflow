@@ -36,7 +36,7 @@ from faberflow.sanitize import (
     sanitize_tool_history,
     window_messages,
 )
-from faberflow.state import RunOutcome
+from faberflow.state import RunOutcome, TestDefect
 from faberflow.tools import describe_tool_call, read_file
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
@@ -188,6 +188,9 @@ class AgentRun[T: BaseModel = BaseModel]:
     outcome: RunOutcome = RunOutcome.COMPLETED
     summary: str = ""
     files_edited: list[str] = field(default_factory=list)
+    # Set when the agent called `report_test_defect`: a test it cannot satisfy
+    # without contradicting the task's acceptance criteria.
+    test_defect: TestDefect | None = None
 
 
 def edited_files(messages: Sequence[AnyMessage]) -> list[str]:
@@ -211,6 +214,34 @@ def edited_files(messages: Sequence[AnyMessage]) -> list[str]:
             ):
                 files.append(path)
     return files
+
+
+def reported_test_defect(
+    messages: Sequence[AnyMessage],
+) -> TestDefect | None:
+    """The last successful `report_test_defect` call, if the agent made one."""
+    succeeded = {
+        m.tool_call_id
+        for m in messages
+        if isinstance(m, ToolMessage) and m.status != "error"
+    }
+    found: TestDefect | None = None
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        for call in message.tool_calls:
+            if call["name"] != "report_test_defect":
+                continue
+            if call["id"] not in succeeded:
+                continue
+            args = call.get("args")
+            if not isinstance(args, Mapping):
+                continue
+            try:
+                found = TestDefect.model_validate(args)
+            except ValidationError:
+                continue
+    return found
 
 
 def run_summary(
@@ -246,6 +277,7 @@ def finish_run[T: BaseModel](
         outcome=outcome,
         summary=run_summary(messages, files, outcome),
         files_edited=files,
+        test_defect=reported_test_defect(messages),
     )
 
 

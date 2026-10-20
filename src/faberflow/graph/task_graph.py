@@ -34,6 +34,7 @@ from faberflow.state import (
     TDDPhase,
     TDDTaskState,
     TechnicalTask,
+    TestDefect,
     TestOutcome,
 )
 
@@ -286,6 +287,11 @@ def build_task_graph(
                     "summary": r.summary,
                     "outcome": r.outcome.value,
                     "files_edited": r.files_edited,
+                    "test_defect": (
+                        r.test_defect.model_dump(mode="json")
+                        if r.test_defect is not None
+                        else None
+                    ),
                 },
                 audit=hook(state, node),
             )
@@ -297,11 +303,15 @@ def build_task_graph(
                 attempt=exc.attempt,
             )
             return {"recovery": recovery, **_blocked(str(exc))}
+        defect = done.get("test_defect")
         return {
             "agent_runs": state.agent_runs + 1,
             "summary": done["summary"],
             "last_outcome": RunOutcome(done["outcome"]),
             "last_files_edited": list(done.get("files_edited") or []),
+            "test_defect": (
+                TestDefect.model_validate(defect) if defect else None
+            ),
             "route": route,
         }
 
@@ -495,8 +505,26 @@ def build_task_graph(
                 "no_edit_attempts": 0,
                 "failure_signature": "",
                 "repeated_failures": 0,
+                "test_defect": None,
             }
         retries = state.green_retries + 1
+        # A reported defect is a diagnosis, not a failed attempt: block with it
+        # before spending retry budget or guessing at the cause.
+        if state.test_defect is not None:
+            defect = state.test_defect
+            return {
+                "green_retries": retries,
+                "latest_test_result": result,
+                **_blocked(
+                    f"PhaseGreen reports that the test is wrong: "
+                    f"{defect.test_id}\n"
+                    f"expected: {defect.expected or '(not given)'}\n"
+                    f"actual: {defect.actual or '(not given)'}\n"
+                    f"why: {defect.why or '(not given)'}\n\n"
+                    "Fix the test or the task's acceptance criteria, then "
+                    f"resume.\n{result.output}"
+                ),
+            }
         # Judge "did this attempt edit anything" from the agent run, not from
         # the worktree diff: failed attempts are never reverted, so `changed`
         # stays non-empty from the second attempt onwards.
@@ -585,6 +613,7 @@ def build_task_graph(
             "no_edit_attempts": 0,
             "failure_signature": "",
             "repeated_failures": 0,
+            "test_defect": None,
         }
         stay = {"human_decision": None, "route": HUMAN_BLOCKER_GATE}
         if decision is None:

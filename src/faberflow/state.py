@@ -230,6 +230,21 @@ class SyntaxIssue(_Model):
     message: str
 
 
+class TestDefect(_Model):
+    """A test the agent believes contradicts the task's acceptance criteria.
+
+    PhaseGreen may not edit tests, so without this it can only loop. Reporting
+    the defect turns a deadlock into a human decision.
+    """
+
+    __test__ = False
+
+    test_id: str
+    expected: str = ""
+    actual: str = ""
+    why: str = ""
+
+
 class RunOutcome(StrEnum):
     """How an agent's tool loop ended; its edits are judged by verification."""
 
@@ -340,6 +355,9 @@ class TDDTaskState(_Model):
     failure_signature: str = ""
     # Consecutive green failures with that same digest; reset by any change.
     repeated_failures: int = 0
+    # Set when PhaseGreen reports that a test contradicts the acceptance
+    # criteria; blocks the task with the diagnosis instead of retrying.
+    test_defect: TestDefect | None = None
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None

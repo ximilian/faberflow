@@ -33,6 +33,7 @@ from faberflow.state import (
     TaskStatus,
     TDDPhase,
     TDDTaskState,
+    TestDefect,
 )
 from tests.conftest import (
     FakeSuite,
@@ -428,6 +429,72 @@ def test_green_does_not_block_when_the_failure_changes(
 
     final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
     assert final.status is TaskStatus.COMPLETED
+
+
+def test_green_reporting_a_test_defect_blocks_with_the_diagnosis(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A reported defect blocks immediately, before any retry is spent."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    runtime.limits.max_green_retries = 5
+    fake_suite.green_failures["t-add"] = 10
+
+    def reports_defect(task, contracts, file_cache, feedback, cfg, audit=None):
+        fake_suite.calls.append(("phase_green", task.task_id))
+        return report(
+            "the test is wrong",
+            test_defect=TestDefect(
+                test_id="tests/test_add.py::test_add",
+                expected="1.0",
+                actual="0.5",
+                why="3600 / 7200 is 0.5",
+            ),
+        )
+
+    fake_suite.phase_green = reports_defect  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+
+    snapshot = graphs.task.get_state(config)
+    assert snapshot.next == (HUMAN_BLOCKER_GATE,)
+    blocked = TDDTaskState.model_validate(snapshot.values)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert blocked.test_defect is not None
+    assert "tests/test_add.py::test_add" in blocked.blocker_reason
+    assert "3600 / 7200 is 0.5" in blocked.blocker_reason
+    # The diagnosis blocks on the first attempt, not after the ceiling.
+    assert blocked.green_retries == 1
+
+
+def test_resuming_after_a_test_defect_clears_it(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A human fix must not re-block on the stale defect."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    runtime.limits.max_green_retries = 5
+    fake_suite.green_failures["t-add"] = 10
+    original_green = fake_suite.phase_green
+
+    def reports_defect(task, contracts, file_cache, feedback, cfg, audit=None):
+        fake_suite.calls.append(("phase_green", task.task_id))
+        return report(
+            "the test is wrong",
+            test_defect=TestDefect(test_id="tests/test_add.py::test_add"),
+        )
+
+    fake_suite.phase_green = reports_defect  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+    assert _state_of(graphs.task, config).status is TaskStatus.BLOCKED
+
+    # The human fixes the test and resumes; green now succeeds.
+    fake_suite.phase_green = original_green  # type: ignore[method-assign]
+    fake_suite.green_failures["t-add"] = 0
+    _decide(graphs.task, config, "resume")
+
+    final = _state_of(graphs.task, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.test_defect is None
 
 
 def _state_of(graph, config) -> TDDTaskState:

@@ -37,6 +37,7 @@ from faberflow.state import (
     TaskStatus,
     TDDTaskState,
     TechnicalTask,
+    TestDefect,
 )
 from tests.conftest import FakeSuite
 
@@ -297,6 +298,46 @@ def test_write_denials_need_a_threshold(tmp_path: Path) -> None:
 
     assert examine(few) == []
     assert _rules(examine(many)) == ["write-restricted"]
+
+
+def test_reported_test_defect_is_an_error_with_the_diagnosis(
+    tmp_path: Path,
+) -> None:
+    defect = TestDefect(
+        test_id="tests/test_mod.py::test_capacity",
+        expected="1.0",
+        actual="0.5",
+        why="3600 / 7200 is 0.5",
+    )
+    task = _task().model_copy(update={"test_defect": defect})
+    ev = _evidence(
+        tmp_path,
+        tasks={"t1": task},
+        events=_events(
+            (
+                "t1",
+                {
+                    "event": "tool_call",
+                    "tool": "report_test_defect",
+                    "error": False,
+                    "output": "Reported test defect",
+                },
+            )
+        ),
+    )
+
+    (finding,) = examine(ev)
+
+    assert finding.rule == "test-defect"
+    assert finding.severity == "error"
+    assert "tests/test_mod.py::test_capacity" in finding.title
+    assert "3600 / 7200 is 0.5" in finding.remedy
+    assert finding.command == "faberflow run --resume"
+
+
+def test_no_test_defect_finding_without_a_report(tmp_path: Path) -> None:
+    ev = _evidence(tmp_path, tasks={"t1": _task()})
+    assert "test-defect" not in _rules(examine(ev))
 
 
 def test_max_iterations_and_provider_failure(tmp_path: Path) -> None:

@@ -530,6 +530,43 @@ def rule_contract_violation(ev: Evidence) -> Iterator[Finding]:
         )
 
 
+def rule_test_defect(ev: Evidence) -> Iterator[Finding]:
+    """PhaseGreen reported a test that contradicts the acceptance criteria."""
+    for task_id, state in _unfinished(ev):
+        defect = state.test_defect
+        if defect is None:
+            continue
+        detail = " ".join(
+            part
+            for part in (
+                f"expected {defect.expected}," if defect.expected else "",
+                f"got {defect.actual}." if defect.actual else "",
+                defect.why,
+            )
+            if part
+        )
+        yield Finding(
+            rule="test-defect",
+            severity="error",
+            task_id=task_id,
+            title=f"PhaseGreen reports a defective test: {defect.test_id}",
+            evidence=_refs(
+                [
+                    e
+                    for e in _by(ev, "tool_call")
+                    if e.task_id == task_id
+                    and e.record.get("tool") == "report_test_defect"
+                ][-1:]
+            ),
+            remedy=(
+                f"{_clip(detail)} The agent may not edit tests, so it cannot "
+                "resolve this itself. Fix the test (or the task's acceptance "
+                "criteria) in the task worktree, commit it, then resume."
+            ),
+            command="faberflow run --resume",
+        )
+
+
 def rule_write_restricted(ev: Evidence) -> Iterator[Finding]:
     denied = [
         e
@@ -721,6 +758,7 @@ RULES: tuple[Rule, ...] = (
     rule_max_iterations,
     rule_output_truncated,
     rule_contract_violation,
+    rule_test_defect,
     rule_write_restricted,
     rule_provider_failure,
     rule_planning_failed,

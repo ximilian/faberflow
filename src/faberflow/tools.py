@@ -39,6 +39,7 @@ TOOL_EMOJI: dict[str, str] = {
     "upsert_module_statement": "✏️",
     "add_import": "📥",
     "write_whole_file": "📝",
+    "report_test_defect": "🚩",
 }
 
 
@@ -98,6 +99,13 @@ def describe_tool_call(
             detail = f"Adding import to {filepath}"
         case "write_whole_file" if filepath:
             detail = f"Writing {filepath}"
+        case "report_test_defect":
+            test_id = _clip(params.get("test_id", ""))
+            detail = (
+                f"Reporting a defective test ({test_id})"
+                if test_id
+                else "Reporting a defective test"
+            )
         case _:
             detail = f"Running {tool_name}"
     return f"{emoji} {detail}"
@@ -399,6 +407,27 @@ def write_whole_file(
     return f"Wrote {rel} ({len(content.splitlines())} lines)"
 
 
+@tool
+def report_test_defect(
+    test_id: str,
+    why: str,
+    config: RunnableConfig,
+    expected: str = "",
+    actual: str = "",
+) -> str:
+    """Report a test that contradicts the task's acceptance criteria.
+
+    Use this instead of bending the implementation to satisfy a test that is
+    wrong (bad arithmetic, wrong expected value, wrong fixture). It changes no
+    files; it stops the loop and hands the diagnosis to a human.
+    """
+    runtime_from_config(config)  # reject calls outside a task worktree
+    return (
+        f"Reported test defect in {test_id}: expected {expected or '?'}, "
+        f"got {actual or '?'}. {why}"
+    )
+
+
 ALL_TOOLS: dict[str, BaseTool] = {
     t.name: t
     for t in (
@@ -410,6 +439,7 @@ ALL_TOOLS: dict[str, BaseTool] = {
         upsert_module_statement,
         add_import,
         write_whole_file,
+        report_test_defect,
     )
 }
 
@@ -439,7 +469,8 @@ TOOL_ACCESS: dict[Role, frozenset[str]] = {
     Role.SYNTAX_RECOVERY: frozenset(
         {"read_file", "write_whole_file", *_MUTATORS}
     ),
-    Role.RECONCILIATION: frozenset(ALL_TOOLS),
+    # Reconciliation fixes merged code; only PhaseGreen may judge a test.
+    Role.RECONCILIATION: frozenset(ALL_TOOLS) - {"report_test_defect"},
     Role.TECH_WRITER: frozenset({"read_file", "write_whole_file"}),
 }
 
