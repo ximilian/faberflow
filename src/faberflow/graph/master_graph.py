@@ -562,19 +562,22 @@ def build_master_graph(
         task_id = state.current_merge
         branch = state.tasks[task_id].branch
         message = f"merge({task_id}): integrate into {state.integration_branch}"
+        merge_err = ""
         proc_ok = True
         try:
-            git.run_git(wt, "merge", "--no-ff", "--no-commit", branch)
-        except git.GitError:
+            git.start_merge(wt, branch)
+        except git.GitError as exc:
             proc_ok = False
+            merge_err = exc.stderr.strip()
         unresolved: list[str] = []
         details = ""
         if not proc_ok:
             conflicts = git.conflicted_files(wt)
             if not conflicts:
+                reason = f": {merge_err}" if merge_err else ""
                 unresolved, details = (
                     ["<merge failed>"],
-                    "git merge failed without file conflicts",
+                    f"git merge failed without file conflicts{reason}",
                 )
             for rel in conflicts:
                 if not rt.driver.handles(rel):

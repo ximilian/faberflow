@@ -949,3 +949,68 @@ def test_task_crash_is_traced_with_its_traceback(
     assert error["error"] == "RuntimeError: disk full"
     assert "disk full" in error["traceback"]
     assert _state(graphs).tasks["t-add"].status is TaskStatus.BLOCKED
+
+
+def test_structural_merge_succeeds_without_git_identity_and_surfaces_stderr(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = runtime.paths.root
+    git(root, "config", "--unset", "user.name")
+    git(root, "config", "--unset", "user.email")
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(empty_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for var in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "EMAIL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    graphs = build_graphs(runtime, saver)
+    start_master(graphs, SESSION, "Add add and mul without git config")
+
+    from faberflow import git as ff_git
+
+    real_start_merge = ff_git.start_merge
+    fail_once = True
+
+    def flaky_start_merge(cwd: Path, branch: str) -> None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise ff_git.GitError(["merge", branch], 128, "fatal: simulated\n")
+        real_start_merge(cwd, branch)
+
+    monkeypatch.setattr(ff_git, "start_merge", flaky_start_merge)
+    _approve_plan(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (
+        GATE_MERGE_CONFLICT,
+    )
+    paused = _state(graphs)
+    assert paused.merge_conflict is not None
+    assert paused.merge_conflict.files == ["<merge failed>"]
+    assert (
+        paused.merge_conflict.details
+        == "git merge failed without file conflicts: fatal: simulated"
+    )
+
+    # Now perform the real structural merge without git identity configured.
+    real_start_merge(
+        Path(paused.integration_path),
+        paused.tasks[paused.current_merge].branch,
+    )
+    ff_git.commit_merge(
+        Path(paused.integration_path), "merge(t-add): integrate"
+    )
+    assert _resume_conflict(graphs) == (GATE_INTEGRATION,)
+    final = _state(graphs)
+    assert final.merged == ["t-add", "t-mul"]

@@ -134,6 +134,18 @@ def commit_all(
     return head_commit(cwd)
 
 
+def start_merge(cwd: Path, branch: str) -> None:
+    run_git(
+        cwd,
+        *_NO_HOOKS,
+        "merge",
+        "--no-ff",
+        "--no-commit",
+        branch,
+        env=_identity_env(cwd),
+    )
+
+
 def commit_merge(cwd: Path, message: str) -> str:
     run_git(
         cwd,
