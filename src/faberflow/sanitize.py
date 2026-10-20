@@ -150,12 +150,17 @@ def _view_receipt(name: str, path: str, output: str) -> str:
 
 
 def sanitize_tool_history(
-    messages: Sequence[AnyMessage], viewed: Collection[str] = ()
+    messages: Sequence[AnyMessage],
+    viewed: Collection[str] = (),
+    *,
+    compact_older: bool = True,
 ) -> list[AnyMessage]:
-    """Replace tool payloads with receipts outside the current turn.
+    """Replace tool payloads with receipts.
 
     Payloads of files in `viewed` are receipts even in the current turn: the
-    working set already shows their content once.
+    working set already shows their content once. When `compact_older` is
+    false, other older outputs stay expanded so `window_messages` only
+    compacts them when the token budget requires it.
     """
     current_turn = _last_tool_turn_start(messages)
     paths = {
@@ -180,7 +185,7 @@ def sanitize_tool_history(
                 receipt = _view_receipt(
                     message.name or "", path, str(message.content)
                 )
-            elif index >= current_turn:
+            elif not compact_older or index >= current_turn:
                 receipt = None
             if receipt and message.content != receipt:
                 message = message.model_copy(update={"content": receipt})
