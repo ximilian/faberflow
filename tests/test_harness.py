@@ -16,6 +16,7 @@ from faberflow.harness import (
     TestRunner,
     build_command,
     evaluate_red,
+    failure_signature,
     run_guarded,
 )
 from faberflow.state import TestOutcome, TestResult
@@ -473,3 +474,41 @@ def test_budget_is_enforced() -> None:
     assert out.startswith("E   assert 0 == 1")
     assert out.rstrip().endswith("E   assert 4999 == 5000")
     assert truncate_to_budget("short", 10) == "short"
+
+
+def _result(output: str, outcome: TestOutcome) -> TestResult:
+    return TestResult(
+        command=["pytest"], exit_code=1, outcome=outcome, output=output
+    )
+
+
+def test_failure_signature_is_stable_for_the_same_failure() -> None:
+    first = _result(PY_ASSERT, TestOutcome.ASSERTION_FAILURE)
+    # Same failing test and assertion, different incidental output.
+    second = _result(
+        PY_ASSERT.replace("F     ", "F  ").replace("[100%]", "[ 50%]"),
+        TestOutcome.ASSERTION_FAILURE,
+    )
+    assert failure_signature(first) == failure_signature(second)
+
+
+def test_failure_signature_changes_with_the_failing_test() -> None:
+    first = _result(PY_ASSERT, TestOutcome.ASSERTION_FAILURE)
+    other = _result(
+        PY_ASSERT.replace("test_add", "test_mul"),
+        TestOutcome.ASSERTION_FAILURE,
+    )
+    assert failure_signature(first) != failure_signature(other)
+
+
+def test_failure_signature_changes_with_the_assertion() -> None:
+    first = _result(PY_ASSERT, TestOutcome.ASSERTION_FAILURE)
+    other = _result(
+        PY_ASSERT.replace("assert 0 == 5", "assert 1 == 5"),
+        TestOutcome.ASSERTION_FAILURE,
+    )
+    assert failure_signature(first) != failure_signature(other)
+
+
+def test_failure_signature_is_empty_for_a_pass() -> None:
+    assert failure_signature(_result("", TestOutcome.PASSED)) == ""

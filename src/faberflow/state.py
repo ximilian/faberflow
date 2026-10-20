@@ -336,6 +336,10 @@ class TDDTaskState(_Model):
     last_files_edited: list[str] = Field(default_factory=list)
     # Consecutive PhaseGreen attempts that edited nothing; reset by any edit.
     no_edit_attempts: int = 0
+    # Digest of the previous green failure (failing tests + first assertion).
+    failure_signature: str = ""
+    # Consecutive green failures with that same digest; reset by any change.
+    repeated_failures: int = 0
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None

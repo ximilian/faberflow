@@ -711,7 +711,8 @@ def test_run_command_end_to_end(
     assert asked == [
         "Approve the task plan?",
         "Select a blocked task:",
-        "Action for t-mul (red=0 green=5 syntax=0):",
+        # The repeated-failure guard blocks before the green retry ceiling.
+        "Action for t-mul (red=0 green=3 syntax=0):",
         "Approve integration?",
     ]
 

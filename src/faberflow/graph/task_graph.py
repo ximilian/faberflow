@@ -16,7 +16,12 @@ from faberflow.audit import Activity, AuditHook
 from faberflow.contracts import interface_violations
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
-from faberflow.harness import GuardedResult, evaluate_red, run_guarded
+from faberflow.harness import (
+    GuardedResult,
+    evaluate_red,
+    failure_signature,
+    run_guarded,
+)
 from faberflow.policy import AccessPolicy
 from faberflow.state import (
     RecoveryKind,
@@ -52,6 +57,9 @@ NO_GREEN_EDITS_NOTE = (
 # Two consecutive no-edit attempts mean the agent cannot satisfy the tests by
 # editing what it owns; a human has to look at the tests themselves.
 MAX_NO_EDIT_ATTEMPTS = 2
+# Identical failures despite edits: matches doctor.REPEATED_FAILURES, so the
+# in-loop guard and the post-hoc report agree on what "stuck" means.
+MAX_REPEATED_FAILURES = 3
 
 
 def exhaustion_note(state: TDDTaskState) -> str:
@@ -485,6 +493,8 @@ def build_task_graph(
                 "phase": TDDPhase.REFACTOR,
                 "green_commit": sha,
                 "no_edit_attempts": 0,
+                "failure_signature": "",
+                "repeated_failures": 0,
             }
         retries = state.green_retries + 1
         # Judge "did this attempt edit anything" from the agent run, not from
@@ -493,9 +503,17 @@ def build_task_graph(
         edited = bool(state.last_files_edited)
         no_edit_attempts = 0 if edited else state.no_edit_attempts + 1
         no_edits = "" if edited else NO_GREEN_EDITS_NOTE
+        signature = failure_signature(result)
+        repeated_failures = (
+            state.repeated_failures + 1
+            if signature and signature == state.failure_signature
+            else 1
+        )
         update |= {
             "green_retries": retries,
             "no_edit_attempts": no_edit_attempts,
+            "failure_signature": signature,
+            "repeated_failures": repeated_failures,
             "feedback": exhaustion_note(state) + no_edits + result.output,
         }
         if no_edit_attempts >= MAX_NO_EDIT_ATTEMPTS:
@@ -507,6 +525,17 @@ def build_task_graph(
                     "cannot satisfy the tests by changing the owned modules, "
                     "so the tests and the implementation probably disagree. "
                     f"Last failure:\n{result.output}"
+                ),
+            }
+        if repeated_failures >= MAX_REPEATED_FAILURES:
+            return {
+                **update,
+                **_blocked(
+                    f"The same test failure repeated {repeated_failures} "
+                    "times: the agent is not converging, so another "
+                    "PhaseGreen attempt is unlikely to help. Inspect the test "
+                    "and the task's acceptance criteria, then resume.\n"
+                    f"{result.output}"
                 ),
             }
         if retries >= limits.max_green_retries:
@@ -554,6 +583,8 @@ def build_task_graph(
             # A human decision starts a fresh attempt: the no-edit streak must
             # not re-block the task on its very next verification.
             "no_edit_attempts": 0,
+            "failure_signature": "",
+            "repeated_failures": 0,
         }
         stay = {"human_decision": None, "route": HUMAN_BLOCKER_GATE}
         if decision is None:

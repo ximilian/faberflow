@@ -20,6 +20,7 @@ from faberflow.graph import (
 from faberflow.graph.task_graph import (
     EXHAUSTED_NOTE,
     MAX_NO_EDIT_ATTEMPTS,
+    MAX_REPEATED_FAILURES,
     NO_GREEN_EDITS_NOTE,
 )
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
@@ -382,6 +383,51 @@ def test_green_edit_resets_the_no_edit_streak(
     final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
     assert final.status is TaskStatus.COMPLETED
     assert final.no_edit_attempts == 0
+
+
+def test_green_blocks_when_the_same_failure_repeats_despite_edits(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """Editing but never converging is a deadlock, not progress."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    runtime.limits.max_green_retries = 5
+    # Every attempt edits the module but leaves the same wrong implementation.
+    fake_suite.green_failures["t-add"] = 10
+    _run(graphs.task, state, config)
+
+    blocked = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert blocked.failure_signature
+    assert blocked.repeated_failures == MAX_REPEATED_FAILURES
+    assert "same test failure repeated" in blocked.blocker_reason
+    # The agent did edit, so the no-edit streak never fired.
+    assert blocked.no_edit_attempts == 0
+    assert blocked.green_retries < runtime.limits.max_green_retries
+
+
+def test_green_does_not_block_when_the_failure_changes(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A different failure each attempt is progress, not a deadlock."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    runtime.limits.max_green_retries = 5
+    original_green = fake_suite.phase_green
+    attempts: list[int] = []
+
+    def noop_then_edit(task, contracts, file_cache, feedback, cfg, audit=None):
+        attempts.append(len(attempts))
+        if len(attempts) == 1:
+            fake_suite.calls.append(("phase_green", task.task_id))
+            return report("No files edited.")
+        return original_green(task, contracts, file_cache, feedback, cfg, audit)
+
+    fake_suite.phase_green = noop_then_edit  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
 
 
 def _state_of(graph, config) -> TDDTaskState:

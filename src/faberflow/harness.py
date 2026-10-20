@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import re
 import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -42,6 +44,28 @@ def build_command(template: str, targets: list[str]) -> list[str]:
 class RedVerdict:
     accepted: bool
     reason: str
+
+
+_FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
+_FIRST_E_LINE = re.compile(r"^E\s+(.+)$", re.MULTILINE)
+
+
+def failure_signature(result: TestResult) -> str:
+    """A stable digest of *which* tests failed and *how*.
+
+    Two attempts with the same signature and no edits in between mean the
+    implementation and the tests disagree, not that the agent needs another
+    try. Only the failing test ids and the first assertion line are used, so
+    incidental output (timings, paths, unrelated warnings) cannot mask a
+    repeat.
+    """
+    if result.outcome is TestOutcome.PASSED:
+        return ""
+    tests = sorted(set(_FAILED_TEST.findall(result.output)))
+    first_e = _FIRST_E_LINE.search(result.output)
+    detail = first_e.group(1).strip() if first_e else ""
+    payload = "\n".join([result.outcome.value, *tests, detail])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def evaluate_red(result: TestResult) -> RedVerdict:
