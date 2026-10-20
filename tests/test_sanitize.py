@@ -123,7 +123,7 @@ def test_sanitize_keeps_current_turn_expanded() -> None:
     assert messages[3].content == heavy  # input untouched
 
 
-def test_viewed_files_become_receipts_even_in_the_current_turn() -> None:
+def test_viewed_files_become_receipts_in_older_turns_only() -> None:
     messages = [
         *_tool_turn("r1", "file-1", "[receipt r1]"),
         *_tool_turn("err", "ERROR: missing", "[receipt err]", status="error"),
@@ -135,17 +135,14 @@ def test_viewed_files_become_receipts_even_in_the_current_turn() -> None:
         for m in sanitize_tool_history(messages, {"main.py"})
         if isinstance(m, ToolMessage)
     }
-    assert (
-        contents["r1"]
-        == contents["r2"]
-        == (
-            "[Tool Output: read_file: read; the current content of main.py is "
-            "under Current file views]"
-        )
+    assert contents["r1"] == (
+        "[Tool Output: read_file: read; the current content of main.py is "
+        "under Current file views]"
     )
+    assert contents["r2"] == "file-2"
     assert contents["err"] == "[receipt err]"
     assert contents["s1"] == "[receipt s1]"
-    # Without the view, only the current turn keeps its payload.
+    # Without the view, older turns use the standard receipt.
     plain = sanitize_tool_history(messages)
     assert plain[1].content == "[receipt r1]"
     assert plain[-1].content == "file-2"

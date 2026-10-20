@@ -201,13 +201,26 @@ def _echo(rel: str, source: str) -> str:
 
 
 @tool
-def read_file(filepath: str, config: RunnableConfig) -> str:
+def read_file(
+    filepath: str,
+    config: RunnableConfig,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
     """Read the raw content of a file inside the task worktree.
 
-    The path is relative to the worktree root.
+    The path is relative to the worktree root. Optional 1-based inclusive
+    `start_line` and `end_line` return only that slice with line numbers.
     """
     _, content = _read(runtime_from_config(config), filepath)
-    return content
+    if start_line is None and end_line is None:
+        return content
+    lines = content.splitlines()
+    lo = max(1, start_line or 1)
+    hi = min(len(lines), end_line if end_line is not None else len(lines))
+    if lo > hi:
+        return ""
+    return "\n".join(f"{num}: {lines[num - 1]}" for num in range(lo, hi + 1))
 
 
 @tool

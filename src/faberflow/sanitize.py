@@ -157,8 +157,10 @@ def sanitize_tool_history(
 ) -> list[AnyMessage]:
     """Replace tool payloads with receipts.
 
-    Payloads of files in `viewed` are receipts even in the current turn: the
-    working set already shows their content once. When `compact_older` is
+    Payloads of files in `viewed` become receipts in older turns (`index <
+    current_turn`) because the working set already shows their content once,
+    while the newest turn keeps its tool payloads expanded so the model sees
+    the direct result of the tool call it just made. When `compact_older` is
     false, other older outputs stay expanded so `window_messages` only
     compacts them when the token budget requires it.
     """
@@ -176,7 +178,9 @@ def sanitize_tool_history(
             receipt = message.additional_kwargs.get(RECEIPT_KEY)
             path = paths.get(message.tool_call_id)
             # Already-compact outputs (e.g. duplicate-call notices) stay as is.
-            if (
+            if index >= current_turn:
+                receipt = None
+            elif (
                 path is not None
                 and path in viewed
                 and message.status != "error"
@@ -185,7 +189,7 @@ def sanitize_tool_history(
                 receipt = _view_receipt(
                     message.name or "", path, str(message.content)
                 )
-            elif not compact_older or index >= current_turn:
+            elif not compact_older:
                 receipt = None
             if receipt and message.content != receipt:
                 message = message.model_copy(update={"content": receipt})

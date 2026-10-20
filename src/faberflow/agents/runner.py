@@ -471,10 +471,16 @@ class ToolCallingAgent:
         views: WorkingSet,
         config: RunnableConfig,
     ) -> None:
-        path = file_tool_path(call["name"], call.get("args"))
+        args = call.get("args")
+        path = file_tool_path(call["name"], args)
         if path is None or result.status == "error":
             return
-        if call["name"] == "read_file":
+        if (
+            call["name"] == "read_file"
+            and isinstance(args, Mapping)
+            and args.get("start_line") is None
+            and args.get("end_line") is None
+        ):
             views.put(path, str(result.content))
             return
         try:
@@ -582,9 +588,16 @@ class ToolCallingAgent:
                 turn_results: list[ToolMessage] = []
                 for idx, call in enumerate(calls):
                     key = _tool_call_key(call)
+                    call_args = call.get("args")
+                    full_read = (
+                        call["name"] == "read_file"
+                        and isinstance(call_args, Mapping)
+                        and call_args.get("start_line") is None
+                        and call_args.get("end_line") is None
+                    )
                     read_path = (
-                        file_tool_path(call["name"], call.get("args"))
-                        if call["name"] == "read_file"
+                        file_tool_path(call["name"], call_args)
+                        if full_read
                         else None
                     )
                     if key in seen_in_turn:

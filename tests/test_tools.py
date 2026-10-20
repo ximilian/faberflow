@@ -68,6 +68,16 @@ def test_missing_worktree_config_is_rejected() -> None:
 
 def test_read_and_inspect(cfg) -> None:
     assert "return x" in invoke_tool("read_file", cfg, filepath="pkg/mod.py")
+    sliced = invoke_tool(
+        "read_file", cfg, filepath="pkg/mod.py", start_line=4, end_line=5
+    )
+    assert sliced == "4: def foo(x: int) -> int:\n5:     return x"
+    assert (
+        invoke_tool(
+            "read_file", cfg, filepath="pkg/mod.py", start_line=99, end_line=100
+        )
+        == ""
+    )
     exports = invoke_tool("inspect_ast_exports", cfg, filepath="pkg/mod.py")
     assert "def foo(x: int) -> int:" in exports
     assert "return x" not in exports

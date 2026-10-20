@@ -128,12 +128,15 @@ def test_agent_loop_executes_tools_with_receipts(
         tool_messages[1].content
         == tool_messages[1].additional_kwargs[RECEIPT_KEY]
     )
-    # Later calls see the file once, in the pinned views, not in the history.
+    # The current turn keeps its direct tool output; later turns collapse
+    # older reads to a view receipt pointing at Current file views.
     second = model.seen[1]
     assert second[2].content.startswith("## Current file views")
     assert "### `main.py`" in second[2].content and "x = 1" in second[2].content
-    assert "Current file views" in second[-1].content
-    assert "x = 1" not in second[-1].content
+    assert "x = 1" in second[-1].content
+    third = model.seen[2]
+    assert "Current file views" in third[4].content
+    assert "x = 1" not in third[4].content
     assert [e for e, _ in events].count("tool_call") == 3
     start = events[0]
     assert start[0] == "agent_start"
