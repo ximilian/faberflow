@@ -517,6 +517,8 @@ class ToolCallingAgent:
         run_usage = UsageTotals()
         outcome = RunOutcome.COMPLETED
         views = WorkingSet(self.working_set_tokens)
+        read_since_edit: set[str] = set()
+        length_nudged = False
         if self.tools:
             for iteration in range(self.max_iterations):
                 sent = self._context(messages, views)
@@ -546,6 +548,32 @@ class ToolCallingAgent:
                     },
                 )
                 if not calls:
+                    if meta.get("finish_reason") == "length":
+                        if (
+                            not length_nudged
+                            and iteration + 1 < self.max_iterations
+                        ):
+                            length_nudged = True
+                            if (
+                                isinstance(reply, AIMessage)
+                                and not _text_of(reply).strip()
+                            ):
+                                reply = reply.model_copy(
+                                    update={"content": "[truncated]"}
+                                )
+                            messages.append(reply)
+                            messages.append(
+                                HumanMessage(
+                                    "Your previous response hit the output "
+                                    "token limit before calling a tool or "
+                                    "completing. Call the required tool "
+                                    "directly without lengthy reasoning."
+                                )
+                            )
+                            continue
+                        messages.append(reply)
+                        outcome = RunOutcome.EXHAUSTED
+                        break
                     messages.append(reply)
                     break
                 seen_in_turn: set[tuple[str, str]] = set()
@@ -554,12 +582,32 @@ class ToolCallingAgent:
                 turn_results: list[ToolMessage] = []
                 for idx, call in enumerate(calls):
                     key = _tool_call_key(call)
+                    read_path = (
+                        file_tool_path(call["name"], call.get("args"))
+                        if call["name"] == "read_file"
+                        else None
+                    )
                     if key in seen_in_turn:
                         kept_calls.append(call)
                         result = _synthetic_tool_message(
                             call,
                             f"[Duplicate tool call in the same turn: see the "
                             f"earlier {call['name']} output above]",
+                            is_error=False,
+                        )
+                        turn_results.append(result)
+                    elif (
+                        read_path is not None
+                        and read_path in read_since_edit
+                        and read_path in views.paths()
+                    ):
+                        kept_calls.append(call)
+                        result = _synthetic_tool_message(
+                            call,
+                            f"[Already read {read_path} in an earlier turn "
+                            "and no files have been modified since; its full "
+                            "content is in `## Current file views` above. Do "
+                            "not call read_file on it again.]",
                             is_error=False,
                         )
                         turn_results.append(result)
@@ -585,8 +633,11 @@ class ToolCallingAgent:
                         if result.status != "error":
                             if call["name"] in MUTATING_TOOLS:
                                 seen_in_turn.clear()
+                                read_since_edit.clear()
                             else:
                                 seen_in_turn.add(key)
+                                if read_path is not None:
+                                    read_since_edit.add(read_path)
                         if result.status == "error":
                             tool_errors.append(str(result.content))
                         turn_results.append(result)

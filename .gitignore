@@ -10,3 +10,4 @@ dist/
 .github/hooks/
 .github/copilot-instructions.md
 .enola
+.vscode

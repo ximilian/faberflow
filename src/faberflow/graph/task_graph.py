@@ -44,6 +44,11 @@ EXHAUSTED_NOTE = (
     "Your previous attempt stopped at the tool-call limit before finishing. "
     "Make the required edits early instead of re-reading files.\n\n"
 )
+NO_GREEN_EDITS_NOTE = (
+    "Your previous attempt made no changes to the owned modules. "
+    "Modify the owned modules directly with write_whole_file or the AST "
+    "tools.\n\n"
+)
 
 
 def exhaustion_note(state: TDDTaskState) -> str:
@@ -460,9 +465,10 @@ def build_task_graph(
                 "green_commit": sha,
             }
         retries = state.green_retries + 1
+        no_edits = NO_GREEN_EDITS_NOTE if not changed else ""
         update |= {
             "green_retries": retries,
-            "feedback": exhaustion_note(state) + result.output,
+            "feedback": exhaustion_note(state) + no_edits + result.output,
         }
         if retries >= limits.max_green_retries:
             return {

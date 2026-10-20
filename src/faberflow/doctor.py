@@ -488,6 +488,28 @@ def rule_max_iterations(ev: Evidence) -> Iterator[Finding]:
         )
 
 
+def rule_output_truncated(ev: Evidence) -> Iterator[Finding]:
+    truncated = [
+        e
+        for e in _by(ev, "llm_turn")
+        if e.record.get("finish_reason") == "length"
+    ]
+    for task_id, group in _group_by_task(truncated).items():
+        yield Finding(
+            rule="output-truncated",
+            severity="warning",
+            task_id=task_id,
+            title=(f"Model output hit the max_tokens limit ({len(group)}x)"),
+            evidence=_refs(group[-1:]),
+            remedy=(
+                "The model spent its output token budget before finishing "
+                "its turn (often in reasoning tokens). Raise "
+                "llm.default.max_tokens (or the agent's max_tokens) or retry "
+                "with narrower guidance."
+            ),
+        )
+
+
 def rule_contract_violation(ev: Evidence) -> Iterator[Finding]:
     groups = _group_by_task(_by(ev, "contract_violation"))
     for task_id, group in groups.items():
@@ -696,6 +718,7 @@ RULES: tuple[Rule, ...] = (
     rule_stuck_retries,
     rule_repeated_failure,
     rule_max_iterations,
+    rule_output_truncated,
     rule_contract_violation,
     rule_write_restricted,
     rule_provider_failure,

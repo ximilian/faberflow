@@ -93,3 +93,20 @@ def scaffold(
         report,
     )
     return report
+
+
+def refresh_prompts(paths: ProjectPaths) -> list[Path]:
+    """Update `.faberflow/prompts/*.md` that differ from packaged templates."""
+    if not paths.prompts_dir.is_dir():
+        return []
+    updated: list[Path] = []
+    for prompt in PROMPT_NAMES:
+        target = paths.prompts_dir / f"{prompt}.md"
+        expected = packaged_template(f"prompts/{prompt}.md")
+        if (
+            not target.is_file()
+            or target.read_text(encoding="utf-8") != expected
+        ):
+            target.write_text(expected, encoding="utf-8")
+            updated.append(target)
+    return updated

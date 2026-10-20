@@ -467,6 +467,9 @@ def test_install_only_touches_the_installed_faberflow(
         "faberflow.workshop.find_source_checkout",
         lambda: tmp_path / "faberflow-src",
     )
+    stale_prompt = project.prompts_dir / "phase_green.md"
+    stale_prompt.parent.mkdir(parents=True, exist_ok=True)
+    stale_prompt.write_text("stale prompt\n")
     client = FakeWorkshop(project.root, status="Ready")
     messages: list[str] = []
     install_into_sandbox(
@@ -480,6 +483,10 @@ def test_install_only_touches_the_installed_faberflow(
         f"faberflow {format_version()} is available in the sandbox" in m
         for m in messages
     )
+    assert any(
+        "refreshed prompt templates: phase_green.md" in m for m in messages
+    )
+    assert "write_whole_file" in stale_prompt.read_text()
 
 
 def test_state_slug_separates_same_named_projects(tmp_path: Path) -> None:

@@ -246,6 +246,91 @@ def test_duplicate_tool_calls_in_same_turn_are_deduplicated(
     assert not run.tool_errors
 
 
+def test_cross_turn_duplicate_read_file_is_deduplicated_until_edit(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "test_a.py").write_text("VALUE = 1\n")
+    model = ScriptedChatModel(
+        responses=[
+            _call("read_file", "r1", filepath="test_a.py"),
+            _call("read_file", "r2", filepath="test_a.py"),
+            _call(
+                "write_whole_file",
+                "w1",
+                filepath="test_a.py",
+                content="VALUE = 2\n",
+            ),
+            _call("read_file", "r3", filepath="test_a.py"),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_red",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_RED),
+        max_iterations=6,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path, writable=("test_a.py",)), AgentReport)
+    # r2 in turn 2 is short-circuited; r3 after w1 runs again.
+    executed = [f["call_id"] for e, f in events if e == "tool_call"]
+    assert executed == ["r1", "w1", "r3"]
+    third_turn_tools = [m for m in model.seen[2] if isinstance(m, ToolMessage)]
+    assert "Already read test_a.py in an earlier turn" in (
+        third_turn_tools[-1].content
+    )
+    assert not run.tool_errors
+
+
+def test_agent_nudges_once_on_length_truncation_then_exhausts(
+    tmp_path: Path, tool_config_for
+) -> None:
+    truncated = AIMessage(
+        content="", response_metadata={"finish_reason": "length"}
+    )
+    # First length truncation nudges the model; it recovers on the next turn.
+    model = ScriptedChatModel(
+        responses=[
+            truncated,
+            _call(
+                "write_whole_file",
+                "w1",
+                filepath="new.py",
+                content="A = 1\n",
+            ),
+            AIMessage(content="Implemented A."),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+    ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
+    assert run.outcome is RunOutcome.COMPLETED
+    assert run.files_edited == ["new.py"]
+    assert "output token limit" in model.seen[1][-1].content
+
+    # Repeated length truncation marks the run EXHAUSTED instead of COMPLETED.
+    model2 = ScriptedChatModel(
+        responses=[truncated, truncated],
+        structured=RuntimeError("no structured call expected"),
+    )
+    run2 = ToolCallingAgent(
+        model2,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+    ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
+    assert run2.outcome is RunOutcome.EXHAUSTED
+    assert "Stopped at the tool-call limit." in run2.summary
+
+
 def test_tool_calls_exceeding_per_turn_cap_are_rejected(
     tmp_path: Path, tool_config_for
 ) -> None:

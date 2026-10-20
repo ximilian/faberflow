@@ -17,7 +17,7 @@ from faberflow.graph import (
     build_graphs,
     thread_config,
 )
-from faberflow.graph.task_graph import EXHAUSTED_NOTE
+from faberflow.graph.task_graph import EXHAUSTED_NOTE, NO_GREEN_EDITS_NOTE
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
 from faberflow.persistence import open_checkpointer
 from faberflow.state import (
@@ -301,6 +301,31 @@ def test_exhausted_run_is_verified_and_its_failure_fed_back(
     assert final.green_retries == 1
     assert len(feedbacks) == 2
     assert feedbacks[1].startswith(EXHAUSTED_NOTE)
+
+
+def test_green_no_edits_prepends_explicit_note_to_feedback(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    original_green = fake_suite.phase_green
+    feedbacks: list[str] = []
+
+    def noop_once_green(task, contracts, file_cache, feedback, cfg, audit=None):
+        feedbacks.append(feedback)
+        if len(feedbacks) == 1:
+            fake_suite.calls.append(("phase_green", task.task_id))
+            return report("No files edited.")
+        return original_green(task, contracts, file_cache, feedback, cfg, audit)
+
+    fake_suite.phase_green = noop_once_green  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.green_retries == 1
+    assert len(feedbacks) == 2
+    assert feedbacks[1].startswith(NO_GREEN_EDITS_NOTE)
 
 
 def _state_of(graph, config) -> TDDTaskState:

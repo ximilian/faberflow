@@ -19,6 +19,7 @@ from faberflow import COMMIT_METADATA_FILE, __version__, format_version
 from faberflow.config import FaberflowConfig
 from faberflow.git import describe_revision
 from faberflow.paths import ProjectPaths
+from faberflow.scaffold import refresh_prompts
 
 Reporter = Callable[[str], None]
 WheelBuilder = Callable[[Path, Path], Path]
@@ -260,6 +261,9 @@ def install_faberflow(
         f"faberflow {format_version(version)} is available in the sandbox "
         f"({origin})"
     )
+    if refreshed := refresh_prompts(paths):
+        names = ", ".join(p.name for p in refreshed)
+        report(f"refreshed prompt templates: {names}")
 
 
 def bootstrap(

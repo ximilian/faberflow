@@ -304,6 +304,7 @@ def test_max_iterations_and_provider_failure(tmp_path: Path) -> None:
         tmp_path,
         events=_events(
             ("t1", {"event": "max_iterations", "limit": 25}),
+            ("t1", {"event": "llm_turn", "finish_reason": "length"}),
             (
                 "t1",
                 {
@@ -319,6 +320,7 @@ def test_max_iterations_and_provider_failure(tmp_path: Path) -> None:
     assert sorted(_rules(examine(ev))) == [
         "contract-violation",
         "max-iterations",
+        "output-truncated",
         "provider-failure",
     ]
 
