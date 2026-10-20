@@ -264,6 +264,7 @@ def test_tool_calls_exceeding_per_turn_cap_are_rejected(
                     }
                     for i in range(total)
                 ],
+                additional_kwargs={"tool_calls": ["raw"]},
             ),
             AIMessage(content="done"),
         ],
@@ -280,17 +281,19 @@ def test_tool_calls_exceeding_per_turn_cap_are_rejected(
     ).run("go", tool_config_for(tmp_path), AgentReport)
     executed = [f["call_id"] for e, f in events if e == "tool_call"]
     assert len(executed) == MAX_TOOL_CALLS_PER_TURN
-    assert len(run.tool_errors) == 3
-    assert all(
-        "too many tool calls in a single turn" in e for e in run.tool_errors
-    )
-    second_turn_tools = [m for m in model.seen[1] if isinstance(m, ToolMessage)]
-    assert [m.tool_call_id for m in second_turn_tools] == [
-        f"c{i}" for i in range(total)
+    assert len(run.tool_errors) == 1
+    assert "3 excess tool call(s) were dropped" in run.tool_errors[0]
+    ai_turns = [
+        m for m in model.seen[1] if isinstance(m, AIMessage) and m.tool_calls
     ]
-    assert all(
-        m.status == "error" for m in second_turn_tools[MAX_TOOL_CALLS_PER_TURN:]
-    )
+    assert len(ai_turns) == 1
+    assert "tool_calls" not in ai_turns[0].additional_kwargs
+    second_turn_tools = [m for m in model.seen[1] if isinstance(m, ToolMessage)]
+    expected_ids = [f"c{i}" for i in range(MAX_TOOL_CALLS_PER_TURN + 1)]
+    assert [c["id"] for c in ai_turns[0].tool_calls] == expected_ids
+    assert [m.tool_call_id for m in second_turn_tools] == expected_ids
+    assert second_turn_tools[-1].status == "error"
+    assert "3 excess tool call(s) were dropped" in second_turn_tools[-1].content
 
 
 def test_agent_stops_at_max_iterations_and_cleans_dangling_calls(

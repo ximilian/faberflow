@@ -521,7 +521,6 @@ class ToolCallingAgent:
             for iteration in range(self.max_iterations):
                 sent = self._context(messages, views)
                 reply = self._invoke(bound, sent, config)
-                messages.append(reply)
                 calls = reply.tool_calls if isinstance(reply, AIMessage) else []
                 meta = _reply_metadata(reply)
                 run_usage = run_usage + UsageTotals.from_usage(
@@ -547,28 +546,40 @@ class ToolCallingAgent:
                     },
                 )
                 if not calls:
+                    messages.append(reply)
                     break
                 seen_in_turn: set[tuple[str, str]] = set()
                 executed_in_turn = 0
-                for call in calls:
+                kept_calls: list[ToolCall] = []
+                turn_results: list[ToolMessage] = []
+                for idx, call in enumerate(calls):
                     key = _tool_call_key(call)
                     if key in seen_in_turn:
+                        kept_calls.append(call)
                         result = _synthetic_tool_message(
                             call,
                             f"[Duplicate tool call in the same turn: see the "
                             f"earlier {call['name']} output above]",
                             is_error=False,
                         )
+                        turn_results.append(result)
                     elif executed_in_turn >= MAX_TOOL_CALLS_PER_TURN:
+                        dropped = len(calls) - idx
+                        kept_calls.append(call)
                         result = _synthetic_tool_message(
                             call,
                             "ERROR: too many tool calls in a single turn "
-                            f"(max {MAX_TOOL_CALLS_PER_TURN}); continue in "
+                            f"(max {MAX_TOOL_CALLS_PER_TURN}); {dropped} "
+                            "excess tool call(s) were dropped; continue in "
                             "the next turn",
                             is_error=True,
                         )
+                        turn_results.append(result)
+                        tool_errors.append(str(result.content))
+                        break
                     else:
                         executed_in_turn += 1
+                        kept_calls.append(call)
                         result = self._execute(call, config)
                         self._track(call, result, views, config)
                         if result.status != "error":
@@ -576,9 +587,26 @@ class ToolCallingAgent:
                                 seen_in_turn.clear()
                             else:
                                 seen_in_turn.add(key)
-                    if result.status == "error":
-                        tool_errors.append(str(result.content))
-                    messages.append(result)
+                        if result.status == "error":
+                            tool_errors.append(str(result.content))
+                        turn_results.append(result)
+                if len(kept_calls) < len(calls) and isinstance(
+                    reply, AIMessage
+                ):
+                    extra = {
+                        k: v
+                        for k, v in reply.additional_kwargs.items()
+                        if k != "tool_calls"
+                    }
+                    reply = reply.model_copy(
+                        update={
+                            "tool_calls": kept_calls,
+                            "invalid_tool_calls": [],
+                            "additional_kwargs": extra,
+                        }
+                    )
+                messages.append(reply)
+                messages.extend(turn_results)
             else:
                 outcome = RunOutcome.EXHAUSTED
                 self.audit("max_iterations", {"limit": self.max_iterations})

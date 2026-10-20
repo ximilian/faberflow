@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 class OpenAICompatibleProvider(Provider):
     supported_params: ClassVar[frozenset[str]] = frozenset(
-        {"temperature", "seed"}
+        {"temperature", "seed", "max_tokens"}
     )
 
     def base_url(self) -> str | None:
@@ -41,6 +41,7 @@ class OpenAICompatibleProvider(Provider):
             extra_body=self.extra_body(),
             temperature=choice.temperature,
             seed=choice.seed,
+            max_completion_tokens=choice.max_tokens,
             timeout=self.llm.request_timeout_seconds,
             max_retries=3,
         )

@@ -225,3 +225,30 @@ def test_window_compacts_older_tool_outputs_before_dropping_turns() -> None:
         "b" * 400,
         "c" * 40,
     ]
+
+
+def test_window_drops_older_multi_tool_turn_that_partially_fits() -> None:
+    head = [SystemMessage("sys"), HumanMessage("task")]
+    big_calls = [
+        {"name": "read_file", "args": {"filepath": f"f{i}.py"}, "id": f"b{i}"}
+        for i in range(20)
+    ]
+    big_turn = [
+        AIMessage(content="", tool_calls=big_calls),
+        *[
+            ToolMessage(
+                content=f"[receipt b{i}]",
+                tool_call_id=f"b{i}",
+                name="read_file",
+                status="success",
+                additional_kwargs={RECEIPT_KEY: f"[receipt b{i}]"},
+            )
+            for i in range(20)
+        ],
+    ]
+    newest_turn = _tool_turn("new", "ok", "[rnew]")
+    history = [*big_turn, *newest_turn]
+    # Budget fits `newest_turn` plus a few trailing ToolMessages of `big_turn`,
+    # but not all of `big_turn`: `big_turn` must be evicted rather than kept.
+    windowed = window_messages(head, history, budget_tokens=50)
+    assert windowed == [*head, *newest_turn]

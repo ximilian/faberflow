@@ -18,7 +18,7 @@ Agent names: `business_analyst`, `software_architect`, `phase_red`, `phase_green
 `syntax_recovery`, `phase_refactor`, `reconciliation`, `technical_writer`. Model names are passed to
 the provider exactly as written (there are no aliases).
 
-| Provider | Credential (environment, first one set wins) | `temperature` / `seed` | `llm.options.<provider>` |
+| Provider | Credential (environment, first one set wins) | `temperature` / `seed` / `max_tokens` | `llm.options.<provider>` |
 | --- | --- | --- | --- |
 | `openai` | `OPENAI_API_KEY` | yes | `base_url` (any OpenAI-compatible endpoint) |
 | `openrouter` | `OPENROUTER_API_KEY` | yes | `require_parameters`, `data_collection` (`allow`/`deny`), `zdr`, `structured_method` |

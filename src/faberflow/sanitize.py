@@ -196,7 +196,14 @@ def sanitize_tool_history(
 def _chars(message: AnyMessage) -> int:
     size = len(str(message.content))
     if isinstance(message, AIMessage):
-        size += sum(len(str(c.get("args", ""))) for c in message.tool_calls)
+        size += sum(
+            len(c.get("name", ""))
+            + len(c.get("id") or "")
+            + len(str(c.get("args", "")))
+            for c in message.tool_calls
+        )
+    elif isinstance(message, ToolMessage):
+        size += len(message.name or "") + len(message.tool_call_id)
     return size
 
 
@@ -217,9 +224,9 @@ def window_messages(
     """`head` always, then the newest `history` that fits the token budget.
 
     Older tool payloads are collapsed to receipts only when needed to fit the
-    budget. The newest turn is always kept whole, and the cut is moved back so
-    ToolMessages are never orphaned from the AIMessage that issued their calls
-    (providers reject such histories).
+    budget. The newest turn is always kept whole, and older turns that only
+    partially fit are dropped so ToolMessages are never orphaned from the
+    AIMessage that issued their calls (providers reject such histories).
     """
     budget = budget_tokens * CHARS_PER_TOKEN
     items = list(history)
@@ -240,6 +247,8 @@ def window_messages(
             break
         used += size
         start -= 1
-    while 0 < start < len(items) and isinstance(items[start], ToolMessage):
-        start -= 1
+    if start > current_turn:
+        start = current_turn
+    while 0 < start < current_turn and isinstance(items[start], ToolMessage):
+        start += 1
     return [*head, *items[start:]]

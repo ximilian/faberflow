@@ -109,11 +109,12 @@ class ModelChoice(BaseModel):
     # None keeps the provider's own default.
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     seed: int | None = None
+    max_tokens: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _params_supported(self) -> ModelChoice:
         supported = provider_class(self.provider).supported_params
-        for param in ("temperature", "seed"):
+        for param in ("temperature", "seed", "max_tokens"):
             if getattr(self, param) is not None and param not in supported:
                 raise ValueError(
                     f"provider {self.provider!r} does not support {param}"
@@ -126,6 +127,7 @@ class AgentOverride(_Strict):
     model: str | None = Field(default=None, min_length=1)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     seed: int | None = None
+    max_tokens: int | None = Field(default=None, ge=1)
 
 
 def _default_choice() -> ModelChoice:

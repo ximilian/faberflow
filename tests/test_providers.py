@@ -39,6 +39,7 @@ def test_openrouter_provider_configures_gateway(
                 "provider": "openrouter",
                 "model": "anthropic/claude-sonnet-4.5",
                 "seed": 2,
+                "max_tokens": 16384,
             },
             "options": {
                 "openrouter": {
@@ -60,6 +61,7 @@ def test_openrouter_provider_configures_gateway(
         "provider": {"require_parameters": True, "data_collection": "deny"},
     }
     assert llm.seed == 2
+    assert llm.max_tokens == 16384
     assert engine.structured_method == "function_calling"
 
 

@@ -16,6 +16,7 @@ llm:
     model: gpt-4.1                   # provider-native model name, passed verbatim
     temperature: 0.0                 # omit for the provider default (not supported by copilot)
     seed: 7                          # omit for the provider default (not supported by copilot)
+    max_tokens: null                 # optional output token cap per call (not supported by copilot)
   agents: {}                         # per-agent overrides, see `faberflow help providers`
   options: {}                        # non-secret per-provider options, see `faberflow help providers`
   show_usage: true                   # show LLM token and cost totals in live progress, gates and status

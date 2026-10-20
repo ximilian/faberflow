@@ -115,6 +115,7 @@ def test_llm_default_and_per_agent_resolution() -> None:
             "model": "anthropic/claude-sonnet-4.5",
             "temperature": 0.2,
             "seed": 5,
+            "max_tokens": 16384,
         },
         agents={
             # Same provider: unset fields are inherited from the default.
@@ -127,10 +128,16 @@ def test_llm_default_and_per_agent_resolution() -> None:
     assert default == llm.default
     green = llm.for_agent(AgentName.PHASE_GREEN)
     assert (green.provider, green.model) == ("openrouter", "openai/gpt-5")
-    assert (green.temperature, green.seed) == (0.2, 5)
+    assert (green.temperature, green.seed, green.max_tokens) == (0.2, 5, 16384)
     architect = llm.for_agent(AgentName.SOFTWARE_ARCHITECT)
-    assert (architect.provider, architect.temperature, architect.seed) == (
+    assert (
+        architect.provider,
+        architect.temperature,
+        architect.seed,
+        architect.max_tokens,
+    ) == (
         "copilot",
+        None,
         None,
         None,
     )
@@ -147,6 +154,16 @@ def test_llm_default_and_per_agent_resolution() -> None:
         (
             {"default": {"provider": "copilot", "model": "m", "seed": 1}},
             "does not support seed",
+        ),
+        (
+            {
+                "default": {
+                    "provider": "copilot",
+                    "model": "m",
+                    "max_tokens": 4096,
+                }
+            },
+            "does not support max_tokens",
         ),
         (
             {
@@ -168,6 +185,7 @@ def test_llm_default_and_per_agent_resolution() -> None:
     ids=[
         "provider-without-model",
         "default-unsupported-param",
+        "default-unsupported-max-tokens",
         "override-unsupported-param",
         "unknown-provider",
         "unknown-agent",
