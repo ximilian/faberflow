@@ -97,6 +97,29 @@ def green_policy(task: TechnicalTask, role: str) -> AccessPolicy:
     return AccessPolicy.for_paths(role, task.mutates_modules)
 
 
+def cache_test_files(worktree: Path, test_files: list[str]) -> dict[str, str]:
+    """Read the red-phase tests for PhaseGreen, marking any capped file.
+
+    The marker matters: a silently truncated test file leaves the agent
+    unable to see the assertion it is asked to satisfy.
+    """
+    cache: dict[str, str] = {}
+    for rel in test_files:
+        path = worktree / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if len(text) > MAX_CACHED_FILE_CHARS:
+            text = (
+                text[:MAX_CACHED_FILE_CHARS]
+                + f"\n[... {rel} truncated by faberflow at "
+                f"{MAX_CACHED_FILE_CHARS} characters; read the rest with "
+                "read_file ...]"
+            )
+        cache[rel] = text
+    return cache
+
+
 def _blocked(reason: str) -> dict[str, Any]:
     return {
         "route": HUMAN_BLOCKER_GATE,
@@ -344,13 +367,7 @@ def build_task_graph(
                 ),
                 paths=changed,
             )
-            cache = {
-                rel: (worktree / rel).read_text(encoding="utf-8")[
-                    :MAX_CACHED_FILE_CHARS
-                ]
-                for rel in state.task.test_files
-                if (worktree / rel).is_file()
-            }
+            cache = cache_test_files(worktree, state.task.test_files)
             return {
                 "route": "phase_green",
                 "phase": TDDPhase.GREEN,

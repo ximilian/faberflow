@@ -23,8 +23,6 @@ from faberflow.state import (
 )
 from faberflow.tools import Role, tools_for
 
-MAX_CACHED_FILE_CHARS = 12_000
-
 
 def _contract_lines(contract: ModuleContract) -> list[str]:
     lines = [f"- `{contract.module_path}`"]
@@ -284,9 +282,11 @@ class LLMAgentSuite:
     ) -> AgentRun:
         instruction = task_brief(task, contracts)
         for path, content in file_cache.items():
-            instruction += (
-                f"\n\n### `{path}`\n```\n{content[:MAX_CACHED_FILE_CHARS]}\n```"
-            )
+            # The cache is already capped by the graph; injecting it verbatim
+            # keeps every failing test visible to the agent. A second, smaller
+            # cap here silently hid tests past it while the failure message
+            # still named them.
+            instruction += f"\n\n### `{path}`\n```\n{content}\n```"
         if feedback:
             instruction += (
                 f"\n\n## Latest test failure (filtered)\n```\n{feedback}\n```"

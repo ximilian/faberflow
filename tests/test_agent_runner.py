@@ -581,6 +581,38 @@ def test_task_brief_contains_contract_and_locks() -> None:
     assert "`add`" in brief and "`mul`" not in brief
 
 
+def test_phase_green_injects_the_whole_cached_test_file(
+    project: ProjectPaths, tool_config_for
+) -> None:
+    """A test past the old 12k cap must still reach the agent verbatim."""
+    from faberflow.agents import LLMAgentSuite
+    from faberflow.config import LimitsConfig, LLMConfig
+    from faberflow.providers.langchain_engine import LangChainEngine
+
+    task = add_task("t-add", "add")
+    # The failing assertion sits well past the removed 12_000-char cap.
+    padding = "\n".join(f"# filler {n}" for n in range(1_200))
+    content = f"{padding}\n\ndef test_late():\n    assert add(2, 3) == 5\n"
+    assert len(content) > 12_000
+    model = ScriptedChatModel(responses=[AIMessage(content="done")])
+    suite = LLMAgentSuite(
+        _Engines(LangChainEngine(model)),
+        PromptLibrary(project),
+        LLMConfig(),
+        LimitsConfig(),
+    )
+    suite.phase_green(
+        task,
+        [],
+        {"tests/test_add.py": content},
+        "assert 0 == 5",
+        tool_config_for(project.root),
+    )
+    sent = model.seen[-1][1].content
+    assert "def test_late():" in sent
+    assert "assert add(2, 3) == 5" in sent
+
+
 def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
     from faberflow.agents import LLMAgentSuite
     from faberflow.config import LimitsConfig, LLMConfig
