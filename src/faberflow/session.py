@@ -28,7 +28,13 @@ from faberflow.paths import (
     task_thread_id,
 )
 from faberflow.persistence import list_thread_ids
-from faberflow.roadmap import FeatureProgress, Roadmap, feature_progress
+from faberflow.roadmap import (
+    FeatureProgress,
+    Roadmap,
+    RoadmapError,
+    feature_progress,
+    load_roadmap,
+)
 from faberflow.state import (
     HumanDecision,
     MasterPhase,
@@ -252,6 +258,39 @@ def roadmap_progress(
             rt.paths.root, commit, rt.config.git.base_branch
         ),
     )
+
+
+def is_roadmap_session(paths: ProjectPaths, session_id: str) -> bool:
+    """Whether `session_id` belongs to a roadmap milestone."""
+    if paths.roadmap_file.is_file():
+        try:
+            roadmap = load_roadmap(paths.roadmap_file)
+        except RoadmapError:
+            pass
+        else:
+            if any(
+                roadmap.session_id(f) == session_id for f in roadmap.features
+            ):
+                return True
+    master_log = paths.session_logs(session_id) / "master.jsonl"
+    if master_log.is_file():
+        try:
+            text = master_log.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        if '"roadmap_feature_start"' in text:
+            return True
+    return False
+
+
+def run_command_for(paths: ProjectPaths, session_id: str | None = None) -> str:
+    """Return `faberflow roadmap run` or `faberflow run` for `session_id`."""
+    is_roadmap = (
+        is_roadmap_session(paths, session_id)
+        if session_id is not None
+        else paths.roadmap_file.is_file()
+    )
+    return "faberflow roadmap run" if is_roadmap else "faberflow run"
 
 
 # ----------------------------------------------------------------- gc

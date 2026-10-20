@@ -85,9 +85,17 @@ def test_reset_cli_erases_state_and_reports_when_done(
 
     result = runner.invoke(app, ["reset", "--yes"])
     assert result.exit_code == 0, result.output
-    assert "fresh" in result.output
+    assert "The next `faberflow run` starts fresh." in result.output
     assert not project.worktrees_dir.exists()
     assert "faberflow/s1/tasks/t1" not in _branches(project)
+
+    _seed_session(project)
+    project.roadmap_file.write_text("milestone_id: m\n")
+    with_roadmap = runner.invoke(app, ["reset", "--yes"])
+    assert with_roadmap.exit_code == 0, with_roadmap.output
+    assert (
+        "The next `faberflow roadmap run` starts fresh." in with_roadmap.output
+    )
 
     again = runner.invoke(app, ["reset", "--yes"])
     assert again.exit_code == 0, again.output

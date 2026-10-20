@@ -29,6 +29,7 @@ from faberflow.session import (
     SessionError,
     find_orphans,
     find_stale,
+    is_roadmap_session,
     master_snapshot,
 )
 from faberflow.state import (
@@ -736,6 +737,21 @@ def examine(ev: Evidence, task: str | None = None) -> list[Finding]:
     findings = [f for rule in RULES for f in rule(ev)]
     if task is not None:
         findings = [f for f in findings if f.task_id == task]
+    if is_roadmap_session(ev.paths, ev.session_id) or any(
+        e.name == "roadmap_feature_start" for e in ev.events
+    ):
+        findings = [
+            f.model_copy(
+                update={
+                    "command": f.command.replace(
+                        "faberflow run", "faberflow roadmap run", 1
+                    )
+                }
+            )
+            if f.command and f.command.startswith("faberflow run")
+            else f
+            for f in findings
+        ]
     return sorted(
         findings,
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.task_id or "", f.rule),

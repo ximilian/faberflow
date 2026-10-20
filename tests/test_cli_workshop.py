@@ -615,7 +615,17 @@ def test_status_gc_and_reset_commands(
 
     result = runner.invoke(app, ["reset-worktree", "t-mul", "--yes"])
     assert result.exit_code == 0, result.output
+    assert "Run faberflow run to re-dispatch it." in result.output
     assert not project.task_worktree("cli-s", "t-mul").exists()
+
+    (project.session_logs("cli-s") / "master.jsonl").write_text(
+        '{"event": "roadmap_feature_start"}\n'
+    )
+    roadmap_reset = runner.invoke(app, ["reset-worktree", "t-mul", "--yes"])
+    assert roadmap_reset.exit_code == 0, roadmap_reset.output
+    assert (
+        "Run faberflow roadmap run to re-dispatch it." in roadmap_reset.output
+    )
 
 
 class _Answer:

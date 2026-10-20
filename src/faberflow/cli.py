@@ -95,6 +95,7 @@ from faberflow.session import (
     reset_task_worktree,
     resume_task,
     roadmap_progress,
+    run_command_for,
     session_reset_plan,
     start_master,
 )
@@ -747,7 +748,11 @@ def run(
                 if resume:
                     raise SessionError(f"session {session_id!r} does not exist")
                 _start_new_session(graphs, session_id, objective)
-            _drive(graphs, session_id)
+            _drive(
+                graphs,
+                session_id,
+                run_cmd=run_command_for(paths, session_id),
+            )
 
 
 def _print_tasks(graphs: Graphs, state: MasterState) -> None:
@@ -1108,9 +1113,9 @@ def reset_worktree(
             saver,
         ):
             reset_task_worktree(rt, graphs, saver, session_id, task_id)
+        run_cmd = run_command_for(paths, session_id)
         console.print(
-            f"Task {task_id} reset. "
-            "Run [bold]faberflow run[/] to re-dispatch it."
+            f"Task {task_id} reset. Run [bold]{run_cmd}[/] to re-dispatch it."
         )
 
 
@@ -1202,9 +1207,8 @@ def _reset_all_sessions(
             console.print("Aborted.")
             return
         reset_project(paths, plan)
-    console.print(
-        "Faberflow state erased. The next `faberflow run` starts fresh."
-    )
+    run_cmd = run_command_for(paths)
+    console.print(f"Faberflow state erased. The next `{run_cmd}` starts fresh.")
 
 
 @app.command(

@@ -500,6 +500,9 @@ def test_cli_roadmap_run_resume_unblocks_the_active_feature(
         "Use faberflow roadmap run --resume to unblock them"
         in task_blocked.output
     )
+    doc = cli.invoke(app, ["doctor", "-o", "-"])
+    assert doc.exit_code == 0, doc.output
+    assert "faberflow roadmap run --resume" in doc.output
 
     fake_suite.green_failures["t-add"] = 0
     _scripted_questionary(
