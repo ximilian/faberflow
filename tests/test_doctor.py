@@ -432,6 +432,33 @@ def test_max_iterations_and_provider_failure(tmp_path: Path) -> None:
     ]
 
 
+def test_max_iterations_offers_resume_only_for_unfinished_tasks(
+    tmp_path: Path,
+) -> None:
+    event = ("t1", {"event": "max_iterations", "limit": 25})
+    blocked = _evidence(
+        tmp_path,
+        master=_master(t1=TaskRecord(task_id="t1", status=TaskStatus.BLOCKED)),
+        events=_events(event),
+    )
+    done = _evidence(
+        tmp_path,
+        master=_master(
+            t1=TaskRecord(task_id="t1", status=TaskStatus.COMPLETED)
+        ),
+        events=_events(event),
+    )
+    master_level = _evidence(tmp_path, events=_events((None, event[1])))
+
+    (resumable,) = examine(blocked)
+    (finished,) = examine(done)
+    (unowned,) = examine(master_level)
+
+    assert resumable.command == "faberflow run --resume"
+    assert finished.command is None
+    assert unowned.command is None
+
+
 def test_master_findings(tmp_path: Path) -> None:
     master = MasterState(
         session_id="s1",

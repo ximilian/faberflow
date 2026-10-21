@@ -519,6 +519,17 @@ def rule_repeated_failure(ev: Evidence) -> Iterator[Finding]:
             )
 
 
+def _resumable(ev: Evidence, task_id: str | None) -> bool:
+    """Whether `task_id` still has work a `--resume` could pick up."""
+    if task_id is None:
+        return False
+    record = ev.master.tasks.get(task_id) if ev.master else None
+    if record is not None:
+        return record.status is not TaskStatus.COMPLETED
+    state = ev.tasks.get(task_id)
+    return state is not None and state.status is not TaskStatus.COMPLETED
+
+
 def rule_max_iterations(ev: Evidence) -> Iterator[Finding]:
     for task_id, group in _group_by_task(_by(ev, "max_iterations")).items():
         yield Finding(
@@ -533,6 +544,12 @@ def rule_max_iterations(ev: Evidence) -> Iterator[Finding]:
                 "or retry with narrower guidance; loops often re-read the "
                 "same files."
             ),
+            # Nothing to resume once the task finished; a master-level event
+            # has no task thread to unblock either.
+            command=(
+                "faberflow run --resume" if _resumable(ev, task_id) else None
+            ),
+            worktree=_worktree(ev, task_id),
         )
 
 
