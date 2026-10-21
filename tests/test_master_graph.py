@@ -885,6 +885,11 @@ def test_trail_ties_events_to_checkpoints_commits_and_decisions(
         e for e in _of(task, "node_end") if e["node"] == "verify_red"
     )
     assert red["head"] and red["head"] != red_end["head"]  # red commit made
+    # Attempt counters travel with node_start so the live view can show them.
+    # The fixture lowers the green ceiling to 2, so the emitted limit follows.
+    assert red["retries"]["green"] == [0, 2]
+    assert red["retries"]["red"] == [0, 3]
+    assert "plan" not in red["retries"]
     assert red_end["update"]["route"] == "phase_green"
     run = next(e for e in _of(task, "test_run") if e["source"] == "verify_red")
     assert "tests/test_add.py" in run["raw_output"]

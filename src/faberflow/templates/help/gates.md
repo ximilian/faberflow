@@ -24,8 +24,10 @@ three invalid plans the gate offers `retry` (with guidance) or `abort`.
 ## 2. Blocked tasks (TDD runs unattended until then)
 
 Each task goes red, green, refactor in its own worktree
-(`.faberflow/worktrees/<session>/<task>`). Watch it with `faberflow status`. When the table shows
-blocked tasks, `faberflow run --resume` lists them:
+(`.faberflow/worktrees/<session>/<task>`). Watch it with `faberflow status`. The live progress line
+shows the attempts already spent against their ceilings (`↻ g2/5 · s1/3`), so a task approaching a
+limit is visible before it blocks. When the table shows blocked tasks, `faberflow run --resume`
+lists them:
 
 | Blocker | What to do |
 | --- | --- |

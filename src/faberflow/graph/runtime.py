@@ -33,6 +33,9 @@ from faberflow.tools import (
 from faberflow.worktree import WorktreeManager
 
 RECURSION_LIMIT = 1000
+# Invalid plans tolerated before the approval gate offers retry/abort. Lives
+# here because both the master graph and the progress display need it.
+MAX_PLAN_ATTEMPTS = 3
 
 
 class HaltRegistry:
@@ -183,6 +186,30 @@ def _update_fields(update: Any) -> dict[str, Any]:
     return {"route": update.get("route", ""), "update": update}
 
 
+def _retry_fields(rt: Runtime, state: Any) -> dict[str, list[int]]:
+    """Attempt counters and their ceilings, read from the node's input state.
+
+    Emitted on `node_start`, so a counter means "attempts spent before this
+    node". The full mapping is always sent, zeros included, so a counter that
+    reset (e.g. `syntax_retries` after a clean parse) replaces a stale value
+    instead of leaving it on screen. The renderer hides the zeros.
+    """
+    limits = rt.limits
+    pairs = {
+        "red": ("red_retries", limits.max_red_retries),
+        "green": ("green_retries", limits.max_green_retries),
+        "syntax": ("syntax_retries", limits.max_syntax_retries),
+        "plan": ("plan_attempts", MAX_PLAN_ATTEMPTS),
+        "reconcile": ("reconcile_retries", limits.max_reconcile_retries),
+    }
+    fields: dict[str, list[int]] = {}
+    for name, (attribute, ceiling) in pairs.items():
+        used = getattr(state, attribute, None)
+        if isinstance(used, int) and not isinstance(used, bool):
+            fields[name] = [used, ceiling]
+    return fields
+
+
 def _logged[S: BaseModel](
     rt: Runtime,
     name: str,
@@ -202,6 +229,7 @@ def _logged[S: BaseModel](
         emit(
             "node_start",
             activity=node_activity,
+            retries=_retry_fields(rt, state),
             head=_head(where),
             **context,
         )

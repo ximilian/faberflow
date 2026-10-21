@@ -20,6 +20,43 @@ from faberflow.audit import Activity, ActivitySink, UsageTotals
 
 _USAGE_EVENTS = frozenset({"llm_turn", "llm_usage", "structured_output"})
 
+# Display order and short label of each attempt counter. Task threads only
+# carry the first three, the master thread only the last two.
+_RETRY_LABELS = (
+    ("red", "r"),
+    ("green", "g"),
+    ("syntax", "s"),
+    ("plan", "plan"),
+    ("reconcile", "reconcile"),
+)
+
+
+def _coerce_retries(value: Any) -> dict[str, tuple[int, int]]:
+    """Parse `{name: [used, limit]}` from an audit event, dropping junk."""
+    if not isinstance(value, Mapping):
+        return {}
+    parsed: dict[str, tuple[int, int]] = {}
+    for name, pair in value.items():
+        if not isinstance(pair, list | tuple) or len(pair) != 2:
+            continue
+        used, limit = pair
+        if isinstance(used, bool) or isinstance(limit, bool):
+            continue
+        if not isinstance(used, int) or not isinstance(limit, int):
+            continue
+        parsed[str(name)] = (used, limit)
+    return parsed
+
+
+def format_retries(retries: Mapping[str, tuple[int, int]]) -> str:
+    """Compact `↻ g2/5 · s1/3` suffix; empty when no counter has been spent."""
+    parts = [
+        f"{label}{retries[name][0]}/{retries[name][1]}"
+        for name, label in _RETRY_LABELS
+        if name in retries and retries[name][0] > 0
+    ]
+    return f"↻ {' · '.join(parts)}" if parts else ""
+
 
 def format_node(node: str) -> str:
     """Format a graph node name with Rich color markup."""
@@ -50,6 +87,8 @@ class _ActiveLine:
     node: str
     activity: Activity
     usage: UsageTotals = field(default_factory=UsageTotals)
+    # Attempt counters as (used, limit), replaced wholesale on every node_start.
+    retries: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     @classmethod
     def from_fields(
@@ -64,6 +103,7 @@ class _ActiveLine:
                 description=act.description or f"Running {node}",
                 detail=act.detail,
             ),
+            retries=_coerce_retries(fields.get("retries")),
         )
 
     def update(self, fields: dict[str, Any]) -> bool:
@@ -91,6 +131,9 @@ class _ActiveLine:
         head = f"{prefix}{emoji} {node} [dim]—[/] {desc}"
         if self.activity.detail:
             head = f"{head} [dim]·[/] {escape(self.activity.detail)}"
+        retries = format_retries(self.retries)
+        if retries:
+            head = f"{head} [dim]{escape(retries)}[/]"
         if show_usage and not self.usage.empty:
             usage_str = escape(self.usage.format_compact())
             head = f"{head} [dim]({usage_str})[/]"

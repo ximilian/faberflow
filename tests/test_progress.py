@@ -14,6 +14,7 @@ from faberflow.progress import (
     ActivityTracker,
     LiveActivity,
     format_node,
+    format_retries,
     format_task,
 )
 from faberflow.prompts import PromptLibrary
@@ -283,6 +284,82 @@ def test_activity_tracker_parallel_tasks() -> None:
     # task_settled clears remaining task
     tracker.handle_event(None, "task_settled", {"task_id": "t-mul"})
     assert tracker.lines() == []
+
+
+def test_format_retries_hides_unspent_counters() -> None:
+    assert format_retries({}) == ""
+    assert format_retries({"green": (0, 5), "syntax": (0, 3)}) == ""
+    assert format_retries({"green": (2, 5)}) == "↻ g2/5"
+    # Fixed order, independent of dict insertion order.
+    assert (
+        format_retries(
+            {"syntax": (1, 3), "green": (2, 5), "red": (1, 3), "plan": (0, 3)}
+        )
+        == "↻ r1/3 · g2/5 · s1/3"
+    )
+    assert format_retries({"plan": (2, 3)}) == "↻ plan2/3"
+    assert format_retries({"reconcile": (1, 3)}) == "↻ reconcile1/3"
+
+
+def test_activity_tracker_renders_retries_and_keeps_them_across_events() -> (
+    None
+):
+    tracker = ActivityTracker("Running...")
+    tracker.handle_event(
+        "t-add",
+        "node_start",
+        {
+            "node": "phase_green",
+            "activity": Activity("🟢", "Implementing solution"),
+            "retries": {"red": [1, 3], "green": [2, 5], "syntax": [0, 3]},
+        },
+    )
+    line = tracker.lines()[0]
+    assert "↻ r1/3 · g2/5" in line
+    assert "s0/3" not in line
+
+    # Agent activity must not wipe the counters: they live outside `detail`.
+    tracker.handle_event(
+        "t-add", "tool_start", {"activity": Activity(detail="📝 Writing a.py")}
+    )
+    line = tracker.lines()[0]
+    assert "📝 Writing a.py" in line
+    assert "↻ r1/3 · g2/5" in line
+
+    # A later node_start replaces them wholesale, so a reset counter disappears.
+    tracker.handle_event(
+        "t-add",
+        "node_start",
+        {
+            "node": "verify_green",
+            "activity": Activity("🧪", "Verifying green phase tests"),
+            "retries": {"red": [1, 3], "green": [2, 5], "syntax": [0, 3]},
+        },
+    )
+    tracker.handle_event(
+        "t-add",
+        "node_start",
+        {
+            "node": "phase_refactor",
+            "activity": Activity("✨", "Refactoring implementation"),
+            "retries": {"red": [0, 3], "green": [0, 5], "syntax": [0, 3]},
+        },
+    )
+    assert "↻" not in tracker.lines()[0]
+
+
+def test_activity_tracker_renders_master_plan_attempts() -> None:
+    tracker = ActivityTracker("Planning...")
+    tracker.handle_event(
+        None,
+        "node_start",
+        {
+            "node": "software_architect",
+            "activity": Activity("🏛️", "Designing architecture & task plan"),
+            "retries": {"plan": [2, 3]},
+        },
+    )
+    assert "↻ plan2/3" in tracker.lines()[0]
 
 
 def test_live_activity_binds_and_restores_runtime_sink(

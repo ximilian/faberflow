@@ -20,6 +20,7 @@ from faberflow.agents import StructuredOutputError
 from faberflow.audit import Activity, AuditHook
 from faberflow.contracts import apply_contracts, interface_violations
 from faberflow.graph.runtime import (
+    MAX_PLAN_ATTEMPTS,
     Runtime,
     agent_audit_hook,
     logged_master_node,
@@ -74,7 +75,6 @@ GATE_DECISION_FIELD = {
 }
 _ACTIVE = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.BLOCKED)
 ENVIRONMENT_RECOVERIES = (RecoveryKind.INFRA, RecoveryKind.HALTED)
-MAX_PLAN_ATTEMPTS = 3
 
 
 def environment_blocked(records: dict[str, TaskRecord]) -> bool:
