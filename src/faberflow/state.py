@@ -441,6 +441,7 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     ProjectContext,
     TestResult,
     SyntaxIssue,
+    TestDefect,
     HumanDecision,
     TaskRecord,
     MergeConflict,

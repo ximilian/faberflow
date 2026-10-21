@@ -5,9 +5,11 @@ import json
 import subprocess
 import sys
 import threading
+from enum import StrEnum
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel
 
 from faberflow import operations
 from faberflow.audit import INVOCATION, AuditLog
@@ -20,7 +22,7 @@ from faberflow.persistence import (
     open_checkpointer,
     project_lock,
 )
-from faberflow.state import SyntaxIssue
+from faberflow.state import ENUM_TYPES, STATE_TYPES, SyntaxIssue, TestDefect
 
 MOUNTINFO = """\
 22 1 0:20 / / rw,relatime - ext4 /dev/sda1 rw
@@ -330,6 +332,52 @@ def test_operation_events_trace_every_outcome(git_repo: Path) -> None:
     assert failed["operation"] == OP and failed["attempt"] == 1
     assert "TimeoutError: provider timed out" in failed["traceback"]
     assert events[4][1]["result"] == {"summary": "done"}
+
+
+def test_checkpoint_serde_round_trips_a_reported_test_defect(
+    tmp_path: Path,
+) -> None:
+    """A blocked task's diagnosis must survive the checkpoint unchanged.
+
+    LangGraph stores each node write per channel, so `{"test_defect": ...}`
+    is serialized as a bare `TestDefect`. Without an allow-list entry it comes
+    back as a plain dict and the diagnosis is lost.
+    """
+    defect = TestDefect(
+        test_id="tests/test_mod.py::test_capacity",
+        expected="130",
+        actual="50",
+        why="the done issue's overrun is not counted",
+    )
+    with open_checkpointer(tmp_path / "state.db") as saver:
+        restored = saver.serde.loads_typed(saver.serde.dumps_typed(defect))
+
+    assert isinstance(restored, TestDefect)
+    assert restored == defect
+
+
+def test_every_state_model_and_enum_is_in_the_serde_allow_list() -> None:
+    """Guard the allow-list against the next model added to `state.py`."""
+    import faberflow.state as state_module
+
+    models = {
+        obj
+        for obj in vars(state_module).values()
+        if isinstance(obj, type)
+        and issubclass(obj, BaseModel)
+        and obj.__module__ == state_module.__name__
+        and not obj.__name__.startswith("_")
+    }
+    enums = {
+        obj
+        for obj in vars(state_module).values()
+        if isinstance(obj, type)
+        and issubclass(obj, StrEnum)
+        and obj.__module__ == state_module.__name__
+    }
+
+    assert models - set(STATE_TYPES) == set()
+    assert enums - set(ENUM_TYPES) == set()
 
 
 def test_records_are_models_aware_and_carry_the_invocation(
