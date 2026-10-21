@@ -36,6 +36,9 @@ blocked tasks, `faberflow run --resume` lists them:
 | Completed dependency branches cannot merge | In the dependant task worktree, run `git merge <dependency-branch>`, resolve the conflict and commit it. Then `resume` re-runs dependency setup; `abort` ends the task. No agent has run for this task yet. |
 | Agent run interrupted (timeout, crash) | Inspect the edits it left; `retry` authorizes exactly one new attempt |
 
+When a run stops with blocked tasks, `faberflow doctor -s <session>` reads the logs and state and
+reports likely causes with a fix for each (read-only, no LLM).
+
 A task whose `depends_on` tasks have not completed stays pending. If a dependency fails or is aborted,
 its dependants never start and the session aborts at reconciliation.
 

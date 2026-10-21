@@ -485,8 +485,13 @@ def _ask_gate(
     return None
 
 
+def _doctor_hint(session_id: str) -> str:
+    """Point at the read-only diagnosis command for a paused session."""
+    return f"[bold]faberflow doctor -s {escape(session_id)}[/]"
+
+
 def _report_environment_block(
-    state: MasterState, run_cmd: str = "faberflow run"
+    state: MasterState, session_id: str, run_cmd: str = "faberflow run"
 ) -> None:
     infra = {
         task_id: record.error
@@ -505,7 +510,11 @@ def _report_environment_block(
         body += (
             f"\n\nStopped before calling an agent: {escape(', '.join(halted))}"
         )
-    body += f"\n\nAfter fixing it, run [bold]{run_cmd} --resume[/]."
+    body += (
+        f"\n\nAfter fixing it, run [bold]{run_cmd} --resume[/].\n"
+        f"For a diagnosis with suggested fixes, run "
+        f"{_doctor_hint(session_id)}."
+    )
     console.print(
         Panel(body.strip(), title="Tests cannot run", border_style="red")
     )
@@ -576,13 +585,14 @@ def _drive(
             if synced:
                 _print_tasks(graphs, state)
                 if environment_blocked(state.tasks):
-                    _report_environment_block(state, run_cmd)
+                    _report_environment_block(state, session_id, run_cmd)
                     raise typer.Exit(1)
                 console.print(
                     "Some tasks are blocked. "
                     f"Use [bold]{run_cmd} --resume[/] to unblock them, or "
                     "[bold]faberflow reset-worktree <task_id>[/] to restart "
-                    "one from scratch."
+                    "one from scratch. For a diagnosis with suggested fixes, "
+                    f"run {_doctor_hint(session_id)}."
                 )
                 return
             synced = True
@@ -614,9 +624,14 @@ def _resume_one(
     except (
         Exception
     ) as exc:  # child thread keeps its checkpoint; let user retry
+        session_id = choice.thread_id.split(":task:", 1)[0]
         console.print(
             f"[red]task {choice.task_id} failed again:[/] "
             f"{type(exc).__name__}: {exc}"
+        )
+        console.print(
+            f"For a diagnosis with suggested fixes, run "
+            f"{_doctor_hint(session_id)}."
         )
         return
     status = (snapshot.values or {}).get("status", "")

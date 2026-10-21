@@ -698,6 +698,7 @@ def test_run_command_end_to_end(
     )
     assert result.exit_code == 0, result.output
     assert "faberflow run --resume" in result.output
+    assert "faberflow doctor -s cli-run" in result.output
     assert project.read_current_session() == "cli-run"
 
     fake_suite.green_failures["t-mul"] = 0
@@ -790,6 +791,7 @@ def test_task_infra_pause_offers_only_reverification(
     assert result.exit_code == 1, result.output
     assert "Tests cannot run" in result.output
     assert "faberflow run --resume" in result.output
+    assert "faberflow doctor -s cli-infra" in result.output
     result = runner.invoke(app, ["run", "--resume"])
     assert result.exit_code == 0, result.output
     assert "Session cli-infra finished" in result.output
@@ -869,10 +871,11 @@ def test_environment_block_report_survives_markup_in_errors(
             ),
         }
     )
-    cli._report_environment_block(state)
+    cli._report_environment_block(state, "cli-markup")
     output = sink.getvalue()
     assert "[/oops] [notice] pytest is missing" in output
     assert "t-mul" in output
+    assert "faberflow doctor -s cli-markup" in output
 
 
 def test_plan_view_shows_module_metadata_literally(
