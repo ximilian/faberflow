@@ -11,6 +11,9 @@ The tests are validated with a two-pass protocol:
 
 Rules:
 - Import only symbols that exist in the stubbed interfaces.
+- Import every symbol the tests reference, including ones used only in annotations, `typing.get_type_hints`
+  assertions or `isinstance` checks. A single undefined name rejects the whole attempt and hides every
+  other failure in the run, so a missing import costs a full retry.
 - Cover every acceptance criterion with at least one focused test.
 - Do not modify any other file: only the declared test files are writable, and any other change
   is reverted before the tests run.

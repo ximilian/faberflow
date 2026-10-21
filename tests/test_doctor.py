@@ -250,6 +250,19 @@ def test_test_limits_name_the_config_key(
     assert "language." in finding.remedy
 
 
+def test_undefined_name_outcome_names_the_missing_import(
+    tmp_path: Path,
+) -> None:
+    ev = _evidence(
+        tmp_path, events=_events((None, _test_run("undefined_name")))
+    )
+
+    (finding,) = examine(ev)
+
+    assert (finding.rule, finding.severity) == ("undefined-name", "error")
+    assert "import" in finding.remedy
+
+
 def test_exhausted_retries_are_reported_for_unfinished_tasks_only(
     tmp_path: Path,
 ) -> None:

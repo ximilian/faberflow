@@ -429,6 +429,14 @@ _OUTCOME_ADVICE: dict[TestOutcome, tuple[str, Severity, str, str]] = {
         "Check language.test_command, its {targets} placeholder and the "
         "task's test_files. NO_TESTS never counts as success.",
     ),
+    TestOutcome.UNDEFINED_NAME: (
+        "undefined-name",
+        "error",
+        "Test code references an undefined name",
+        "A test uses a symbol it never imported, so the whole red state was "
+        "rejected. Add the missing import to the test file, then resume to "
+        "re-verify; the other failures in that run were never judged.",
+    ),
 }
 
 

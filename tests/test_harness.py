@@ -88,6 +88,12 @@ PY_MIXED = (
 )
 PY_COLLECT = "ERROR collecting tests/test_add.py\nE   ModuleNotFoundError: No module named 'calc.add'\n"
 PY_NAME = "FAILED t.py::a - NameError: name 'add' is not defined\n"
+# One missing import must not mask a run whose other failures are valid red.
+PY_NAME_MIXED = (
+    "FAILED t.py::a - NotImplementedError\n"
+    "FAILED t.py::b - NotImplementedError\n"
+    "FAILED t.py::c - NameError: name 'TrendPoint' is not defined\n"
+)
 PY_NO_PYTEST = "/usr/bin/python3: No module named pytest\n"
 UV_FAILURE = "error: Failed to spawn: `python`\n  Caused by: No such file\n"
 
@@ -105,7 +111,8 @@ UV_FAILURE = "error: Failed to spawn: `python`\n  Caused by: No such file\n"
         (1, PY_MIXED, TestOutcome.RUNTIME_ERROR),
         (2, PY_COLLECT, TestOutcome.COMPILATION_ERROR),
         (1, PY_COLLECT, TestOutcome.COMPILATION_ERROR),
-        (1, PY_NAME, TestOutcome.COMPILATION_ERROR),
+        (1, PY_NAME, TestOutcome.UNDEFINED_NAME),
+        (1, PY_NAME_MIXED, TestOutcome.UNDEFINED_NAME),
         (1, "E   assert False\n", TestOutcome.ASSERTION_FAILURE),
         (1, "weird crash", TestOutcome.RUNTIME_ERROR),
         (1, PY_NO_PYTEST, TestOutcome.INFRA_ERROR),
@@ -167,6 +174,7 @@ def test_classify_go(code: int, output: str, expected: TestOutcome) -> None:
     [
         (TestOutcome.PASSED, False),
         (TestOutcome.COMPILATION_ERROR, False),
+        (TestOutcome.UNDEFINED_NAME, False),
         (TestOutcome.RUNTIME_ERROR, False),
         (TestOutcome.NO_TESTS, False),
         (TestOutcome.TIMEOUT, False),
@@ -184,6 +192,32 @@ def test_red_protocol(outcome: TestOutcome, accepted: bool) -> None:
         output="",
     )
     assert evaluate_red(result).accepted is accepted
+
+
+def test_undefined_name_verdict_names_the_symbol_and_location() -> None:
+    """The rejection must say which name is missing, not just "no compile"."""
+    output = (
+        "FAILED tests/test_trends.py::TestSignature::test_annotations\n"
+        "tests/test_trends.py:551: NameError\n"
+        "E       NameError: name 'TrendPoint' is not defined\n"
+    )
+    result = _result(output, TestOutcome.UNDEFINED_NAME)
+
+    verdict = evaluate_red(result)
+
+    assert verdict.accepted is False
+    assert "TrendPoint" in verdict.reason
+    assert "tests/test_trends.py:551" in verdict.reason
+    assert "import" in verdict.reason
+
+
+def test_undefined_name_verdict_without_location_names_the_symbol() -> None:
+    result = _result(PY_NAME, TestOutcome.UNDEFINED_NAME)
+
+    verdict = evaluate_red(result)
+
+    assert verdict.accepted is False
+    assert "'add'" in verdict.reason
 
 
 def test_build_command_expands_targets_without_shell() -> None:

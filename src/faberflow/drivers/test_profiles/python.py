@@ -10,9 +10,14 @@ from faberflow.state import TestOutcome
 _PY_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - (.*))?$", re.MULTILINE)
 _PY_E_LINE = re.compile(r"^E\s+(.*)$", re.MULTILINE)
 _PY_COMPILE = re.compile(
-    r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|NameError)\b|"
+    r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError)\b|"
     r"has no attribute|cannot import name"
 )
+# A NameError means the test file references a name it never imported. The
+# module still parses and every other test may be a valid red failure, so it
+# must not be aggregated into COMPILATION_ERROR: one missing import would
+# otherwise reject an entire otherwise-valid red state.
+_PY_UNDEFINED_NAME = re.compile(r"\bNameError\b")
 _PY_COLLECTION = re.compile(
     r"ERROR collecting|ImportError while importing|errors? during collection"
 )
@@ -28,6 +33,8 @@ _PY_INFRA = re.compile(
 def _classify_python_message(message: str) -> TestOutcome:
     if _PY_COMPILE.search(message):
         return TestOutcome.COMPILATION_ERROR
+    if _PY_UNDEFINED_NAME.search(message):
+        return TestOutcome.UNDEFINED_NAME
     if (
         message.startswith(("assert", "AssertionError", "Failed:"))
         or "AssertionError" in message
@@ -59,6 +66,7 @@ def _is_truncated_summary(message: str) -> bool:
 def _aggregate(outcomes: list[TestOutcome]) -> TestOutcome:
     for candidate in (
         TestOutcome.COMPILATION_ERROR,
+        TestOutcome.UNDEFINED_NAME,
         TestOutcome.RUNTIME_ERROR,
         TestOutcome.ASSERTION_FAILURE,
         TestOutcome.NOT_IMPLEMENTED,
@@ -71,7 +79,7 @@ def _aggregate(outcomes: list[TestOutcome]) -> TestOutcome:
 class PythonTestProfile(TestProfile):
     keep = re.compile(
         r"^(?:E\s{2,}|>\s|_{3,}|={3,}|FAILED |ERROR |[\w./-]+\.py:\d+:|"
-        r"ImportError|ModuleNotFoundError|"
+        r"ImportError|ModuleNotFoundError|NameError|"
         r"SyntaxError|IndentationError|\s+File \"|\w+Error:|\w+Exception:|"
         r"Traceback|.*short test summary)"
     )

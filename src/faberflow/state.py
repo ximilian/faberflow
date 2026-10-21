@@ -199,6 +199,10 @@ class TestOutcome(StrEnum):
     ASSERTION_FAILURE = "assertion_failure"
     NOT_IMPLEMENTED = "not_implemented"
     COMPILATION_ERROR = "compilation_error"
+    # Test code references a name it never imported or defined. Distinct from
+    # COMPILATION_ERROR because the file parses and the rest of the suite may
+    # be a perfectly valid red state: only the offending test is broken.
+    UNDEFINED_NAME = "undefined_name"
     RUNTIME_ERROR = "runtime_error"
     NO_TESTS = "no_tests"
     TIMEOUT = "timeout"

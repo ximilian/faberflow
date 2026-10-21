@@ -48,6 +48,24 @@ class RedVerdict:
 
 _FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
 _FIRST_E_LINE = re.compile(r"^E\s+(.+)$", re.MULTILINE)
+_UNDEFINED_NAME = re.compile(r"NameError: name '([^']+)' is not defined")
+_TEST_LOCATION = re.compile(r"^(\S+\.py):(\d+):", re.MULTILINE)
+
+
+def undefined_name_detail(result: TestResult) -> str:
+    """Name the missing symbol and where it is used, for the red verdict.
+
+    A bare "does not compile" leaves the agent guessing which of its imports
+    is wrong, which is how a single missing import costs a whole retry budget.
+    """
+    match = _UNDEFINED_NAME.search(result.output)
+    if match is None:
+        return ""
+    detail = f"undefined name '{match.group(1)}'"
+    location = _TEST_LOCATION.search(result.output)
+    if location is not None:
+        detail += f" at {location.group(1)}:{location.group(2)}"
+    return detail
 
 
 def failure_signature(result: TestResult) -> str:
@@ -91,6 +109,15 @@ def evaluate_red(result: TestResult) -> RedVerdict:
                 False,
                 "Test code does not compile/import "
                 "(syntax error or unresolved symbol).",
+            )
+        case TestOutcome.UNDEFINED_NAME:
+            detail = undefined_name_detail(result)
+            return RedVerdict(
+                False,
+                "Test code references a name it never imported"
+                f" ({detail or 'NameError'}); add the missing import to the "
+                "test file. Every other failure in the run is ignored until "
+                "this is fixed.",
             )
         case TestOutcome.RUNTIME_ERROR:
             return RedVerdict(
