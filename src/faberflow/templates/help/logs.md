@@ -36,8 +36,8 @@ git log --grep "Faberflow-Operation: <operation id>"                       # its
 
 `faberflow doctor` reads these logs and the session state and reports likely problems with fixes.
 `faberflow doctor --export` writes a report meant to be shared; unlike the logs, it is built from an
-allow-list (findings, task facts, and excerpts of the errors and failing test output they cite) and
-never includes prompts, model replies, file contents or raw test output. Provider credentials and
-`language.pass_env` values are replaced by `[REDACTED:NAME]`, common token shapes are scrubbed and
-home and project paths are shortened. Test output can still reveal project details, so review the
-file before sending it outside your organisation.
+allow-list (findings, task facts, the worktree each fix belongs in, and excerpts of the errors and
+failing test output they cite) and never includes prompts, model replies, file contents or raw test
+output. Provider credentials and `language.pass_env` values are replaced by `[REDACTED:NAME]`, common
+token shapes are scrubbed and home and project paths are shortened. Test output can still reveal
+project details, so review the file before sending it outside your organisation.

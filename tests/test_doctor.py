@@ -340,6 +340,72 @@ def test_no_test_defect_finding_without_a_report(tmp_path: Path) -> None:
     assert "test-defect" not in _rules(examine(ev))
 
 
+def _worktree_dir(tmp_path: Path, name: str = "t1") -> Path:
+    path = tmp_path / ".faberflow" / "worktrees" / "s1" / name
+    path.mkdir(parents=True)
+    return path
+
+
+def _defect_evidence(tmp_path: Path, worktree_path: str) -> Evidence:
+    defect = TestDefect(test_id="tests/test_mod.py::test_capacity")
+    task = _task().model_copy(
+        update={"test_defect": defect, "worktree_path": worktree_path}
+    )
+    return _evidence(tmp_path, tasks={"t1": task})
+
+
+def test_test_defect_names_the_worktree_to_fix(tmp_path: Path) -> None:
+    worktree = _worktree_dir(tmp_path)
+
+    (finding,) = examine(_defect_evidence(tmp_path, str(worktree)))
+
+    assert finding.worktree == str(worktree.resolve())
+
+
+def test_worktree_falls_back_to_the_derived_path(tmp_path: Path) -> None:
+    # The recorded path is stale (reset-worktree, gc); the derived one exists.
+    worktree = _worktree_dir(tmp_path)
+
+    (finding,) = examine(_defect_evidence(tmp_path, "/gone/t1"))
+
+    assert finding.worktree == str(worktree.resolve())
+
+
+def test_worktree_is_omitted_when_no_directory_exists(tmp_path: Path) -> None:
+    (finding,) = examine(_defect_evidence(tmp_path, "/gone/t1"))
+
+    assert finding.worktree is None
+
+
+def test_worktree_outside_the_worktree_root_is_rejected(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+
+    (finding,) = examine(_defect_evidence(tmp_path, str(outside)))
+
+    assert finding.worktree is None
+
+
+def test_master_findings_name_the_integration_worktree(
+    tmp_path: Path,
+) -> None:
+    integration = _worktree_dir(tmp_path, "_integration")
+    master = MasterState(
+        session_id="s1",
+        objective="goal",
+        integration_path=str(integration),
+        merge_conflict=MergeConflict(task_id="t1", files=["a.py"]),
+    )
+
+    (finding,) = examine(_evidence(tmp_path, master=master))
+
+    assert finding.rule == "merge-conflict"
+    assert finding.worktree == str(integration.resolve())
+    assert str(integration) not in finding.remedy  # not duplicated
+
+
 def test_max_iterations_and_provider_failure(tmp_path: Path) -> None:
     ev = _evidence(
         tmp_path,
@@ -491,6 +557,17 @@ def test_export_is_allow_listed_and_redacted(
     assert "`test-timeout`" in bundle
     assert "slow in ./tests [REDACTED:OPENAI_API_KEY]" in bundle
     assert "mutates=src/mod.py" in bundle
+    assert str(tmp_path) not in bundle
+
+
+def test_export_shortens_the_worktree_path(tmp_path: Path) -> None:
+    worktree = _worktree_dir(tmp_path)
+    ev = _defect_evidence(tmp_path, str(worktree))
+
+    bundle = export_bundle(ev, examine(ev))
+
+    assert "- Where: ./.faberflow/worktrees/s1/t1" in bundle
+    assert str(tmp_path) not in bundle
     for banned in (
         "RAW-OUTPUT-MARKER",
         "CODE-BODY-MARKER",

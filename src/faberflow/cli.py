@@ -866,6 +866,8 @@ def _print_findings(findings: list[Finding]) -> None:
         table.add_column(column)
     for f in findings:
         fix = escape(f.remedy)
+        if f.worktree:
+            fix += f"\n[dim]{escape(f.worktree)}[/]"
         if f.command:
             fix += f"\n[bold]{escape(f.command)}[/]"
         table.add_row(

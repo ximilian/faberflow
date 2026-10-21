@@ -12,6 +12,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +23,11 @@ from pydantic import BaseModel, ConfigDict
 from faberflow import __version__
 from faberflow.config import FaberflowConfig
 from faberflow.graph import GATE_DECISION_FIELD, Graphs, Runtime, thread_config
-from faberflow.paths import ProjectPaths, task_thread_id
+from faberflow.paths import (
+    InvalidIdentifierError,
+    ProjectPaths,
+    task_thread_id,
+)
 from faberflow.providers import CREDENTIAL_ENV
 from faberflow.session import (
     Orphan,
@@ -219,6 +224,9 @@ class Finding(BaseModel):
     evidence: list[str] = []
     remedy: str
     command: str | None = None
+    # Absolute path of the worktree the remedy must be applied in, when the
+    # fix is a file edit. None when no such directory exists any more.
+    worktree: str | None = None
 
 
 Rule = Callable[[Evidence], Iterable[Finding]]
@@ -246,6 +254,38 @@ def _unfinished(ev: Evidence) -> Iterator[tuple[str, TDDTaskState]]:
     for task_id, state in sorted(ev.tasks.items()):
         if state.status is not TaskStatus.COMPLETED:
             yield task_id, state
+
+
+def _worktree(ev: Evidence, task_id: str | None) -> str | None:
+    """Absolute worktree a finding's fix belongs in, if it still exists.
+
+    A recorded path can be stale after `reset-worktree` or `gc`, so only a
+    directory that resolves inside the session's worktree root is reported:
+    pointing at a path that is not there is worse than pointing nowhere.
+    """
+    candidates: list[str] = []
+    if task_id is None:
+        if ev.master is not None:
+            candidates.append(ev.master.integration_path)
+    else:
+        state = ev.tasks.get(task_id)
+        if state is not None:
+            candidates.append(state.worktree_path)
+        record = ev.master.tasks.get(task_id) if ev.master else None
+        if record is not None:
+            candidates.append(record.worktree_path)
+        with suppress(InvalidIdentifierError):
+            candidates.append(
+                str(ev.paths.task_worktree(ev.session_id, task_id))
+            )
+    base = ev.paths.worktrees_dir.resolve()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        resolved = Path(candidate).resolve()
+        if resolved.is_dir() and resolved.is_relative_to(base):
+            return str(resolved)
+    return None
 
 
 def _group_by_task(
@@ -318,6 +358,7 @@ def rule_test_mutation(ev: Evidence) -> Iterator[Finding]:
                     "inspect the worktree and resume."
                 ),
                 command="faberflow run --resume",
+                worktree=_worktree(ev, task_id),
             )
 
 
@@ -327,13 +368,15 @@ def rule_uncertain_operation(ev: Evidence) -> Iterator[Finding]:
     for task_id, record in _task_records(ev):
         if record.recovery is RecoveryKind.UNCERTAIN_OPERATION:
             seen.add(task_id)
-            yield _uncertain(task_id, events.get(task_id, []))
+            yield _uncertain(ev, task_id, events.get(task_id, []))
     for task_id, group in events.items():
         if task_id not in seen:
-            yield _uncertain(task_id, group)
+            yield _uncertain(ev, task_id, group)
 
 
-def _uncertain(task_id: str | None, events: list[LogEvent]) -> Finding:
+def _uncertain(
+    ev: Evidence, task_id: str | None, events: list[LogEvent]
+) -> Finding:
     return Finding(
         rule="uncertain-operation",
         severity="warning",
@@ -345,6 +388,7 @@ def _uncertain(task_id: str | None, events: list[LogEvent]) -> Finding:
             "attempt. Provider-side effects are not exactly-once."
         ),
         command="faberflow run --resume",
+        worktree=_worktree(ev, task_id),
     )
 
 
@@ -361,6 +405,7 @@ def rule_dependency_merge(ev: Evidence) -> Iterator[Finding]:
                     "restart the task from scratch."
                 ),
                 command=f"faberflow reset-worktree {task_id}",
+                worktree=_worktree(ev, task_id),
             )
 
 
@@ -440,6 +485,7 @@ def rule_stuck_retries(ev: Evidence) -> Iterator[Finding]:
                     "task."
                 ),
                 command="faberflow run --resume",
+                worktree=_worktree(ev, task_id),
             )
 
 
@@ -469,6 +515,7 @@ def rule_repeated_failure(ev: Evidence) -> Iterator[Finding]:
                     "with guidance naming the cause, or restart the task."
                 ),
                 command="faberflow run --resume",
+                worktree=_worktree(ev, task_id),
             )
 
 
@@ -564,6 +611,7 @@ def rule_test_defect(ev: Evidence) -> Iterator[Finding]:
                 "criteria) in the task worktree, commit it, then resume."
             ),
             command="faberflow run --resume",
+            worktree=_worktree(ev, task_id),
         )
 
 
@@ -644,10 +692,11 @@ def rule_merge_conflict(ev: Evidence) -> Iterator[Finding]:
             title=f"Merge conflict in {_conflict_files(conflict.files)}",
             evidence=[],
             remedy=(
-                f"Resolve it in {master.integration_path} (merge the task "
-                "branch and commit), then choose resume."
+                "Merge the task branch into the integration worktree, "
+                "resolve the conflict and commit, then choose resume."
             ),
             command="faberflow run",
+            worktree=_worktree(ev, None),
         )
 
 
@@ -669,6 +718,7 @@ def rule_master_recovery(ev: Evidence) -> Iterator[Finding]:
         evidence=[],
         remedy=remedy,
         command="faberflow run",
+        worktree=_worktree(ev, None),
     )
 
 
@@ -689,9 +739,11 @@ def rule_reconcile_exhausted(ev: Evidence) -> Iterator[Finding]:
             ),
             evidence=[],
             remedy=(
-                f"Merge manually in {master.integration_path}, then resume."
+                "Merge the remaining task branches into the integration "
+                "worktree by hand, then resume."
             ),
             command="faberflow run",
+            worktree=_worktree(ev, None),
         )
 
 
@@ -889,6 +941,8 @@ def _findings_section(findings: list[Finding]) -> list[str]:
         where = f" [{f.task_id}]" if f.task_id else ""
         lines.append(f"{number}. **{f.severity}** `{f.rule}`{where}: {f.title}")
         lines.append(f"   - Fix: {f.remedy}")
+        if f.worktree:
+            lines.append(f"   - Where: {f.worktree}")
         if f.command:
             lines.append(f"   - Command: `{f.command}`")
         if f.evidence:
