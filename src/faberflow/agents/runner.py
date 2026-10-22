@@ -50,6 +50,23 @@ MAX_TOOL_OUTPUT_CHARS = 60_000
 #    have a matching `ToolMessage`, so duplicate or excess calls must receive
 #    short synthetic `ToolMessage`s rather than being silently dropped.
 MAX_TOOL_CALLS_PER_TURN = 16
+# A response this far past the per-turn cap is a token-repetition loop, not a
+# model that merely over-batched: truncating it and continuing would spend the
+# rest of the iteration budget on a turn that was already pathological.
+DEGENERATE_TOOL_CALLS_PER_TURN = 4 * MAX_TOOL_CALLS_PER_TURN
+# A model that keeps re-requesting files already in its working set is looping,
+# not working: every suppressed duplicate still costs a full iteration, so the
+# run must end with a diagnosis instead of burning the whole budget and then
+# reporting a generic "tool-call limit".
+MAX_STALLED_TURNS = 3
+STALLED_NOTE = (
+    "Stopped after repeatedly re-reading files already in the working set."
+)
+OVERFLOW_NOTE = (
+    "Stopped after one response requested more tool calls than a turn allows."
+)
+# Tool calls kept in the audit record of one turn; the count is always logged.
+MAX_LOGGED_TOOL_CALLS = 32
 MAX_ERROR_CHARS = 300
 MAX_SUMMARY_CHARS = 2_000
 STRUCTURED_OUTPUT_ATTEMPTS = 2
@@ -245,7 +262,10 @@ def reported_test_defect(
 
 
 def run_summary(
-    messages: Sequence[AnyMessage], files: list[str], outcome: RunOutcome
+    messages: Sequence[AnyMessage],
+    files: list[str],
+    outcome: RunOutcome,
+    note: str = "",
 ) -> str:
     """The model's closing message, else a digest of what its tools did."""
     final = messages[-1] if messages else None
@@ -256,7 +276,11 @@ def run_summary(
     )
     if not text:
         text = f"Edited {', '.join(files)}." if files else "No files edited."
-    if outcome is RunOutcome.EXHAUSTED:
+    if note:
+        # A specific diagnosis beats the generic limit message: it is what the
+        # retry feedback and `faberflow doctor` quote back to the user.
+        text += f" {note}"
+    elif outcome is RunOutcome.EXHAUSTED:
         text += " Stopped at the tool-call limit."
     return text[:MAX_SUMMARY_CHARS]
 
@@ -267,6 +291,7 @@ def finish_run[T: BaseModel](
     tool_errors: list[str],
     usage: UsageTotals,
     outcome: RunOutcome,
+    note: str = "",
 ) -> AgentRun[T]:
     files = edited_files(messages)
     return AgentRun(
@@ -275,7 +300,7 @@ def finish_run[T: BaseModel](
         tool_errors=tool_errors,
         usage=usage,
         outcome=outcome,
-        summary=run_summary(messages, files, outcome),
+        summary=run_summary(messages, files, outcome, note),
         files_edited=files,
         test_defect=reported_test_defect(messages),
     )
@@ -554,9 +579,12 @@ class ToolCallingAgent:
         )
         run_usage = UsageTotals()
         outcome = RunOutcome.COMPLETED
+        # Why the loop stopped early, when it was not a plain iteration cap.
+        note = ""
         views = WorkingSet(self.working_set_tokens)
         read_since_edit: set[str] = set()
         length_nudged = False
+        stalled_turns = 0
         if self.tools:
             for iteration in range(self.max_iterations):
                 sent = self._context(messages, views)
@@ -572,7 +600,14 @@ class ToolCallingAgent:
                         "iteration": iteration,
                         "messages_sent": len(sent),
                         "content": reply.content,
-                        "tool_calls": calls,
+                        # A repetition loop can emit thousands of calls; logging
+                        # them all bloats the audit log without adding signal.
+                        "tool_calls": calls[:MAX_LOGGED_TOOL_CALLS],
+                        **(
+                            {"tool_call_count": len(calls)}
+                            if len(calls) > MAX_LOGGED_TOOL_CALLS
+                            else {}
+                        ),
                         **meta,
                         **(
                             {}
@@ -585,6 +620,19 @@ class ToolCallingAgent:
                         ),
                     },
                 )
+                if len(calls) > DEGENERATE_TOOL_CALLS_PER_TURN:
+                    # Truncating and continuing would spend the remaining
+                    # iterations on a turn that was already pathological.
+                    outcome = RunOutcome.EXHAUSTED
+                    note = OVERFLOW_NOTE
+                    self.audit(
+                        "degenerate_turn",
+                        {
+                            "tool_calls": len(calls),
+                            "limit": DEGENERATE_TOOL_CALLS_PER_TURN,
+                        },
+                    )
+                    break
                 if not calls:
                     if meta.get("finish_reason") == "length":
                         if (
@@ -616,6 +664,9 @@ class ToolCallingAgent:
                     break
                 seen_in_turn: set[tuple[str, str]] = set()
                 executed_in_turn = 0
+                # Calls answered with "you already have this" instead of being
+                # executed: a turn made only of those is a stall, not progress.
+                suppressed_in_turn = 0
                 kept_calls: list[ToolCall] = []
                 turn_results: list[ToolMessage] = []
                 for idx, call in enumerate(calls):
@@ -633,6 +684,7 @@ class ToolCallingAgent:
                         else None
                     )
                     if key in seen_in_turn:
+                        suppressed_in_turn += 1
                         kept_calls.append(call)
                         result = _synthetic_tool_message(
                             call,
@@ -646,6 +698,7 @@ class ToolCallingAgent:
                         and read_path in read_since_edit
                         and read_path in views.paths()
                     ):
+                        suppressed_in_turn += 1
                         kept_calls.append(call)
                         result = _synthetic_tool_message(
                             call,
@@ -703,6 +756,22 @@ class ToolCallingAgent:
                     )
                 messages.append(reply)
                 messages.extend(turn_results)
+                # A turn that only re-asked for files it already had made no
+                # progress. Counting it lets the loop stop with a diagnosis
+                # instead of silently spending the rest of the budget.
+                stalled_turns = (
+                    stalled_turns + 1
+                    if suppressed_in_turn and not executed_in_turn
+                    else 0
+                )
+                if stalled_turns >= MAX_STALLED_TURNS:
+                    outcome = RunOutcome.EXHAUSTED
+                    note = STALLED_NOTE
+                    self.audit(
+                        "stalled_turns",
+                        {"turns": stalled_turns, "limit": MAX_STALLED_TURNS},
+                    )
+                    break
             else:
                 outcome = RunOutcome.EXHAUSTED
                 self.audit("max_iterations", {"limit": self.max_iterations})
@@ -749,6 +818,7 @@ class ToolCallingAgent:
             tool_errors,
             run_usage,
             outcome,
+            note,
         )
 
     def _invoke_structured[T: BaseModel](

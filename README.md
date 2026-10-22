@@ -185,6 +185,13 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   summary is the closing message (or a digest of the files their tools edited). A run that stops at
   `llm.max_tool_iterations` is verified like any other and, if it fails, uses a normal retry with
   that fact in the feedback; only a run interrupted mid-loop needs a human retry.
+- **Loop detection.** A model that keeps re-requesting files already in its working set is looping,
+  not working: every suppressed duplicate still costs an iteration, so three consecutive turns that
+  only re-read known files end the run with a stall diagnosis instead of spending the whole budget.
+  A single response asking for more than four times the per-turn tool-call cap is a token-repetition
+  loop and ends the run immediately rather than being truncated and continued. Both cases are
+  reported by `faberflow doctor` (`stalled-turns`, `degenerate-turn`) with model advice, and the
+  retry feedback names the cause instead of the generic limit message.
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
 - **LLM usage & cost tracking.** Every model call records token counts (input, output, cached,
   reasoning) and provider-native cost metrics (USD on OpenRouter via `usage.include: true`, premium

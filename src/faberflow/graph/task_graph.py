@@ -12,6 +12,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from faberflow import git, operations
 from faberflow.agents import AgentRun
+from faberflow.agents.runner import OVERFLOW_NOTE, STALLED_NOTE
 from faberflow.audit import Activity, AuditHook
 from faberflow.contracts import interface_violations
 from faberflow.drivers import ASTParseError
@@ -50,6 +51,21 @@ EXHAUSTED_NOTE = (
     "Your previous attempt stopped at the tool-call limit before finishing. "
     "Make the required edits early instead of re-reading files.\n\n"
 )
+# The runner stops early when it can name the cause; the retry must say which,
+# because "hit the limit" and "looped on files you already had" need different
+# corrections from the agent.
+EXHAUSTED_CAUSE_NOTES = {
+    STALLED_NOTE: (
+        "Your previous attempt kept re-reading files whose current content "
+        "was already in `## Current file views`. Do not call read_file on "
+        "those files again: make the required edits with write_whole_file.\n\n"
+    ),
+    OVERFLOW_NOTE: (
+        "Your previous attempt requested far more tool calls in one response "
+        "than a turn allows, which is a repetition loop. Call one tool at a "
+        "time and make the required edits.\n\n"
+    ),
+}
 NO_GREEN_EDITS_NOTE = (
     "Your previous attempt made no changes to the owned modules. "
     "Modify the owned modules directly with write_whole_file or the AST "
@@ -64,7 +80,18 @@ MAX_REPEATED_FAILURES = 3
 
 
 def exhaustion_note(state: TDDTaskState) -> str:
-    return EXHAUSTED_NOTE if state.last_outcome is RunOutcome.EXHAUSTED else ""
+    """Retry guidance for a run that stopped before finishing.
+
+    The runner appends a specific cause to the summary when it can name one
+    (a read loop, a degenerate turn); that cause is what the agent must fix,
+    so it takes precedence over the generic limit message.
+    """
+    if state.last_outcome is not RunOutcome.EXHAUSTED:
+        return ""
+    for cause, note in EXHAUSTED_CAUSE_NOTES.items():
+        if cause in state.summary:
+            return note
+    return EXHAUSTED_NOTE
 
 
 def find_syntax_issue(rt: Runtime, worktree: Path) -> SyntaxIssue | None:

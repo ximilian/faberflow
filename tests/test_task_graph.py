@@ -18,6 +18,7 @@ from faberflow.graph import (
     thread_config,
 )
 from faberflow.graph.task_graph import (
+    EXHAUSTED_CAUSE_NOTES,
     EXHAUSTED_NOTE,
     MAX_NO_EDIT_ATTEMPTS,
     MAX_REPEATED_FAILURES,
@@ -307,6 +308,34 @@ def test_exhausted_run_is_verified_and_its_failure_fed_back(
     assert final.green_retries == 1
     assert len(feedbacks) == 2
     assert feedbacks[1].startswith(EXHAUSTED_NOTE)
+
+
+def test_exhausted_run_with_a_named_cause_feeds_back_that_cause(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A read loop needs different guidance than a plain iteration cap."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    fake_suite.green_failures["t-add"] = 1
+    original_green = fake_suite.phase_green
+    feedbacks: list[str] = []
+    stalled = next(iter(EXHAUSTED_CAUSE_NOTES))
+
+    def stalled_green(task, contracts, file_cache, feedback, cfg, audit=None):
+        feedbacks.append(feedback)
+        run = original_green(task, contracts, file_cache, feedback, cfg, audit)
+        run.outcome = RunOutcome.EXHAUSTED
+        run.summary = f"No files edited. {stalled}"
+        return run
+
+    fake_suite.phase_green = stalled_green  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+
+    final = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert final.status is TaskStatus.COMPLETED
+    assert len(feedbacks) == 2
+    assert feedbacks[1].startswith(EXHAUSTED_CAUSE_NOTES[stalled])
+    assert not feedbacks[1].startswith(EXHAUSTED_NOTE)
 
 
 def test_green_no_edits_prepends_explicit_note_to_feedback(

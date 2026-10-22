@@ -22,7 +22,7 @@ llm:
   show_usage: true                   # show LLM token and cost totals in live progress, gates and status
   request_timeout_seconds: 120       # HTTP timeout; resets whenever the server sends bytes
   call_deadline_seconds: 900         # wall-clock cap per model call, then the step pauses (copilot: per agent run)
-  max_tool_iterations: 25            # tool-loop turns per agent run
+  max_tool_iterations: 25            # tool-loop turns per agent run; a run that only re-reads known files stops earlier
 limits:
   max_fan_out: 3                     # hard ceiling of 3
   max_red_retries: 3

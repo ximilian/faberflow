@@ -472,6 +472,36 @@ def test_max_iterations_offers_resume_only_for_unfinished_tasks(
     assert unowned.command is None
 
 
+def test_stalled_turns_and_degenerate_turn_are_reported(
+    tmp_path: Path,
+) -> None:
+    """Both loop diagnoses must reach the report with model advice, not a
+    bigger iteration budget."""
+    ev = _evidence(
+        tmp_path,
+        master=_master(t1=TaskRecord(task_id="t1", status=TaskStatus.BLOCKED)),
+        events=_events(
+            ("t1", {"event": "stalled_turns", "turns": 3, "limit": 3}),
+            (
+                "t1",
+                {"event": "degenerate_turn", "tool_calls": 5655, "limit": 64},
+            ),
+        ),
+    )
+
+    findings = {f.rule: f for f in examine(ev)}
+
+    assert sorted(findings) == ["degenerate-turn", "stalled-turns"]
+    stalled = findings["stalled-turns"]
+    assert "llm.agents.<agent>.model" in stalled.remedy
+    # The advice must not be "raise the budget": the model never edited.
+    assert "will not help" in stalled.remedy
+    assert stalled.command == "faberflow run --resume"
+    degenerate = findings["degenerate-turn"]
+    assert "5655" in degenerate.title
+    assert "max_tokens" in degenerate.remedy
+
+
 def test_master_findings(tmp_path: Path) -> None:
     master = MasterState(
         session_id="s1",

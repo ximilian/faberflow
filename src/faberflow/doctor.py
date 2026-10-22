@@ -561,6 +561,59 @@ def rule_max_iterations(ev: Evidence) -> Iterator[Finding]:
         )
 
 
+def rule_stalled_turns(ev: Evidence) -> Iterator[Finding]:
+    """The agent looped on files it already had instead of editing."""
+    for task_id, group in _group_by_task(_by(ev, "stalled_turns")).items():
+        yield Finding(
+            rule="stalled-turns",
+            severity="warning",
+            task_id=task_id,
+            title=(
+                "An agent stopped after re-reading files it already had "
+                f"({len(group)}x)"
+            ),
+            evidence=_refs(group[-1:]),
+            remedy=(
+                "The model looped on read_file instead of editing, so raising "
+                "llm.max_tool_iterations will not help. Use a stronger model "
+                "for this agent (llm.agents.<agent>.model) or retry with "
+                "guidance that names the file to write."
+            ),
+            command=(
+                "faberflow run --resume" if _resumable(ev, task_id) else None
+            ),
+            worktree=_worktree(ev, task_id),
+        )
+
+
+def rule_degenerate_turn(ev: Evidence) -> Iterator[Finding]:
+    """One response asked for far more tool calls than a turn allows."""
+    for task_id, group in _group_by_task(_by(ev, "degenerate_turn")).items():
+        calls = max(
+            (int(e.record.get("tool_calls") or 0) for e in group), default=0
+        )
+        yield Finding(
+            rule="degenerate-turn",
+            severity="warning",
+            task_id=task_id,
+            title=(
+                "A model response requested "
+                f"{calls or 'thousands of'} tool calls in one turn"
+            ),
+            evidence=_refs(group[-1:]),
+            remedy=(
+                "That is a token-repetition loop, not an over-batched turn. "
+                "Switch this agent to a different model "
+                "(llm.agents.<agent>.model) and cap its output with "
+                "llm.agents.<agent>.max_tokens."
+            ),
+            command=(
+                "faberflow run --resume" if _resumable(ev, task_id) else None
+            ),
+            worktree=_worktree(ev, task_id),
+        )
+
+
 def rule_output_truncated(ev: Evidence) -> Iterator[Finding]:
     truncated = [
         e
@@ -833,6 +886,8 @@ RULES: tuple[Rule, ...] = (
     rule_stuck_retries,
     rule_repeated_failure,
     rule_max_iterations,
+    rule_stalled_turns,
+    rule_degenerate_turn,
     rule_output_truncated,
     rule_contract_violation,
     rule_test_defect,
@@ -922,6 +977,13 @@ def _excerpt(event: LogEvent) -> str:
             return f"{record.get('tool')}: {record.get('output', '')}"
         case "max_iterations":
             return f"limit: {record.get('limit')}"
+        case "stalled_turns":
+            return f"turns: {record.get('turns')} limit: {record.get('limit')}"
+        case "degenerate_turn":
+            return (
+                f"tool_calls: {record.get('tool_calls')} "
+                f"limit: {record.get('limit')}"
+            )
         case "contract_violation":
             return "\n".join(str(v) for v in record.get("violations", []))
         case "task_halted":

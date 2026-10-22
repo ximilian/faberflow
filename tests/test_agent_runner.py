@@ -14,7 +14,11 @@ from pydantic import BaseModel, Field
 
 from faberflow.agents import StructuredOutputError, ToolCallingAgent
 from faberflow.agents.runner import (
+    DEGENERATE_TOOL_CALLS_PER_TURN,
+    MAX_STALLED_TURNS,
     MAX_TOOL_CALLS_PER_TURN,
+    OVERFLOW_NOTE,
+    STALLED_NOTE,
     LLMDeadlineError,
     _drop_dangling_tool_calls,
     invoke_with_deadline,
@@ -285,6 +289,125 @@ def test_cross_turn_duplicate_read_file_is_deduplicated_until_edit(
         third_turn_tools[-1].content
     )
     assert not run.tool_errors
+
+
+def test_repeated_duplicate_reads_end_the_run_with_a_stall_diagnosis(
+    tmp_path: Path, tool_config_for
+) -> None:
+    """A model looping on files it already has must not burn the whole budget.
+
+    Every suppressed duplicate still costs an iteration, so without this guard
+    the run ends at `max_iterations` with a generic message and no hint that
+    the model never tried to edit anything.
+    """
+    (tmp_path / "test_a.py").write_text("VALUE = 1\n")
+    model = ScriptedChatModel(
+        responses=[
+            _call("read_file", "r0", filepath="test_a.py"),
+            *(
+                _call("read_file", f"r{i}", filepath="test_a.py")
+                for i in range(1, MAX_STALLED_TURNS + 1)
+            ),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_red",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_RED),
+        max_iterations=20,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path), AgentReport)
+
+    assert run.outcome is RunOutcome.EXHAUSTED
+    assert run.summary == f"No files edited. {STALLED_NOTE}"
+    # Stopped early: the remaining iterations were never spent.
+    turns = [f for e, f in events if e == "llm_turn"]
+    assert len(turns) == MAX_STALLED_TURNS + 1
+    assert [e for e, _ in events if e == "stalled_turns"] == ["stalled_turns"]
+    assert [e for e, _ in events if e == "max_iterations"] == []
+
+
+def test_a_turn_that_edits_resets_the_stall_counter(
+    tmp_path: Path, tool_config_for
+) -> None:
+    """Progress between duplicate reads is not a stall."""
+    (tmp_path / "test_a.py").write_text("VALUE = 1\n")
+    model = ScriptedChatModel(
+        responses=[
+            _call("read_file", "r0", filepath="test_a.py"),
+            _call("read_file", "r1", filepath="test_a.py"),
+            _call(
+                "write_whole_file",
+                "w1",
+                filepath="test_a.py",
+                content="VALUE = 2\n",
+            ),
+            _call("read_file", "r2", filepath="test_a.py"),
+            _call("read_file", "r3", filepath="test_a.py"),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    run = ToolCallingAgent(
+        model,
+        name="phase_red",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_RED),
+        max_iterations=10,
+    ).run("go", tool_config_for(tmp_path, writable=("test_a.py",)), AgentReport)
+
+    assert run.outcome is RunOutcome.COMPLETED
+    assert run.files_edited == ["test_a.py"]
+
+
+def test_a_degenerate_turn_ends_the_run_without_executing_it(
+    tmp_path: Path, tool_config_for
+) -> None:
+    """Thousands of calls in one response is a loop, not an over-batched turn."""
+    total = DEGENERATE_TOOL_CALLS_PER_TURN + 1
+    for i in range(total):
+        (tmp_path / f"f{i}.py").write_text(f"X = {i}\n")
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "read_file",
+                        "args": {"filepath": f"f{i}.py"},
+                        "id": f"c{i}",
+                    }
+                    for i in range(total)
+                ],
+            ),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path), AgentReport)
+
+    assert run.outcome is RunOutcome.EXHAUSTED
+    assert run.summary == f"No files edited. {OVERFLOW_NOTE}"
+    # The pathological turn is abandoned, not truncated and continued.
+    assert [e for e, _ in events if e == "tool_call"] == []
+    assert len([e for e, _ in events if e == "llm_turn"]) == 1
+    (degenerate,) = [f for e, f in events if e == "degenerate_turn"]
+    assert degenerate["tool_calls"] == total
+    # The audit record stays small even though the turn was huge.
+    (turn,) = [f for e, f in events if e == "llm_turn"]
+    assert len(turn["tool_calls"]) == 32
+    assert turn["tool_call_count"] == total
 
 
 def test_agent_nudges_once_on_length_truncation_then_exhausts(
