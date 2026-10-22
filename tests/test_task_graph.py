@@ -35,6 +35,7 @@ from faberflow.state import (
     TDDPhase,
     TDDTaskState,
     TestDefect,
+    TestOutcome,
 )
 from tests.conftest import (
     FakeSuite,
@@ -388,7 +389,41 @@ def test_green_blocks_after_consecutive_no_edit_attempts(
     # Blocked well before the green retry ceiling.
     assert blocked.green_retries < runtime.limits.max_green_retries
     assert "edited nothing" in blocked.blocker_reason
-    assert "disagree" in blocked.blocker_reason
+    # The stubs are untouched, so this is an exploration failure, not a
+    # test/implementation disagreement: the message must not send the human
+    # to inspect tests that were never the problem.
+    assert blocked.latest_test_result.outcome is TestOutcome.NOT_IMPLEMENTED
+    assert "never reached the writing step" in blocked.blocker_reason
+    assert "probably disagree" not in blocked.blocker_reason
+
+
+def test_green_no_edit_blocker_names_a_test_disagreement_when_stubs_ran(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A no-edit streak with a real assertion failure does mean the tests are wrong."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    runtime.limits.max_green_retries = 5
+    # The stub is replaced by a wrong implementation, so the failure is an
+    # assertion, not NotImplementedError, while the agent still edits nothing.
+    worktree = Path(state.worktree_path)
+    (worktree / "calc" / "add.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return 0\n"
+    )
+    git(worktree, "commit", "-qam", "wrong implementation")
+
+    def never_edits(task, contracts, file_cache, feedback, cfg, audit=None):
+        fake_suite.calls.append(("phase_green", task.task_id))
+        return report("No files edited.")
+
+    fake_suite.phase_green = never_edits  # type: ignore[method-assign]
+    _run(graphs.task, state, config)
+
+    blocked = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert blocked.latest_test_result.outcome is TestOutcome.ASSERTION_FAILURE
+    assert "probably disagree" in blocked.blocker_reason
+    assert "never reached the writing step" not in blocked.blocker_reason
 
 
 def test_green_edit_resets_the_no_edit_streak(

@@ -572,15 +572,34 @@ def build_task_graph(
             "feedback": exhaustion_note(state) + no_edits + result.output,
         }
         if no_edit_attempts >= MAX_NO_EDIT_ATTEMPTS:
-            return {
-                **update,
-                **_blocked(
+            # Two very different failures look identical from the outside:
+            # the agent never reached the writing step (it burned its tool
+            # budget exploring, so the stubs are still untouched), or it
+            # edited and the tests still disagree. Only the second one means
+            # the tests are suspect; saying so for the first sends the human
+            # to inspect tests that were never the problem.
+            if result.outcome is TestOutcome.NOT_IMPLEMENTED:
+                reason = (
+                    f"PhaseGreen edited nothing in {no_edit_attempts} "
+                    "consecutive attempts and the tests still fail on the "
+                    "untouched stubs (NotImplementedError), so the agent "
+                    "never reached the writing step. This is an exploration "
+                    "or tooling failure, not a test/implementation "
+                    "disagreement: check the task log for repeated "
+                    "fruitless searches or reads, raise "
+                    "llm.max_tool_iterations, or implement the owned modules "
+                    "yourself and resume."
+                )
+            else:
+                reason = (
                     f"PhaseGreen edited nothing in {no_edit_attempts} "
                     "consecutive attempts while the tests kept failing. It "
                     "cannot satisfy the tests by changing the owned modules, "
-                    "so the tests and the implementation probably disagree. "
-                    f"Last failure:\n{result.output}"
-                ),
+                    "so the tests and the implementation probably disagree."
+                )
+            return {
+                **update,
+                **_blocked(f"{reason} Last failure:\n{result.output}"),
             }
         if repeated_failures >= MAX_REPEATED_FAILURES:
             return {

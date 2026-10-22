@@ -92,6 +92,58 @@ def test_search_codebase(cfg) -> None:
     )
 
 
+def test_search_codebase_scopes_to_a_path(cfg) -> None:
+    out = invoke_tool("search_codebase", cfg, query="def foo", path="pkg")
+    assert "pkg/mod.py:4:def foo" in out
+    with pytest.raises(FileNotFoundError):
+        invoke_tool("search_codebase", cfg, query="def foo", path="nope")
+
+
+def test_search_codebase_reaches_installed_dependencies(
+    worktree: Path, cfg
+) -> None:
+    """A plain search skips hidden, git-ignored trees; a dependency search must not.
+
+    Without this, every third-party API lookup answers "[no matches]" and the
+    agent crawls site-packages one file at a time until it runs out of calls.
+    """
+    site = worktree / ".venv" / "lib" / "python3.14" / "site-packages" / "lib"
+    site.mkdir(parents=True)
+    (site / "widgets.py").write_text("class ListView:\n    pass\n")
+    (worktree / ".gitignore").write_text(".venv/\n")
+
+    assert (
+        invoke_tool("search_codebase", cfg, query="class ListView")
+        == "[no matches]"
+    )
+    out = invoke_tool(
+        "search_codebase",
+        cfg,
+        query="class ListView",
+        path=".venv/lib/python3.14/site-packages/lib",
+    )
+    assert "widgets.py:1:class ListView" in out
+
+
+@pytest.mark.usefixtures("runtime_secrets")
+def test_dependency_search_still_hides_runtime_paths(
+    worktree: Path, tool_config_for
+) -> None:
+    """`--no-ignore` must not expose secrets that happen to sit in a dependency."""
+    site = worktree / ".venv" / "lib" / "python3.14" / "site-packages" / "lib"
+    site.mkdir(parents=True)
+    (site / "mod.py").write_text("TOKEN = 'abc'\n")
+    (site / ".env").write_text("TOKEN=abc\n")
+    out = invoke_tool(
+        "search_codebase",
+        tool_config_for(worktree),
+        query="TOKEN",
+        path=".venv/lib/python3.14/site-packages/lib",
+    )
+    assert ".env" not in out
+    assert "mod.py:1:TOKEN" in out
+
+
 def test_ast_mutation_tools_format_and_validate(worktree: Path, cfg) -> None:
     replaced = invoke_tool(
         "replace_ast_node",

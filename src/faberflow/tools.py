@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -29,6 +29,19 @@ MAX_ECHO_CHARS = 20_000
 MAX_SEARCH_LINES = 200
 MAX_SEARCH_BYTES = 1024 * 1024
 MAX_ARG_CHARS = 48
+# Installed dependencies live in hidden, git-ignored trees. ripgrep skips both
+# by default, so every third-party API lookup answers "[no matches]" and the
+# agent falls back to crawling site-packages one file at a time until it runs
+# out of tool calls. Searching inside one of these directories opts back in.
+DEPENDENCY_DIRS = frozenset(
+    {".venv", "venv", "site-packages", "node_modules", "vendor"}
+)
+
+
+def is_dependency_path(rel: str) -> bool:
+    """True when `rel` points inside an installed dependency tree."""
+    return bool(set(PurePosixPath(rel).parts) & DEPENDENCY_DIRS)
+
 
 TOOL_EMOJI: dict[str, str] = {
     "read_file": "📖",
@@ -62,10 +75,12 @@ def describe_tool_call(
             detail = f"Reading {filepath}"
         case "search_codebase":
             query = _clip(params.get("query", ""))
+            scope = _clip(params.get("path", ""))
+            where = f" in {scope}" if scope and scope != "." else ""
             detail = (
-                f"Searching codebase ({query!r})"
+                f"Searching codebase{where} ({query!r})"
                 if query
-                else "Searching codebase"
+                else f"Searching codebase{where}"
             )
         case "inspect_ast_exports" if filepath:
             detail = f"Inspecting AST exports ({filepath})"
@@ -232,31 +247,42 @@ def read_file(
 
 
 @tool
-def search_codebase(query: str, config: RunnableConfig) -> str:
+def search_codebase(query: str, config: RunnableConfig, path: str = ".") -> str:
     """Search the task worktree with ripgrep (regex).
 
-    Returns `path:line:text` matches.
+    Returns `path:line:text` matches. `path` narrows the search to a file or
+    directory inside the worktree. Searching an installed dependency (for
+    example `.venv/lib/python3.14/site-packages/textual`) also descends into
+    hidden and git-ignored files, so a third-party API can be found without
+    reading its modules one at a time.
     """
     rt = runtime_from_config(config)
     rg = shutil.which("rg")
     if rg is None:
         raise RuntimeError("ripgrep (`rg`) is not installed in the sandbox")
+    target = rt.resolve(path)
+    if not target.exists():
+        raise FileNotFoundError(f"{path} does not exist")
+    rel = rt.rel(target)
+    argv = [
+        rg,
+        "--line-number",
+        "--no-heading",
+        "--color=never",
+        "--max-count=20",
+        "--max-columns=240",
+        # Explicit globs still win over `--no-ignore`, so runtime state and
+        # credentials stay invisible even inside a dependency tree.
+        "--glob=!.git",
+        "--glob=!.faberflow",
+        "--glob=!.env",
+        "--glob=!.env.*",
+    ]
+    if is_dependency_path(rel):
+        argv += ["--hidden", "--no-ignore"]
+    argv += ["-e", query, rel]
     proc = run_bounded(
-        [
-            rg,
-            "--line-number",
-            "--no-heading",
-            "--color=never",
-            "--max-count=20",
-            "--max-columns=240",
-            "--glob=!.git",
-            "--glob=!.faberflow",
-            "--glob=!.env",
-            "--glob=!.env.*",
-            "-e",
-            query,
-            ".",
-        ],
+        argv,
         rt.root,
         timeout=60,
         max_output_bytes=MAX_SEARCH_BYTES,
