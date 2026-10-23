@@ -817,7 +817,9 @@ def build_master_graph(
                     "Merge those task branches into the integration "
                     f"{'branch' if len(owners) > 1 else 'worktree'} first, "
                     "then resume.\n"
-                    + "\n".join(f"- {test} -> {owner}" for test, owner in blocked)
+                    + "\n".join(
+                        f"- {test} -> {owner}" for test, owner in blocked
+                    )
                 ),
             )
             return {

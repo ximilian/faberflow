@@ -630,16 +630,18 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
 ) -> None:
     """Reconciliation must not burn retries on a file it cannot write.
 
-    The task that owns the failing test is still in the merge queue, so its
-    file is excluded from the reconciliation write policy. Reporting that
-    immediately replaces three agent attempts that provably cannot succeed.
+    The shape is the incident this change was written for: a test that exists
+    on the base branch passes there, the task that owns it has not merged yet,
+    and the task that merged first changed the module the test pins. The
+    failing file is therefore still the base version, owned by a queued task,
+    and outside the reconciliation write policy.
     """
     graphs = build_graphs(runtime, saver)
     runtime.config.limits.max_reconcile_retries = 3
     fake_suite.ops = ("add", "mul")
     root = runtime.paths.root
-    # A test that already exists on the base branch and is owned by t-mul,
-    # exactly like the real facade test owned by a task still in the queue.
+    # Base version: the registry is empty. Owned by t-mul (below), which has
+    # not merged when the failure first appears.
     (root / "tests" / "test_registry.py").write_text(
         "from calc import registry\n"
         "\n"
@@ -648,11 +650,12 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
         "    declared = sorted(\n"
         '        d for d in vars(registry) if not d.startswith("_")\n'
         "    )\n"
-        '    assert declared == ["register_add", "register_mul"]\n'
+        "    assert declared == []\n"
     )
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "pin the registry API")
     original_architect = fake_suite.software_architect
+    original_red = fake_suite.phase_red
 
     def architect(
         objective, context, requirements, feedback, config, audit=None
@@ -660,21 +663,47 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
         plan = original_architect(
             objective, context, requirements, feedback, config, audit
         )
-        tasks = []
-        for task in plan.tasks:
-            if task.task_id == "t-mul":
-                task = task.model_copy(
-                    update={
-                        "test_files": [
-                            *task.test_files,
-                            "tests/test_registry.py",
-                        ]
-                    }
-                )
-            tasks.append(task)
+        # t-mul owns the pre-existing test, the way ui-facade-exports owned
+        # test_ui_public_api.py without depending on the tasks it pinned.
+        tasks = [
+            task.model_copy(
+                update={
+                    "test_files": [
+                        *task.test_files,
+                        "tests/test_registry.py",
+                    ]
+                }
+            )
+            if task.task_id == "t-mul"
+            else task
+            for task in plan.tasks
+        ]
         return plan.model_copy(update={"tasks": tasks})
 
+    def red(task, contracts, feedback, config, audit=None):
+        run = original_red(task, contracts, feedback, config, audit)
+        if task.task_id == "t-mul":
+            # The task updates the test it owns so it passes in its own
+            # worktree; the unmerged base version stays in integration.
+            invoke_tool(
+                "write_whole_file",
+                config,
+                filepath="tests/test_registry.py",
+                content=(
+                    "from calc import registry\n"
+                    "\n"
+                    "\n"
+                    "def test_registry() -> None:\n"
+                    "    declared = sorted(\n"
+                    '        d for d in vars(registry) if not d.startswith("_")\n'
+                    "    )\n"
+                    '    assert "register_mul" in declared\n'
+                ),
+            )
+        return run
+
     fake_suite.software_architect = architect  # type: ignore[method-assign]
+    fake_suite.phase_red = red  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
     _approve_plan(graphs)
 
@@ -689,9 +718,9 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
     # The retry budget was never spent, and no agent was called.
     assert paused.reconcile_retries == 0
     assert _calls(fake_suite, "reconciliation") == 0
-    # The pre-existing failure did not block setup: it was already there.
+    # The pre-existing test passed on the base branch, so setup accepted it.
     assert paused.setup_baseline is not None
-    assert paused.setup_baseline.failing == ["tests/test_registry.py::test_registry"]
+    assert paused.setup_baseline.outcome is TestOutcome.PASSED
 
 
 def _calls(fake_suite: FakeSuite, agent: str) -> int:
