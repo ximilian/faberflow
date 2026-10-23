@@ -8,9 +8,11 @@ the approval steps and recovery.
 
 - Host: `git`, `uv` and the `workshop` CLI (`snap install workshop`); a Go toolchain only for Go
   projects.
-- A project repository on the base branch (`git.base_branch`, default `main`) whose test suite is
-  **green**: the final full-suite run also covers existing tests, so a pre-existing failure ends at
-  the merge-conflict gate.
+- A project repository on the base branch (`git.base_branch`, default `main`).
+  Its test suite should be green, but Faberflow tolerates pre-existing
+  failures: setup records a baseline before writing any stub, and only failures
+  its own stubs introduce are rejected. The final full-suite run still needs a
+  fully green tree, so a pre-existing failure ends at the merge-conflict gate.
 - Credentials for every provider you use (`faberflow help providers`), exported **inside the
   sandbox** where `run` executes. They are read from fixed environment variables only, never from
   the config. Use scoped keys; they are never forwarded to tests.

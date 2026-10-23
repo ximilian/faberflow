@@ -55,10 +55,20 @@ restarts from `business_analyst`.) An aborted task aborts the session.
 
 ## 3. Merge-conflict gate
 
-Competing edits to the same declaration, failing integration tests after three reconciliation
-attempts, or a paused verification stop here. The panel names the files and the integration
-worktree (`.faberflow/worktrees/<session>/_integration`). Resolve and commit there (merge the task
-branch), then `resume`. For an interrupted agent choose `retry`.
+Competing edits to the same declaration, failing integration tests after three
+reconciliation attempts, or a paused verification stop here. The panel names the
+files and the integration worktree (`.faberflow/worktrees/<session>/_integration`).
+Resolve and commit there (merge the task branch), then `resume`. For an
+interrupted agent choose `retry`.
+
+When the failing tests belong to a task still in the merge queue, the panel says
+so instead: reconciliation may only write modules of merged tasks, so those
+files are out of its reach. Merge the named task branches, then `resume`; no
+reconciliation attempt is spent on it.
+
+A plan whose stubs break an existing test never reaches this gate. Setup runs
+the suite before committing, and sends such a plan back to the architect with
+the offending tests listed (`faberflow help workflow`).
 
 ## 4. Integration gate
 
