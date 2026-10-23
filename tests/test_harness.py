@@ -523,7 +523,7 @@ def test_failure_signature_is_stable_for_the_same_failure() -> None:
         PY_ASSERT.replace("F     ", "F  ").replace("[100%]", "[ 50%]"),
         TestOutcome.ASSERTION_FAILURE,
     )
-    assert failure_signature(first) == failure_signature(second)
+    assert failure_signature(first, PY) == failure_signature(second, PY)
 
 
 def test_failure_signature_changes_with_the_failing_test() -> None:
@@ -532,7 +532,7 @@ def test_failure_signature_changes_with_the_failing_test() -> None:
         PY_ASSERT.replace("test_add", "test_mul"),
         TestOutcome.ASSERTION_FAILURE,
     )
-    assert failure_signature(first) != failure_signature(other)
+    assert failure_signature(first, PY) != failure_signature(other, PY)
 
 
 def test_failure_signature_changes_with_the_assertion() -> None:
@@ -541,8 +541,34 @@ def test_failure_signature_changes_with_the_assertion() -> None:
         PY_ASSERT.replace("assert 0 == 5", "assert 1 == 5"),
         TestOutcome.ASSERTION_FAILURE,
     )
-    assert failure_signature(first) != failure_signature(other)
+    assert failure_signature(first, PY) != failure_signature(other, PY)
 
 
 def test_failure_signature_is_empty_for_a_pass() -> None:
-    assert failure_signature(_result("", TestOutcome.PASSED)) == ""
+    assert failure_signature(_result("", TestOutcome.PASSED), PY) == ""
+
+
+def test_python_profile_reads_failed_test_ids_from_truncated_summaries() -> (
+    None
+):
+    # `-q` truncates the message, never the id; collection errors are ids too.
+    assert PY.failed_test_ids(PY_NOT_IMPL_TRUNCATED) == frozenset(
+        {
+            "tests/test_budget.py::test_round_trip_preserves_field[0]",
+            "tests/test_budget.py::test_upsert_inserts_unseen_key",
+            "tests/test_budget.py::test_delete_removes_budget",
+        }
+    )
+    assert PY.failed_test_ids("") == frozenset()
+
+
+def test_go_profile_reads_failed_test_ids_including_subtests() -> None:
+    output = (
+        "--- FAIL: TestAdd (0.00s)\n"
+        "    --- FAIL: TestAdd/negative (0.00s)\n"
+        "--- PASS: TestMul (0.00s)\n"
+        "--- FAIL: TestDiv (0.00s)\n"
+    )
+    assert GO.failed_test_ids(output) == frozenset(
+        {"TestAdd", "TestAdd/negative", "TestDiv"}
+    )

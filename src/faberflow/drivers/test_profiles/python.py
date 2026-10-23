@@ -8,6 +8,11 @@ from faberflow.drivers.test_profiles.base import TestProfile
 from faberflow.state import TestOutcome
 
 _PY_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - (.*))?$", re.MULTILINE)
+# Prefix match, not the full `_PY_SUMMARY` line: pytest truncates the summary
+# in `-q` mode ("FAILED tests/x.py::y - Not...") and the id up to the first
+# space is always intact. Collection errors are reported as ERROR lines, so
+# they are ids too: a suite that fails to import is not "no failures".
+_PY_FAILED_ID = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
 _PY_E_LINE = re.compile(r"^E\s+(.*)$", re.MULTILINE)
 _PY_COMPILE = re.compile(
     r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError)\b|"
@@ -86,6 +91,9 @@ class PythonTestProfile(TestProfile):
     noise = re.compile(
         r"site-packages|dist-packages|/lib/python\d|<frozen |_pytest/|pluggy/"
     )
+
+    def failed_test_ids(self, output: str) -> frozenset[str]:
+        return frozenset(_PY_FAILED_ID.findall(output))
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:

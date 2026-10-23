@@ -301,6 +301,22 @@ class MergeConflict(_Model):
     details: str = ""
 
 
+class SuiteBaseline(_Model):
+    """The full suite's verdict on a commit, before any stubs were written.
+
+    Setup compares the suite before and after applying the interface contracts,
+    so a failure introduced by a stub is reported against the plan instead of
+    being blamed on whichever task merged first. The ids are kept (not just a
+    digest) because attribution needs set arithmetic, not equality.
+    """
+
+    __test__ = False
+
+    commit: str
+    outcome: TestOutcome
+    failing: list[str] = Field(default_factory=list)
+
+
 class TaskRecovery(_Model):
     kind: RecoveryKind
     resume_node: TaskSetupNode | TaskVerifyNode | TaskAgentNode
@@ -406,10 +422,16 @@ class MasterState(_Model):
     # Invalid attempts in the current planning cycle and why they failed.
     plan_attempts: int = 0
     plan_diagnostics: str = ""
+    # Plans rejected because their stubs broke the suite. Counted separately:
+    # a plan can satisfy every static check and still be unsafe to stub, and a
+    # successful re-plan resets `plan_attempts` but must not reset this.
+    setup_attempts: int = 0
     # Base-branch commit the plan was made against; setup branches from it.
     planning_base: str = ""
     base_commit: str = ""
     setup_commit: str = ""
+    # The suite as it stood before the interface stubs, for attribution.
+    setup_baseline: SuiteBaseline | None = None
 
     task_approval: HumanDecision | None = None
     tasks: Annotated[dict[str, TaskRecord], merge_dicts] = Field(
@@ -449,6 +471,7 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     HumanDecision,
     TaskRecord,
     MergeConflict,
+    SuiteBaseline,
     TaskRecovery,
     MasterRecovery,
     TDDTaskState,

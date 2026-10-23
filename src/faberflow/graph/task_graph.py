@@ -558,7 +558,7 @@ def build_task_graph(
         edited = bool(state.last_files_edited)
         no_edit_attempts = 0 if edited else state.no_edit_attempts + 1
         no_edits = "" if edited else NO_GREEN_EDITS_NOTE
-        signature = failure_signature(result)
+        signature = failure_signature(result, rt.driver.test_profile)
         repeated_failures = (
             state.repeated_failures + 1
             if signature and signature == state.failure_signature

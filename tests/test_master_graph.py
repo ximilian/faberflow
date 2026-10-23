@@ -20,6 +20,7 @@ from faberflow.graph import (
     build_graphs,
     master_graph,
 )
+from faberflow.graph.runtime import MAX_PLAN_ATTEMPTS
 from faberflow.paths import ProjectPaths
 from faberflow.persistence import list_thread_ids, open_checkpointer
 from faberflow.session import (
@@ -39,8 +40,11 @@ from faberflow.state import (
     MasterPhase,
     MasterRecovery,
     MasterState,
+    ModuleContract,
     RecoveryKind,
+    SymbolStub,
     TaskStatus,
+    TestOutcome,
 )
 from faberflow.tools import WriteRestrictedError
 from tests.conftest import (
@@ -540,6 +544,156 @@ def test_unit_test_failures_escalate_after_reconciliation_retries(
     assert tuple(snapshot.next) == (GATE_INTEGRATION,)
 
 
+def test_setup_runs_the_suite_before_committing_a_stub(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A stub that breaks an existing test is a plan defect, not a merge one.
+
+    Reproduces the incident this change was written for: a contract appended
+    names to a module's `__all__` while a pre-existing test asserted the exact
+    set, so the setup commit itself was red. Integration then blamed the first
+    merged task, and reconciliation could not repair it because the test file
+    belongs to a task that had not merged yet and was not writable for it.
+    """
+    graphs = build_graphs(runtime, saver)
+    root = runtime.paths.root
+    fake_suite.ops = ("add",)
+    # A test pinning calc/registry.py's public API, like the real
+    # `test_ui_public_api.py` that exposed this.
+    (root / "tests" / "test_registry_api.py").write_text(
+        "from calc import registry\n"
+        "\n"
+        "\n"
+        "def test_exports() -> None:\n"
+        "    declared = sorted(\n"
+        '        d for d in vars(registry) if not d.startswith("_")\n'
+        "    )\n"
+        "    assert declared == []\n"
+    )
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "pin the registry API")
+    original = fake_suite.software_architect
+
+    def architect(
+        objective, context, requirements, feedback, config, audit=None
+    ):
+        plan = original(
+            objective, context, requirements, feedback, config, audit
+        )
+        # Every attempt stubs a new public declaration into a module whose
+        # public surface a pre-existing test pins.
+        plan.contracts.append(
+            ModuleContract(
+                module_path="calc/registry.py",
+                symbols=[
+                    SymbolStub(
+                        symbol="register_add",
+                        code=(
+                            "def register_add() -> str:\n"
+                            "    raise NotImplementedError\n"
+                        ),
+                    )
+                ],
+                exports=["register_add"],
+            )
+        )
+        return plan
+
+    fake_suite.software_architect = architect  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    # A re-plan is a new plan, so the human approves each attempt; setup keeps
+    # sending it back until the setup budget is exhausted.
+    for _ in range(MAX_PLAN_ATTEMPTS):
+        _approve_plan(graphs)
+
+    # Setup detected the regression on every attempt and exhausted the bounded
+    # planning budget rather than committing a red stub.
+    paused = _state(graphs)
+    assert paused.plan is None
+    assert paused.setup_attempts == MAX_PLAN_ATTEMPTS
+    assert paused.setup_baseline is not None
+    assert paused.setup_baseline.outcome is TestOutcome.PASSED
+    assert "test_registry_api.py" in paused.plan_diagnostics
+    assert "Already failing before the stubs" not in paused.plan_diagnostics
+    # Nothing was committed, and nothing was left behind for the next attempt.
+    setup = runtime.paths.setup_worktree(SESSION)
+    assert git(setup, "log", "-1", "--format=%s").strip() == (
+        "pin the registry API"
+    )
+    assert git(setup, "status", "--porcelain") == ""
+    # No task ever started, so the failure was never blamed on one.
+    assert not [c for c in fake_suite.calls if c[0].startswith("phase_")]
+
+
+def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """Reconciliation must not burn retries on a file it cannot write.
+
+    The task that owns the failing test is still in the merge queue, so its
+    file is excluded from the reconciliation write policy. Reporting that
+    immediately replaces three agent attempts that provably cannot succeed.
+    """
+    graphs = build_graphs(runtime, saver)
+    runtime.config.limits.max_reconcile_retries = 3
+    fake_suite.ops = ("add", "mul")
+    root = runtime.paths.root
+    # A test that already exists on the base branch and is owned by t-mul,
+    # exactly like the real facade test owned by a task still in the queue.
+    (root / "tests" / "test_registry.py").write_text(
+        "from calc import registry\n"
+        "\n"
+        "\n"
+        "def test_registry() -> None:\n"
+        "    declared = sorted(\n"
+        '        d for d in vars(registry) if not d.startswith("_")\n'
+        "    )\n"
+        '    assert declared == ["register_add", "register_mul"]\n'
+    )
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "pin the registry API")
+    original_architect = fake_suite.software_architect
+
+    def architect(
+        objective, context, requirements, feedback, config, audit=None
+    ):
+        plan = original_architect(
+            objective, context, requirements, feedback, config, audit
+        )
+        tasks = []
+        for task in plan.tasks:
+            if task.task_id == "t-mul":
+                task = task.model_copy(
+                    update={
+                        "test_files": [
+                            *task.test_files,
+                            "tests/test_registry.py",
+                        ]
+                    }
+                )
+            tasks.append(task)
+        return plan.model_copy(update={"tasks": tasks})
+
+    fake_suite.software_architect = architect  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    paused = _state(graphs)
+    assert paused.merge_conflict is not None
+    conflict = paused.merge_conflict
+    # Attributed to the owning task, not to whichever merge triggered the run.
+    assert conflict.task_id == "t-mul"
+    assert conflict.files == ["tests/test_registry.py"]
+    assert "tests/test_registry.py::test_registry -> t-mul" in conflict.details
+    assert "cannot change them" in conflict.details
+    # The retry budget was never spent, and no agent was called.
+    assert paused.reconcile_retries == 0
+    assert _calls(fake_suite, "reconciliation") == 0
+    # The pre-existing failure did not block setup: it was already there.
+    assert paused.setup_baseline is not None
+    assert paused.setup_baseline.failing == ["tests/test_registry.py::test_registry"]
+
+
 def _calls(fake_suite: FakeSuite, agent: str) -> int:
     return sum(c[0] == agent for c in fake_suite.calls)
 
@@ -871,7 +1025,10 @@ def test_trail_ties_events_to_checkpoints_commits_and_decisions(
     }
     assert planning["business_analyst"] == f"{SESSION}:business_analyst:0"
     assert "software_architect" in planning and "technical_writer" in planning
+    # Setup verifies the stubs against a pre-stub baseline, so it runs the
+    # suite too; every test run must be attributable to its step.
     assert {t["source"] for t in _of(master, "test_run")} == {
+        "phase_setup",
         "run_unit_tests",
         "final_verification",
     }

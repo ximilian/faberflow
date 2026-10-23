@@ -16,3 +16,13 @@ class TestProfile(ABC):
 
     @abstractmethod
     def classify(self, exit_code: int, output: str) -> TestOutcome: ...
+
+    @abstractmethod
+    def failed_test_ids(self, output: str) -> frozenset[str]:
+        """Ids of the tests this output reports as failed.
+
+        Used to compare two runs of the same suite (a baseline against a
+        candidate) and to judge whether a retry changed anything. Ids must be
+        stable across runs and must not depend on timings or paths, so both
+        `failure_signature` and the setup baseline diff can rely on them.
+        """

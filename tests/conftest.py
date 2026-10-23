@@ -333,15 +333,27 @@ def load_yaml(path: Path) -> dict:
 
 @dataclass
 class RunnerFaults:
-    """Fail or add side effects to selected (1-based) test-command runs."""
+    """Fail or add side effects to selected (1-based) test-command runs.
+
+    Runs are counted per task worktree by default: setup and integration run
+    the suite too, and counting them here would make every existing injection
+    index depend on how many full-suite steps planning happens to take.
+    """
 
     infra_on: set[int] = field(default_factory=set)
     mutate_on: dict[int, Callable[[Path], object]] = field(default_factory=dict)
     only_in: Path | None = None
+    anywhere: bool = False
     runs: int = 0
 
 
 LAUNCH_FAILURE = "test command could not start (ENOENT): no such file"
+
+
+def _is_task_worktree(cwd: Path) -> bool:
+    """Session worktrees are `_setup` and `_integration`; tasks are not."""
+    name = Path(cwd).name
+    return bool(name) and not name.startswith("_")
 
 
 @pytest.fixture
@@ -350,9 +362,11 @@ def runner_faults(monkeypatch: pytest.MonkeyPatch) -> RunnerFaults:
     original = TestRunner.run
 
     def run(self: TestRunner, cwd: Path, targets: list[str]) -> TestResult:
-        if faults.only_in is not None and (
-            Path(cwd).resolve() != faults.only_in.resolve()
-        ):
+        # An explicit scope wins: the caller named the worktree it cares about.
+        if faults.only_in is not None:
+            if Path(cwd).resolve() != faults.only_in.resolve():
+                return original(self, cwd, targets)
+        elif not faults.anywhere and not _is_task_worktree(cwd):
             return original(self, cwd, targets)
         faults.runs += 1
         if faults.runs in faults.infra_on:

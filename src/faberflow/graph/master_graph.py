@@ -19,6 +19,7 @@ from faberflow import __version__, git, operations
 from faberflow.agents import StructuredOutputError
 from faberflow.audit import Activity, AuditHook
 from faberflow.contracts import apply_contracts, interface_violations
+from faberflow.drivers.test_profiles import TestProfile
 from faberflow.graph.runtime import (
     MAX_PLAN_ATTEMPTS,
     Runtime,
@@ -27,7 +28,7 @@ from faberflow.graph.runtime import (
     thread_config,
 )
 from faberflow.graph.task_graph import HUMAN_BLOCKER_GATE
-from faberflow.harness import GuardedResult, run_guarded
+from faberflow.harness import GuardedResult, failed_test_ids, run_guarded
 from faberflow.merge import structural_merge
 from faberflow.paths import (
     integration_branch,
@@ -49,12 +50,14 @@ from faberflow.state import (
     ProjectContext,
     RecoveryKind,
     Requirements,
+    SuiteBaseline,
     TaskDispatch,
     TaskRecord,
     TaskRecovery,
     TaskStatus,
     TDDTaskState,
     TestOutcome,
+    TestResult,
     utcnow,
 )
 
@@ -124,6 +127,88 @@ def uncertain_pause(
         ),
         "route": GATE_MERGE_CONFLICT,
     }
+
+
+def regression_since(
+    baseline: SuiteBaseline,
+    candidate: TestResult,
+    profile: TestProfile,
+) -> list[str]:
+    """Failing tests the candidate reports that the baseline did not.
+
+    A failure present in both runs is not a regression: the base branch was
+    already red there, and setup must not pretend the stubs caused it.
+
+    Comparing outcomes alone is wrong in both directions. A new project has no
+    tests before the first task writes them, so `NO_TESTS` is the normal
+    baseline and must not read as a regression. Conversely, a run that reports
+    no ids at all (a collection error, a crash before the summary, output over
+    the byte ceiling) cannot be compared by id, so its outcome is compared
+    instead.
+    """
+    if candidate.outcome is TestOutcome.PASSED:
+        return []
+    ids = profile.failed_test_ids(candidate.output)
+    if ids:
+        return sorted(ids - set(baseline.failing))
+    if candidate.outcome is baseline.outcome:
+        # Nothing to compare but the verdict itself, and it did not move.
+        return []
+    return [f"<{candidate.outcome.value}>"]
+
+
+def baseline_diagnostics(
+    baseline: SuiteBaseline, new_failures: list[str]
+) -> str:
+    """Explain a setup regression in the terms a planner can act on."""
+    lines = [
+        "Applying the interface contracts made the test suite fail. The "
+        "stubs changed modules that existing tests pin, so the plan must "
+        "either stop changing them or own the tests it invalidates.",
+        "",
+        f"Base commit {baseline.commit[:12]} outcome: {baseline.outcome}.",
+    ]
+    if baseline.failing:
+        lines.append(
+            "Already failing before the stubs (not counted): "
+            + ", ".join(f"`{t}`" for t in baseline.failing)
+        )
+    lines.append(
+        "New failures introduced by the stubs: "
+        + ", ".join(f"`{t}`" for t in new_failures)
+    )
+    lines.append(
+        "If a contract extends a module's public API, the task that owns that "
+        "module must also own the test asserting it, and that task must merge "
+        "before any other change to the module."
+    )
+    return "\n".join(lines)
+
+
+def unmerged_owners(
+    failing: frozenset[str], plan: ArchitecturePlan, merged: list[str]
+) -> list[tuple[str, str]]:
+    """(test id, owning task) pairs whose owner is still waiting to merge.
+
+    Reconciliation may only write modules of *merged* tasks. When a failing
+    test belongs to a task still in the merge queue, no amount of work inside
+    the merged modules can change that test, so the run is unrecoverable by
+    that agent. Detecting it here turns three expensive attempts into one
+    actionable message.
+    """
+    pending: dict[str, str] = {}
+    for task in plan.tasks:
+        if task.task_id in merged:
+            continue
+        for rel in task.test_files:
+            pending[rel] = task.task_id
+    found: list[tuple[str, str]] = []
+    for test_id in sorted(failing):
+        rel = test_id.split("::", 1)[0]
+        owner = pending.get(rel)
+        if owner is not None:
+            found.append((test_id, owner))
+    return found
 
 
 def _read(path: Path, limit: int = 20_000) -> str:
@@ -264,6 +349,7 @@ def build_master_graph(
                     context,
                     requirements,
                     feedback,
+                    # Planning never writes; the setup branch owns stubs.
                     rt.tool_config(root, AccessPolicy.read_only("architect")),
                     audit,
                 )
@@ -318,10 +404,18 @@ def build_master_graph(
         }
 
     def phase_setup(state: MasterState) -> dict[str, Any]:
-        """Commit approved stubs on the session's setup branch, exactly once.
+        """Verify the stubs on the session's setup branch, then commit them.
 
         The operation id derives from the checkpointed plan, so a replay after
         a crash finds the earlier commit by its trailer instead of redoing it.
+
+        Contracts are applied *uncommitted* and the suite is compared with a
+        baseline taken before them. A stub that breaks an existing test is a
+        planning defect, not an integration problem: committing it would make
+        the first merge fail on a test no task touched, and reconciliation
+        cannot repair it because the affected files belong to other tasks.
+        Nothing is committed on that path, so the setup branch stays exactly at
+        `planning_base` and a re-plan can reuse this worktree.
         """
         assert state.plan is not None and state.planning_base
         digest = hashlib.sha256(state.plan.model_dump_json().encode())
@@ -333,33 +427,100 @@ def build_master_graph(
         )
         head = git.head_commit(wt)
         if git.commit_operation(wt) == operation:
-            sha = head
-        elif head != state.planning_base:
+            return {
+                "base_commit": head,
+                "setup_commit": head,
+                "route": "dispatch",
+            }
+        if head != state.planning_base:
             raise RuntimeError(
                 f"setup branch in {wt} has unexpected commits; "
                 "inspect it before resuming"
             )
-        else:
-            allowed = {c.module_path for c in state.plan.contracts}
-            stray = sorted(set(git.changed_paths(wt)) - allowed)
-            if stray:
-                raise RuntimeError(
-                    f"setup worktree {wt} has unexpected changes: "
-                    f"{', '.join(stray)}"
-                )
-            touched = apply_contracts(rt.driver, wt, state.plan.contracts)
-            message = git.with_operation(
-                "chore(faberflow): pre-stub interface contracts "
-                f"[{state.session_id}]",
-                operation,
+        allowed = {c.module_path for c in state.plan.contracts}
+        stray = sorted(set(git.changed_paths(wt)) - allowed)
+        if stray:
+            raise RuntimeError(
+                f"setup worktree {wt} has unexpected changes: "
+                f"{', '.join(stray)}"
             )
-            changed = git.changed_paths(wt)
-            sha = (
-                git.commit_all(wt, message, paths=changed)
-                if touched or changed
-                else None
-            ) or head
-        return {"base_commit": sha, "setup_commit": sha, "route": "dispatch"}
+
+        # Baseline and candidate must be measured against the same commit, so
+        # take the baseline once and reuse it while the tree is still clean.
+        baseline = state.setup_baseline
+        if baseline is None or baseline.commit != state.planning_base:
+            before = run_guarded(
+                rt.test_runner(),
+                wt,
+                list(rt.driver.default_test_target),
+                hook(state, "phase_setup"),
+            )
+            paused = integration_pause(before, "run_unit_tests", "")
+            if paused is not None:
+                return paused
+            baseline = SuiteBaseline(
+                commit=state.planning_base,
+                outcome=before.result.outcome,
+                failing=sorted(
+                    failed_test_ids(before.result, rt.driver.test_profile)
+                ),
+            )
+
+        touched = apply_contracts(rt.driver, wt, state.plan.contracts)
+        if touched:
+            after = run_guarded(
+                rt.test_runner(),
+                wt,
+                list(rt.driver.default_test_target),
+                hook(state, "phase_setup"),
+            )
+            paused = integration_pause(after, "run_unit_tests", "")
+            if paused is not None:
+                git.restore_paths(wt, git.changed_paths(wt))
+                return {**paused, "setup_baseline": baseline}
+            new_failures = regression_since(
+                baseline, after.result, rt.driver.test_profile
+            )
+            if new_failures:
+                # Leave the worktree exactly as the plan expects it: a re-plan
+                # reuses this branch and must not find stray edits.
+                git.restore_paths(wt, git.changed_paths(wt))
+                attempts = state.setup_attempts + 1
+                update: dict[str, Any] = {
+                    "setup_baseline": baseline,
+                    "plan_diagnostics": baseline_diagnostics(
+                        baseline, new_failures
+                    ),
+                    "setup_attempts": attempts,
+                    "latest_test_result": after.result,
+                }
+                if attempts < MAX_PLAN_ATTEMPTS:
+                    return {**update, "route": "software_architect"}
+                return {
+                    **update,
+                    "plan": None,
+                    "task_approval": None,
+                    "phase": MasterPhase.AWAITING_APPROVAL,
+                    "route": GATE_TASK_APPROVAL,
+                }
+
+        message = git.with_operation(
+            "chore(faberflow): pre-stub interface contracts "
+            f"[{state.session_id}]",
+            operation,
+        )
+        changed = git.changed_paths(wt)
+        sha = (
+            git.commit_all(wt, message, paths=changed)
+            if touched or changed
+            else None
+        ) or head
+        return {
+            "base_commit": sha,
+            "setup_commit": sha,
+            "setup_baseline": baseline,
+            "route": "dispatch",
+        }
 
     def gate_human_task_approval(state: MasterState) -> dict[str, Any]:
         decision = state.task_approval
@@ -436,6 +597,11 @@ def build_master_graph(
         return "prepare_reconciliation"
 
     def after_setup(state: MasterState) -> list[Send] | str:
+        # A stub that broke the suite sends the plan back for repair; setup
+        # never dispatches in that case, and the checkpointed route is the
+        # only record of why it went back.
+        if state.route in ("software_architect", GATE_TASK_APPROVAL):
+            return state.route
         return dispatch_or_route(state)
 
     def run_task(state: TaskDispatch) -> dict[str, Any]:
@@ -633,12 +799,40 @@ def build_master_graph(
                 "route": "technical_writer",
                 "phase": MasterPhase.DOCUMENTING,
             }
+        assert state.plan is not None
+        failing = failed_test_ids(result, rt.driver.test_profile)
+        blocked = unmerged_owners(failing, state.plan, state.merged)
+        if blocked:
+            # Reconciliation can only write modules of already-merged tasks,
+            # so a failure owned by a queued task is out of its reach. Say so
+            # once instead of spending the retry budget proving it.
+            owners = sorted({owner for _, owner in blocked})
+            conflict = MergeConflict(
+                task_id=owners[0],
+                files=sorted({test.split("::", 1)[0] for test, _ in blocked}),
+                details=(
+                    "The failing tests belong to tasks that have not merged "
+                    f"yet ({', '.join(owners)}), so reconciliation cannot "
+                    "change them: it may only write modules of merged tasks. "
+                    "Merge those task branches into the integration "
+                    f"{'branch' if len(owners) > 1 else 'worktree'} first, "
+                    "then resume.\n"
+                    + "\n".join(f"- {test} -> {owner}" for test, owner in blocked)
+                ),
+            )
+            return {
+                **update,
+                "merge_conflict": conflict,
+                "route": GATE_MERGE_CONFLICT,
+            }
         if state.reconcile_retries >= limits.max_reconcile_retries:
             conflict = MergeConflict(
                 task_id=state.current_merge,
+                files=sorted({test.split("::", 1)[0] for test in failing}),
                 details=(
                     f"Unit tests still failing after {state.reconcile_retries} "
-                    "reconciliation attempts."
+                    "reconciliation attempts.\n"
+                    + "\n".join(f"- {test}" for test in sorted(failing))
                 ),
             )
             return {
@@ -1023,6 +1217,12 @@ def build_master_graph(
         GATE_BLOCKED_TASKS,
         "prepare_reconciliation",
     ]
+    # Setup verifies the stubs, so it may also send the plan back for repair.
+    setup_targets = [
+        *dispatch_targets,
+        "software_architect",
+        GATE_TASK_APPROVAL,
+    ]
     graph.add_edge(START, "context_resolver")
     graph.add_edge("context_resolver", "business_analyst")
     graph.add_edge("business_analyst", "software_architect")
@@ -1036,7 +1236,7 @@ def build_master_graph(
         by_route,
         ["phase_setup", "software_architect", GATE_TASK_APPROVAL, END],
     )
-    graph.add_conditional_edges("phase_setup", after_setup, dispatch_targets)
+    graph.add_conditional_edges("phase_setup", after_setup, setup_targets)
     graph.add_edge("run_task", "task_barrier")
     graph.add_conditional_edges(
         "task_barrier", dispatch_or_route, dispatch_targets

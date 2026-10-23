@@ -14,6 +14,8 @@ _GO_COMPILE = re.compile(
     r"declared and not used|cannot use ",
     re.MULTILINE,
 )
+# `--- FAIL: TestName (0.00s)`, indented for subtests: `--- FAIL: TestA/sub`.
+_GO_FAILED_ID = re.compile(r"^\s*--- FAIL: (\S+)", re.MULTILINE)
 
 
 class GoTestProfile(TestProfile):
@@ -26,6 +28,9 @@ class GoTestProfile(TestProfile):
     noise = re.compile(
         r"/usr/local/go/|/usr/lib/go|/go/pkg/mod/|runtime/|testing/testing\.go"
     )
+
+    def failed_test_ids(self, output: str) -> frozenset[str]:
+        return frozenset(_GO_FAILED_ID.findall(output))
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:

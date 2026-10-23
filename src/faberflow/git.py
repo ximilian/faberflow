@@ -100,6 +100,27 @@ def current_branch(cwd: Path) -> str:
     return run_git(cwd, "rev-parse", "--abbrev-ref", "HEAD").strip()
 
 
+def restore_paths(cwd: Path, paths: list[str]) -> None:
+    """Discard uncommitted changes to `paths`, tracked or not.
+
+    Used to undo a candidate that must not be committed. Untracked paths are
+    private to the attempt (nothing in HEAD records them), so removing them is
+    the only way to return the worktree to HEAD.
+    """
+    if not paths:
+        return
+    in_head = set(
+        run_git(cwd, "ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0")
+    )
+    tracked = [rel for rel in paths if rel in in_head]
+    if tracked:
+        run_git(cwd, "checkout", "HEAD", "--", *tracked)
+    for rel in paths:
+        if rel not in in_head:
+            run_git(cwd, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel)
+            (cwd / rel).unlink(missing_ok=True)
+
+
 def is_clean(cwd: Path) -> bool:
     return not run_git(cwd, "status", "--porcelain").strip()
 

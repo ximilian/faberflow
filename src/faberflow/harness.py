@@ -46,7 +46,6 @@ class RedVerdict:
     reason: str
 
 
-_FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
 _FIRST_E_LINE = re.compile(r"^E\s+(.+)$", re.MULTILINE)
 _UNDEFINED_NAME = re.compile(r"NameError: name '([^']+)' is not defined")
 _TEST_LOCATION = re.compile(r"^(\S+\.py):(\d+):", re.MULTILINE)
@@ -68,7 +67,18 @@ def undefined_name_detail(result: TestResult) -> str:
     return detail
 
 
-def failure_signature(result: TestResult) -> str:
+def failed_test_ids(result: TestResult, profile: TestProfile) -> frozenset[str]:
+    """Ids of the tests this run reported as failing.
+
+    Reads the unfiltered output when it is still attached: the filtered text
+    is token-capped, and a capped suite can lose failing ids from the middle.
+    `run_guarded` strips `raw_output` before the result reaches state, so
+    anything that needs the complete set must run first (see `run_guarded`).
+    """
+    return profile.failed_test_ids(result.raw_output or result.output)
+
+
+def failure_signature(result: TestResult, profile: TestProfile) -> str:
     """A stable digest of *which* tests failed and *how*.
 
     Two attempts with the same signature and no edits in between mean the
@@ -79,7 +89,7 @@ def failure_signature(result: TestResult) -> str:
     """
     if result.outcome is TestOutcome.PASSED:
         return ""
-    tests = sorted(set(_FAILED_TEST.findall(result.output)))
+    tests = sorted(profile.failed_test_ids(result.output))
     first_e = _FIRST_E_LINE.search(result.output)
     detail = first_e.group(1).strip() if first_e else ""
     payload = "\n".join([result.outcome.value, *tests, detail])
