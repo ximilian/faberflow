@@ -2,7 +2,9 @@
 
 For several related features, write a roadmap and let Faberflow run one session per feature. The
 file defaults to `.faberflow/roadmap.yaml`; every roadmap command except `schema` accepts another
-path.
+path. A project may hold several milestones as `.faberflow/roadmap.yaml` plus further
+`.faberflow/roadmap*.yaml` files (for example `roadmap-billing.yaml`); each file is one milestone
+and is run independently.
 
 ## Steps
 
@@ -26,10 +28,14 @@ path.
 4. Merge the feature's integration branch into the base branch. A feature counts as merged once its
    approved commit is an ancestor of the base branch (a merge commit or fast-forward; a squash merge
    is not detected).
-5. Repeat `roadmap run`. `faberflow roadmap status` shows each feature as *not started*, *waiting*
-   (a dependency is not merged yet), *in progress*, *awaiting merge*, *merged* or *aborted*.
-   Independent features may start while others await their merge; dependants never see unmerged
-   work.
+5. Repeat `roadmap run`. `faberflow roadmap status` lists one row per milestone — features merged
+   out of the total, the status it is at now and the feature `roadmap run` would pick next — with a
+   `Next:` line naming the roadmap file to run. Add `--details` to print the feature table of every
+   milestone below the summary; `roadmap status <file>` reports on one roadmap only. A feature is
+   shown as *not started*, *waiting* (a dependency is not merged yet), *in progress*, *awaiting
+   merge*, *merged* or *aborted*. Independent features may start while others await their merge;
+   dependants never see unmerged work. A roadmap file that fails to parse is reported and skipped,
+   so one typo does not hide the other milestones; when no roadmap loads, `status` fails.
 
 An aborted feature's session id cannot be reused as-is: run `faberflow reset -s <session>` (or
 rename its `feature_id` in the roadmap) to run that feature again from planning. If only one task

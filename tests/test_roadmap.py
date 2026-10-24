@@ -26,10 +26,12 @@ from faberflow.roadmap import (
     ROADMAP_TEMPLATE,
     FeatureStatus,
     RoadmapError,
+    feature_counts,
     feature_objective,
     feature_progress,
     idle_reason,
     load_roadmap,
+    milestone_now,
     next_feature,
     parse_roadmap,
     pending_actions,
@@ -38,6 +40,7 @@ from faberflow.roadmap import (
 from faberflow.session import (
     apply_gate_decision,
     continue_master,
+    is_roadmap_session,
     master_snapshot,
     roadmap_progress,
     start_master,
@@ -265,6 +268,201 @@ def test_milestone_complete_message() -> None:
     progress = _progress(done, {"abc"})[:2]
     assert next_feature(progress) is None
     assert "complete" in idle_reason(progress, "main")
+
+
+def test_milestone_counts_and_now_summarise_the_actionable_status() -> None:
+    nothing = _progress({}, set())
+    assert feature_counts(nothing) == (0, 4)
+    assert milestone_now(nothing) is FeatureStatus.NOT_STARTED
+
+    # A running feature is what `roadmap run` continues, even with others
+    # awaiting their merge.
+    running = _progress(
+        {
+            "billing-v1-invoice-model": _state(MasterPhase.EXECUTING),
+            "billing-v1-invoice-audit": _state(
+                MasterPhase.COMPLETED, approved_commit="abc"
+            ),
+        },
+        set(),
+    )
+    assert milestone_now(running) is FeatureStatus.IN_PROGRESS
+
+    blocked = _progress(
+        {
+            "billing-v1-invoice-model": _state(
+                MasterPhase.COMPLETED, approved_commit="abc"
+            ),
+            "billing-v1-invoice-audit": _state(
+                MasterPhase.ABORTED, error="plan rejected"
+            ),
+        },
+        set(),
+    )
+    # Nothing can run, so the human action (the merge) outranks the abort.
+    assert milestone_now(blocked) is FeatureStatus.AWAITING_MERGE
+
+    done = {
+        f"billing-v1-{f}": _state(MasterPhase.COMPLETED, approved_commit="abc")
+        for f in (
+            "invoice-model",
+            "invoice-export",
+            "invoice-list",
+            "invoice-audit",
+        )
+    }
+    merged = _progress(done, {"abc"})
+    assert feature_counts(merged) == (4, 4)
+    assert milestone_now(merged) is FeatureStatus.MERGED
+
+
+def _milestone(milestone_id: str, *features: str) -> dict[str, Any]:
+    return {
+        "milestone_id": milestone_id,
+        "title": f"{milestone_id} title",
+        "goal": f"{milestone_id} goal",
+        "features": [_feature(name) for name in features],
+    }
+
+
+def _write_roadmaps(project: ProjectPaths, *files: tuple[str, str]) -> None:
+    for name, milestone_id in files:
+        (project.dir / name).write_text(
+            yaml.safe_dump(
+                _milestone(
+                    milestone_id, f"{milestone_id}-one", f"{milestone_id}-two"
+                )
+            ),
+            encoding="utf-8",
+        )
+
+
+def test_roadmap_files_are_discovered_in_file_name_order(
+    project: ProjectPaths,
+) -> None:
+    assert project.roadmap_files == []
+    _write_roadmaps(project, ("roadmap.yaml", "first"))
+    assert project.roadmap_files == [project.roadmap_file]
+    _write_roadmaps(project, ("roadmap-billing.yaml", "billing"))
+    (project.dir / "notes.yaml").write_text("not a roadmap")
+    assert [p.name for p in project.roadmap_files] == [
+        "roadmap-billing.yaml",
+        "roadmap.yaml",
+    ]
+
+
+def test_cli_status_summarises_every_milestone(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    _write_roadmaps(project, ("roadmap.yaml", "core"))
+    _write_roadmaps(project, ("roadmap-billing.yaml", "billing"))
+
+    result = cli.invoke(app, ["roadmap", "status"])
+    assert result.exit_code == 0, result.output
+    assert "Roadmaps" in result.output
+    for milestone_id in ("core", "billing"):
+        assert milestone_id in result.output
+        assert "0/2" in result.output  # nothing merged yet
+    assert result.output.index("billing") < result.output.index("core")
+    # The non-default milestone must be run explicitly, or it never starts.
+    assert (
+        "Next: faberflow roadmap run .faberflow/roadmap-billing.yaml (billing-one)"
+        in result.output
+    )
+    assert "Next: faberflow roadmap run (core-one)" in result.output
+    # A summary does not list features.
+    assert "billing-two" not in result.output
+
+
+def test_cli_status_details_lists_every_feature(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    _write_roadmaps(project, ("roadmap.yaml", "core"))
+    _write_roadmaps(project, ("roadmap-billing.yaml", "billing"))
+
+    result = cli.invoke(app, ["roadmap", "status", "--details"])
+    assert result.exit_code == 0, result.output
+    assert "Roadmaps" in result.output
+    for milestone_id in ("core", "billing"):
+        assert (
+            f"Milestone {milestone_id} · {milestone_id} title" in result.output
+        )
+        assert f"{milestone_id}-one" in result.output
+        assert f"{milestone_id}-two" in result.output
+
+
+def test_cli_status_keeps_an_explicit_file_per_feature(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    _write_roadmaps(project, ("roadmap.yaml", "core"))
+    _write_roadmaps(project, ("roadmap-billing.yaml", "billing"))
+
+    result = cli.invoke(
+        app,
+        ["roadmap", "status", ".faberflow/roadmap-billing.yaml", "--details"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Milestone billing · billing title" in result.output
+    assert "billing-one" in result.output
+    assert "Roadmaps" not in result.output
+    assert "core-one" not in result.output
+
+
+def test_cli_status_skips_a_broken_roadmap_with_a_warning(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    _write_roadmaps(project, ("roadmap.yaml", "core"))
+    (project.dir / "roadmap-broken.yaml").write_text("features: [unclosed")
+
+    result = cli.invoke(app, ["roadmap", "status"])
+    assert result.exit_code == 0, result.output
+    assert "warning" in result.output and "roadmap-broken.yaml" in result.output
+    assert "not valid YAML" in result.output
+    assert "core" in result.output
+
+
+def test_cli_status_fails_when_no_roadmap_loads(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    empty = cli.invoke(app, ["roadmap", "status"])
+    assert empty.exit_code == 1, empty.output
+    assert "no roadmap found" in empty.output
+
+    (project.dir / "roadmap-broken.yaml").write_text("features: [unclosed")
+    broken = cli.invoke(app, ["roadmap", "status"])
+    assert broken.exit_code == 1, broken.output
+    assert "not valid YAML" in broken.output
+
+
+def test_cli_status_refuses_two_roadmaps_with_the_same_milestone_id(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    _write_roadmaps(project, ("roadmap.yaml", "core"))
+    _write_roadmaps(project, ("roadmap-copy.yaml", "core"))
+
+    result = cli.invoke(app, ["roadmap", "status"])
+    assert result.exit_code == 0, result.output
+    assert "already defined in" in result.output
+    assert (
+        "roadmap.yaml" in result.output and "roadmap-copy.yaml" in result.output
+    )
+    # The duplicate is skipped, so only one milestone gets a header and a hint.
+    assert result.output.count("Roadmaps") == 1
+    assert result.output.count("Next:") == 1
+
+
+def test_sessions_of_any_roadmap_file_are_roadmap_sessions(
+    project: ProjectPaths,
+) -> None:
+    _write_roadmaps(project, ("roadmap-billing.yaml", "billing"))
+    assert is_roadmap_session(project, "billing-billing-one")
+    assert not is_roadmap_session(project, "unrelated")
 
 
 @pytest.fixture

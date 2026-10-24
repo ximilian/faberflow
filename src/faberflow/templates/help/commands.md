@@ -40,7 +40,8 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `--force` | off | Overwrite an existing file |
 | `roadmap schema` (any) | `-o, --output <file>` | stdout | Write the JSON Schema to a file |
 | `roadmap check` (any) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to validate |
-| `roadmap status` (sandbox) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to report on |
+| `roadmap status` (sandbox) | `[file]` | every `.faberflow/roadmap*.yaml` | Roadmap to report on (one file restricts the report to it) |
+| | `--details` | off | Also list every feature of every milestone (ignored with `[file]`, which already lists features) |
 | `roadmap run` (sandbox) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap whose next feature runs |
 | | `--resume` | off | Unblock a paused task in the feature in progress (same as `faberflow run --resume`) |
 

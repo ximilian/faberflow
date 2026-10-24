@@ -19,7 +19,7 @@ from rich.text import Text
 
 from faberflow import format_version
 from faberflow.agents import LLMAgentSuite
-from faberflow.audit import session_usage, task_usage
+from faberflow.audit import UsageTotals, session_usage, task_usage
 from faberflow.config import ConfigError, FaberflowConfig, load_config
 from faberflow.docs import render_document
 from faberflow.doctor import (
@@ -67,9 +67,11 @@ from faberflow.roadmap import (
     FeatureStatus,
     Roadmap,
     RoadmapError,
+    feature_counts,
     feature_objective,
     idle_reason,
     load_roadmap,
+    milestone_now,
     next_feature,
     pending_actions,
     roadmap_schema,
@@ -1317,7 +1319,12 @@ app.add_typer(roadmap_app, name="roadmap")
 
 RoadmapFile = Annotated[
     Path | None,
-    typer.Argument(help="Roadmap YAML (default: .faberflow/roadmap.yaml)."),
+    typer.Argument(
+        help=(
+            "Roadmap YAML (default: .faberflow/roadmap.yaml). "
+            "`status` reports on every .faberflow/roadmap*.yaml unless given."
+        )
+    ),
 ]
 _FEATURE_STYLE = {
     FeatureStatus.NOT_STARTED: "cyan",
@@ -1331,6 +1338,121 @@ _FEATURE_STYLE = {
 
 def _load_roadmap(paths: ProjectPaths, file: Path | None) -> Roadmap:
     return load_roadmap(file or paths.roadmap_file)
+
+
+def _load_roadmaps(
+    paths: ProjectPaths, file: Path | None
+) -> list[tuple[Path, Roadmap]]:
+    """The roadmaps to report on: the explicit file, or every discovered one.
+
+    A broken file is reported and skipped so one typo cannot hide the rest of
+    the project's milestones; when nothing loads its error is raised.
+    """
+    if file is not None:
+        return [(file, load_roadmap(file))]
+    loaded: list[tuple[Path, Roadmap]] = []
+    owner_of: dict[str, Path] = {}
+    error: RoadmapError | None = None
+    for path in paths.roadmap_files:
+        try:
+            roadmap = load_roadmap(path)
+        except RoadmapError as exc:
+            error = RoadmapError(f"{path}: {exc}")
+            console.print(f"[yellow]warning:[/] skipped {error}")
+            continue
+        owner = owner_of.get(roadmap.milestone_id)
+        if owner is not None:
+            # Session ids are `<milestone_id>-<feature_id>`, so two files with
+            # the same id would silently share state; keep the first.
+            console.print(
+                f"[yellow]warning:[/] skipped {path}: milestone_id "
+                f"{roadmap.milestone_id!r} is already defined in {owner}"
+            )
+            continue
+        owner_of[roadmap.milestone_id] = path
+        loaded.append((path, roadmap))
+    if not loaded:
+        raise error or RoadmapError(
+            f"no roadmap found in {paths.dir} (expected roadmap*.yaml)"
+        )
+    return loaded
+
+
+def _relative(path: Path, paths: ProjectPaths) -> str:
+    try:
+        return path.relative_to(paths.root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _run_command(paths: ProjectPaths, path: Path) -> str:
+    """`roadmap run` for this file; the default roadmap needs no argument."""
+    if path == paths.roadmap_file:
+        return "faberflow roadmap run"
+    return f"faberflow roadmap run {_relative(path, paths)}"
+
+
+def _print_roadmap_summary(
+    entries: list[tuple[Path, Roadmap, list[FeatureProgress]]],
+    *,
+    paths: ProjectPaths,
+    show_usage: bool,
+) -> None:
+    table = Table(title="Roadmaps")
+    columns = [
+        "Milestone",
+        "Title",
+        "File",
+        "Features",
+        *(("Usage",) if show_usage else ()),
+        "Now",
+        "Next",
+    ]
+    # Identifiers and statuses are short and must never be truncated, so the
+    # prose columns (title, next feature) absorb a narrow terminal instead.
+    no_wrap = {"Milestone", "File", "Features", "Now"}
+    for column in columns:
+        table.add_column(column, no_wrap=column in no_wrap)
+    for path, roadmap, progress in entries:
+        merged, total = feature_counts(progress)
+        now = milestone_now(progress)
+        upcoming = next_feature(progress)
+        usage_col: tuple[str, ...] = ()
+        if show_usage:
+            totals = UsageTotals()
+            for item in progress:
+                totals = totals + session_usage(
+                    paths.session_logs(item.session_id)
+                )
+            usage_col = (totals.format_compact() or "-",)
+        table.add_row(
+            roadmap.milestone_id,
+            roadmap.title,
+            # Every roadmap lives in `.faberflow/`; the name is unambiguous and
+            # the run hint below carries the path to pass to `roadmap run`.
+            path.name,
+            f"{merged}/{total}",
+            *usage_col,
+            f"[{_FEATURE_STYLE[now]}]{now}[/]",
+            upcoming.feature.feature_id if upcoming is not None else "-",
+        )
+    console.print(table)
+
+
+def _print_summary_actions(
+    entries: list[tuple[Path, Roadmap, list[FeatureProgress]]],
+    base_branch: str,
+    paths: ProjectPaths,
+) -> None:
+    for path, roadmap, progress in entries:
+        for action in pending_actions(progress, base_branch):
+            console.print(f"{roadmap.milestone_id}: {action}")
+        upcoming = next_feature(progress)
+        if upcoming is not None:
+            console.print(
+                f"Next: [bold]{_run_command(paths, path)}[/] "
+                f"({upcoming.feature.feature_id})"
+            )
 
 
 def _print_progress(
@@ -1436,17 +1558,42 @@ def roadmap_check(file: RoadmapFile = None) -> None:
 
 
 @roadmap_app.command("status")
-def roadmap_status(file: RoadmapFile = None) -> None:
-    """\\[sandbox] Show each feature's status and what to do next."""
+def roadmap_status(
+    file: RoadmapFile = None,
+    details: Annotated[
+        bool,
+        typer.Option(
+            "--details",
+            help="Also list every feature of every milestone.",
+        ),
+    ] = False,
+) -> None:
+    """\\[sandbox] Show every milestone's status and what to do next."""
     with _cli_errors():
         paths = ProjectPaths.discover()
-        roadmap = _load_roadmap(paths, file)
+        roadmaps = _load_roadmaps(paths, file)
         with _open(paths, with_llm=False) as (rt, graphs, _saver):
-            progress = roadmap_progress(rt, graphs, roadmap)
+            entries = [
+                (path, roadmap, roadmap_progress(rt, graphs, roadmap))
+                for path, roadmap in roadmaps
+            ]
             base = rt.config.git.base_branch
             show_usage = rt.config.llm.show_usage
-        _print_progress(roadmap, progress, paths=paths, show_usage=show_usage)
-        _print_next(progress, base)
+        if file is not None:
+            # An explicit roadmap keeps the per-feature view operators know.
+            _path, roadmap, progress = entries[0]
+            _print_progress(
+                roadmap, progress, paths=paths, show_usage=show_usage
+            )
+            _print_next(progress, base)
+            return
+        _print_roadmap_summary(entries, paths=paths, show_usage=show_usage)
+        if details:
+            for _path, roadmap, progress in entries:
+                _print_progress(
+                    roadmap, progress, paths=paths, show_usage=show_usage
+                )
+        _print_summary_actions(entries, base, paths)
 
 
 def _start_roadmap_feature(

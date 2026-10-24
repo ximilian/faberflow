@@ -17,6 +17,7 @@
 | `.faberflow/project_style.md` | Style guide appended to every agent system prompt |
 | `.faberflow/prompts/*.md` | Overrides of the packaged agent prompts |
 | `.faberflow/roadmap.yaml` | Default roadmap (`faberflow help roadmap`) |
+| `.faberflow/roadmap*.yaml` | Further milestones; `roadmap status` reports on all of them, ordered by file name |
 | `.faberflow/session` | Last session id used |
 | `.faberflow/worktrees/<session>/` | Task and `_integration` worktrees |
 | `.faberflow/logs/<session>/` | Audit trail (`faberflow help logs`) |

@@ -139,6 +139,17 @@ class ProjectPaths:
         return self.dir / "roadmap.yaml"
 
     @property
+    def roadmap_files(self) -> list[Path]:
+        """Every milestone roadmap in the project, ordered by file name.
+
+        `roadmap.yaml` is the default; further milestones are additional
+        `roadmap*.yaml` files (e.g. `roadmap-billing.yaml`). Ordering by file
+        name is what `roadmap run` would use for each milestone independently,
+        so the aggregate status view is deterministic.
+        """
+        return sorted(self.dir.glob("roadmap*.yaml"))
+
+    @property
     def session_file(self) -> Path:
         return self.dir / "session"
 

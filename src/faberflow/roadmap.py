@@ -288,6 +288,33 @@ def next_feature(progress: Sequence[FeatureProgress]) -> FeatureProgress | None:
     return None
 
 
+def feature_counts(progress: Sequence[FeatureProgress]) -> tuple[int, int]:
+    """(merged, total) features, the progress of a whole milestone."""
+    return (
+        sum(p.status is FeatureStatus.MERGED for p in progress),
+        len(progress),
+    )
+
+
+def milestone_now(progress: Sequence[FeatureProgress]) -> FeatureStatus:
+    """The one status a milestone summary shows, most actionable first.
+
+    Prefers what `roadmap run` would do next, so the aggregate view never
+    claims "waiting" while a runnable feature exists.
+    """
+    upcoming = next_feature(progress)
+    if upcoming is not None:
+        return upcoming.status
+    for wanted in (
+        FeatureStatus.AWAITING_MERGE,
+        FeatureStatus.ABORTED,
+        FeatureStatus.WAITING,
+    ):
+        if any(p.status is wanted for p in progress):
+            return wanted
+    return FeatureStatus.MERGED
+
+
 def pending_actions(
     progress: Sequence[FeatureProgress], base_branch: str
 ) -> list[str]:

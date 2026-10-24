@@ -261,17 +261,18 @@ def roadmap_progress(
 
 
 def is_roadmap_session(paths: ProjectPaths, session_id: str) -> bool:
-    """Whether `session_id` belongs to a roadmap milestone."""
-    if paths.roadmap_file.is_file():
+    """Whether `session_id` belongs to a roadmap milestone.
+
+    Checks every discovered roadmap file, so sessions of a milestone stored in
+    a non-default `roadmap*.yaml` are reported the same way.
+    """
+    for roadmap_file in paths.roadmap_files:
         try:
-            roadmap = load_roadmap(paths.roadmap_file)
+            roadmap = load_roadmap(roadmap_file)
         except RoadmapError:
-            pass
-        else:
-            if any(
-                roadmap.session_id(f) == session_id for f in roadmap.features
-            ):
-                return True
+            continue
+        if any(roadmap.session_id(f) == session_id for f in roadmap.features):
+            return True
     master_log = paths.session_logs(session_id) / "master.jsonl"
     if master_log.is_file():
         try:
@@ -288,7 +289,7 @@ def run_command_for(paths: ProjectPaths, session_id: str | None = None) -> str:
     is_roadmap = (
         is_roadmap_session(paths, session_id)
         if session_id is not None
-        else paths.roadmap_file.is_file()
+        else bool(paths.roadmap_files)
     )
     return "faberflow roadmap run" if is_roadmap else "faberflow run"
 
