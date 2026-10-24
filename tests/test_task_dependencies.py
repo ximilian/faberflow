@@ -238,6 +238,76 @@ def test_plan_rejects_contract_for_unowned_or_test_modules(
     assert "contract tests/test_x.py: not a python source module" in errors
 
 
+def test_plan_rejects_a_schema_shaped_placeholder_plan(
+    runtime: Runtime,
+) -> None:
+    """Regression: a starved architect's stub plan reached the approval gate.
+
+    That plan was schema-valid and ownership-valid, so every earlier rule here
+    accepted it; PhaseRed then spent its whole iteration budget searching for
+    the literal word and blocked with "no files edited".
+    """
+    task = add_task("placeholder", "add", registry=False).model_copy(
+        update={
+            "title": "placeholder",
+            "description": "placeholder",
+            "mutates_modules": ["calc/__init__.py"],
+            "test_files": ["tests/test_placeholder.py"],
+            "acceptance_criteria": [],
+        }
+    )
+    plan = ArchitecturePlan(overview="placeholder", contracts=[], tasks=[task])
+
+    errors = plan_errors(
+        plan, runtime.driver, existing_files=["calc/__init__.py"]
+    )
+
+    assert any(e.startswith("overview is a placeholder") for e in errors)
+    assert any("placeholder: title is a placeholder" in e for e in errors)
+    assert any("description is a placeholder" in e for e in errors)
+    assert any("acceptance_criteria is empty" in e for e in errors)
+    assert any("test_placeholder.py names a placeholder" in e for e in errors)
+
+
+def test_plan_rejects_task_content_that_cannot_be_executed(
+    runtime: Runtime,
+) -> None:
+    task = add_task("t-add", "add", registry=False).model_copy(
+        update={"description": "do", "acceptance_criteria": ["todo"]}
+    )
+    plan = ArchitecturePlan(
+        overview="o", contracts=[contract("add")], tasks=[task]
+    )
+    errors = plan_errors(plan, runtime.driver, existing_files=[])
+    assert any("too short to execute" in e for e in errors), errors
+    assert any("acceptance_criteria are placeholders" in e for e in errors), (
+        errors
+    )
+    # A concise but real description must survive: a false rejection costs one
+    # of only three planning attempts.
+    terse = task.model_copy(
+        update={"description": "Implement calc.add.", "acceptance_criteria": []}
+    )
+    errors = plan_errors(
+        ArchitecturePlan(
+            overview="o", contracts=[contract("add")], tasks=[terse]
+        ),
+        runtime.driver,
+        existing_files=[],
+    )
+    assert not any("too short" in e for e in errors), errors
+
+
+def test_plan_accepts_actionable_task_content(runtime: Runtime) -> None:
+    """The content rules must not reject a plan the architect can act on."""
+    plan = ArchitecturePlan(
+        overview="One task per operation, each owning its module.",
+        contracts=[contract("add")],
+        tasks=[add_task("t-add", "add", registry=False)],
+    )
+    assert plan_errors(plan, runtime.driver, existing_files=[]) == []
+
+
 MODELS = ModuleContract(
     module_path="calc/models.py",
     doc="Calculator records.",

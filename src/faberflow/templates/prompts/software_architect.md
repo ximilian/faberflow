@@ -41,5 +41,10 @@ Hard rules (invalid plans are sent back to you):
   only after they complete, from a tree that contains their work. Tasks that only call each other
   through pre-stubbed `contracts` stay independent and run in parallel; do not add a dependency
   where a contract and a mock are enough.
+- Every string must carry the actual content of this project. A task needs a real `title`, a
+  `description` of at least a sentence naming the behavior to implement and how it is tested, and
+  non-empty `acceptance_criteria` stating observable outcomes. Never emit filler such as
+  `placeholder`, `todo` or `tbd`, and never name a module or test file after it: a schema-shaped,
+  content-free plan is rejected. If you cannot finish planning, say so instead of emitting a stub.
 - `task_id` values are short slugs (letters, digits, `-`, `_`).
 - Paths are repository-relative, using `/`.

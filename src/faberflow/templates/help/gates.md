@@ -17,7 +17,10 @@ Nothing is written to the repository before this gate. Check that:
 
 `reject` asks the architect again with your feedback; `abort` ends the session. Plans with missing
 contracts, stubs that are not a single not-implemented declaration, or modules that fail the
-static (Python) or compile (Go) check are sent back to the architect automatically; a missing Go
+static (Python) or compile (Go) check are sent back to the architect automatically; so are
+content-free plans whose tasks have a placeholder title or description, no acceptance criteria, or
+files named after a stand-in (`tests/test_placeholder.py`), because a model that ran out of budget
+otherwise returns one schema-shaped task that no agent can execute. A missing Go
 toolchain or `go.mod` stops planning with an error instead; fix it and resume. After
 three invalid plans the gate offers `retry` (with guidance) or `abort`.
 

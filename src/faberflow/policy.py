@@ -6,6 +6,7 @@ agent can do through Faberflow's tools; they do not sandbox executed code.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -31,12 +32,97 @@ PROTECTED_NAMES = frozenset(
     }
 )
 DOC_SUFFIXES = frozenset({".md"})
+# Text a starved model writes when the schema demands a string and it has
+# nothing left to say. Every field of such a plan is schema-valid, so nothing
+# downstream rejects it: the gate approves a task no agent can execute.
+PLACEHOLDER_WORDS = frozenset(
+    {"placeholder", "todo", "tbd", "fixme", "changeme", "unset", "xxx"}
+)
+# A description shorter than this cannot say what to build. Kept low on
+# purpose: the placeholder check above catches the exhausted-model case, and
+# this floor must never reject a concise but real plan ("Implement calc.add."),
+# because a false rejection costs a planning attempt out of three.
+MIN_DESCRIPTION_WORDS = 3
+_WORD = re.compile(r"[^0-9A-Za-z]+")
 
 
 def is_protected(rel: str) -> bool:
     path = PurePosixPath(rel)
     hidden = any(part.startswith(".") for part in path.parts)
     return hidden or path.name in PROTECTED_NAMES
+
+
+def _words(value: str) -> list[str]:
+    return [word for word in _WORD.split(value) if word]
+
+
+def is_placeholder(value: str) -> bool:
+    """Empty text, or nothing but stand-in tokens."""
+    words = _words(value)
+    return not words or all(w.lower() in PLACEHOLDER_WORDS for w in words)
+
+
+def is_placeholder_path(rel: str) -> bool:
+    """A file whose name is a stand-in (`tests/test_placeholder.py`)."""
+    return bool(
+        {w.lower() for w in _words(PurePosixPath(rel).stem)} & PLACEHOLDER_WORDS
+    )
+
+
+def _task_content_errors(task: TechnicalTask) -> list[str]:
+    """Reject a schema-valid task that describes no work.
+
+    Ownership and contract checks only prove a plan is *structurally* sound. A
+    reasoning-starved model fills every required string with the same token
+    (`placeholder`), points `mutates_modules` at a file it has just read and
+    invents a test file, and that plan passes every other rule here. The human
+    gate then sees one row with nothing to judge, approval dispatches it, and
+    PhaseRed spends its whole iteration budget searching for the literal word
+    before blocking with "no files edited".
+
+    These checks are the last cheap place to catch it: they cost no tokens and
+    their messages go back to the architect as `plan_diagnostics`.
+    """
+    errors: list[str] = []
+    if is_placeholder(task.title):
+        errors.append(
+            f"{task.task_id}: title is a placeholder, not a task name; "
+            "name the units of work this task delivers"
+        )
+    if is_placeholder(task.description):
+        errors.append(
+            f"{task.task_id}: description is a placeholder; describe the "
+            "behavior to implement and how it will be tested"
+        )
+    elif len(_words(task.description)) < MIN_DESCRIPTION_WORDS:
+        errors.append(
+            f"{task.task_id}: description is too short to execute "
+            f"(fewer than {MIN_DESCRIPTION_WORDS} words); describe the "
+            "behavior to implement and how it will be tested"
+        )
+    if not task.acceptance_criteria:
+        errors.append(
+            f"{task.task_id}: acceptance_criteria is empty; state the "
+            "observable outcomes that prove the task is done"
+        )
+    else:
+        stand_ins = [c for c in task.acceptance_criteria if is_placeholder(c)]
+        if len(stand_ins) == len(task.acceptance_criteria):
+            errors.append(
+                f"{task.task_id}: acceptance_criteria are placeholders; "
+                "state the observable outcomes that prove the task is done"
+            )
+    stand_ins = [
+        rel
+        for rel in (*task.mutates_modules, *task.test_files)
+        if is_placeholder_path(rel)
+    ]
+    if stand_ins:
+        errors.append(
+            f"{task.task_id}: {', '.join(stand_ins)} names a placeholder, "
+            "not the module the task implements or the test it writes"
+        )
+    return errors
 
 
 @dataclass(frozen=True)
@@ -98,7 +184,13 @@ def plan_errors(
     by_id = {t.task_id: t for t in plan.tasks}
     contract_modules = {c.module_path for c in plan.contracts}
     existing = set(existing_files) if existing_files is not None else None
+    if is_placeholder(plan.overview):
+        errors.append(
+            "overview is a placeholder; summarise how the objective is "
+            "split across the tasks"
+        )
     for task in plan.tasks:
+        errors.extend(_task_content_errors(task))
         for dep in task.depends_on:
             if dep == task.task_id:
                 errors.append(f"{task.task_id}: depends on itself")
