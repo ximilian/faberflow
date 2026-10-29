@@ -475,6 +475,12 @@ class PythonDriver(LanguageDriver):
             or name == "conftest.py"
         )
 
+    def package_facade(self, filepath: str) -> str | None:
+        path = PurePosixPath(filepath)
+        if path.name != "__init__.py" or self.is_test_file(filepath):
+            return None
+        return str(path.parent)
+
     def check_syntax(self, source: str, filepath: str) -> None:
         try:
             ast.parse(source, filename=filepath)

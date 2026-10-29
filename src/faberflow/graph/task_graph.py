@@ -19,8 +19,10 @@ from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
 from faberflow.harness import (
     GuardedResult,
+    RedVerdict,
     evaluate_red,
     failure_signature,
+    foreign_stubs,
     run_guarded,
 )
 from faberflow.policy import AccessPolicy
@@ -126,6 +128,18 @@ def revert_unexpected(worktree: Path, policy: AccessPolicy) -> list[str]:
             )
             (worktree / rel).unlink(missing_ok=True)
     return unexpected
+
+
+def foreign_stub_reason(state: TDDTaskState, foreign: list[str]) -> str:
+    owned = ", ".join(state.task.mutates_modules)
+    return (
+        f"Tests reach not-implemented stubs of {', '.join(foreign)}, which "
+        f"this task does not own, so no change to {owned} can make them "
+        "pass. Test only the behaviour of the owned modules; for symbols of "
+        "other modules assert only that they are importable or re-exported, "
+        "or mock them. If the task truly needs their behaviour, the plan is "
+        "missing a `depends_on` on the task that owns them."
+    )
 
 
 def red_policy(task: TechnicalTask) -> AccessPolicy:
@@ -407,6 +421,15 @@ def build_task_graph(
             return paused
         result = guarded.result
         verdict = evaluate_red(result)
+        if verdict.accepted:
+            foreign = foreign_stubs(
+                result,
+                rt.driver.test_profile,
+                state.task.mutates_modules,
+                [c.module_path for c in state.contracts],
+            )
+            if foreign:
+                verdict = RedVerdict(False, foreign_stub_reason(state, foreign))
         if verdict.accepted:
             git.commit_all(
                 worktree,

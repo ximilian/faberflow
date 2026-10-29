@@ -392,3 +392,11 @@ def test_test_file_detection_and_targets(py: PythonDriver) -> None:
     assert py.is_test_file("tests/__init__.py")
     assert not py.is_test_file("pkg/x.py")
     assert py.test_targets(["b.py", "a.py", "README.md"]) == ["a.py", "b.py"]
+
+
+def test_package_facade_is_the_package_of_an_init_module(
+    py: PythonDriver,
+) -> None:
+    assert py.package_facade("src/pkg/__init__.py") == "src/pkg"
+    assert py.package_facade("src/pkg/mod.py") is None
+    assert py.package_facade("tests/__init__.py") is None

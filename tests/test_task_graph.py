@@ -168,6 +168,79 @@ def test_red_rejects_missing_or_unchanged_test_files_without_running_pytest(
     )
 
 
+REACHES_MUL = (
+    "from calc.add import add\nfrom calc.mul import mul\n\n\n"
+    "def test_add():\n    assert add(2, 3) == 5\n\n\n"
+    "def test_mul():\n    assert mul(2, 3) == 6\n"
+)
+
+
+def _prepare_beside_mul(rt: Runtime) -> tuple[TDDTaskState, dict]:
+    """t-add, with calc/mul.py stubbed by a contract another task owns."""
+    (rt.paths.root / "calc" / "mul.py").write_text(
+        contract("mul").symbols[0].code
+    )
+    state, config = _prepare(rt, "add")
+    contracts = [contract("add"), contract("mul")]
+    return state.model_copy(update={"contracts": contracts}), config
+
+
+def _red_reaching_mul(fake_suite: FakeSuite, times: int) -> list[str]:
+    original_red = fake_suite.phase_red
+    feedbacks: list[str] = []
+
+    def reaches_mul(task, contracts, feedback, cfg, audit=None):
+        feedbacks.append(feedback)
+        if len(feedbacks) > times:
+            return original_red(task, contracts, feedback, cfg, audit)
+        fake_suite.calls.append(("phase_red", task.task_id))
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=REACHES_MUL,
+        )
+        return report("tests written", ["tests/test_add.py"])
+
+    fake_suite.phase_red = reaches_mul  # type: ignore[method-assign]
+    return feedbacks
+
+
+def test_red_rejects_tests_that_reach_another_tasks_stubs(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """Regression: a facade's red tests ran sibling stubs it cannot fix."""
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare_beside_mul(runtime)
+    feedbacks = _red_reaching_mul(fake_suite, times=1)
+    _run(graphs.task, state, config)
+
+    final = _state_of(graphs.task, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.red_retries == 1
+    assert "not-implemented stubs of calc/mul.py" in feedbacks[1]
+    log = git(Path(state.worktree_path), "log", "--format=%s")
+    assert log.count("red phase") == 1
+
+
+def test_red_blocks_when_tests_keep_reaching_another_tasks_stubs(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare_beside_mul(runtime)
+    _red_reaching_mul(fake_suite, times=10)
+    _run(graphs.task, state, config)
+
+    assert graphs.task.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    blocked = _state_of(graphs.task, config)
+    assert blocked.red_retries == runtime.limits.max_red_retries
+    assert "calc/mul.py" in blocked.blocker_reason
+    assert "`depends_on`" in blocked.blocker_reason
+    assert "red phase" not in git(
+        Path(state.worktree_path), "log", "--format=%s"
+    )
+
+
 def test_syntax_error_recovery_injects_error(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:

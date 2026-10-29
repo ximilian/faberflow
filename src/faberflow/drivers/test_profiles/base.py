@@ -26,3 +26,7 @@ class TestProfile(ABC):
         stable across runs and must not depend on timings or paths, so both
         `failure_signature` and the setup baseline diff can rely on them.
         """
+
+    def not_implemented_sources(self, output: str) -> frozenset[str]:
+        """Source files whose not-implemented stubs the failures reached."""
+        return frozenset()

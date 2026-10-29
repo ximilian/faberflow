@@ -20,7 +20,10 @@ contracts, stubs that are not a single not-implemented declaration, or modules t
 static (Python) or compile (Go) check are sent back to the architect automatically; so are
 content-free plans whose tasks have a placeholder title or description, no acceptance criteria, or
 files named after a stand-in (`tests/test_placeholder.py`), because a model that ran out of budget
-otherwise returns one schema-shaped task that no agent can execute. A missing Go
+otherwise returns one schema-shaped task that no agent can execute. A facade task (a Python
+`__init__.py`) that does not depend on every task writing a module in its package is sent back
+too: its tests reach those implementations, so run in parallel it could only block on their
+stubs. A missing Go
 toolchain or `go.mod` stops planning with an error instead; fix it and resume. After
 three invalid plans the gate offers `retry` (with guidance) or `abort`.
 
@@ -35,6 +38,7 @@ lists them:
 | Blocker | What to do |
 | --- | --- |
 | Red rejected / green attempts exhausted / syntax ceiling | Read the reason and inspect the worktree. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified), or `abort` |
+| Red rejected: tests reach not-implemented stubs of modules the task does not own | The tests exercise another task's work, which no change in this task can finish. `retry` asking for tests of the owned modules only, or merge the owning task's completed branch into the task worktree, commit, and `resume`. If the task really needs that work, the plan is missing a `depends_on` |
 | PhaseGreen reports a defective test | The agent called `report_test_defect`: a test contradicts the task's acceptance criteria and it may not edit tests. Fix the test (or the acceptance criteria) in the task worktree, commit it, then `resume` |
 | PhaseGreen edited nothing twice, or the same failure repeated | If the tests still fail on the untouched stubs (`NotImplementedError`), the agent never reached the writing step: check its log for repeated fruitless searches, raise `llm.max_tool_iterations`, or implement the owned modules yourself and `resume`. Otherwise the tests and the implementation disagree: inspect the test against the acceptance criteria, fix whichever is wrong, then `resume` |
 | Test command could not start (or the Python toolchain/pytest is missing), or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification. A start failure stops the whole run with exit code 1 and no new tasks start; tasks that were still going stop before their next agent call (`halted`). After the fix, `faberflow run --resume` and pick *Resume all* |

@@ -170,6 +170,52 @@ def _transitive_dependencies(
     return seen
 
 
+def _facade_errors(
+    plan: ArchitecturePlan,
+    driver: LanguageDriver,
+    by_id: dict[str, TechnicalTask],
+) -> list[str]:
+    """A package facade must wait for every task writing that package.
+
+    Its tests reach the re-exported implementations, which only exist once
+    those tasks merged; run in parallel, it blocks on their stubs.
+    """
+    errors: list[str] = []
+    for task in plan.tasks:
+        deps = _transitive_dependencies(task.task_id, by_id)
+        packages = sorted(
+            {
+                package
+                for rel in task.mutates_modules
+                if (package := driver.package_facade(rel)) is not None
+            }
+        )
+        for package in packages:
+            missing = [
+                other.task_id
+                for other in plan.tasks
+                if other.task_id != task.task_id
+                and other.task_id not in deps
+                # Never demand a cycle: that task builds on the facade.
+                and task.task_id
+                not in _transitive_dependencies(other.task_id, by_id)
+                and any(
+                    driver.handles(rel)
+                    and not driver.is_test_file(rel)
+                    and PurePosixPath(rel).is_relative_to(package)
+                    for rel in other.mutates_modules
+                )
+            ]
+            if missing:
+                errors.append(
+                    f"{task.task_id}: re-exports package {package} but does "
+                    f"not depend on {', '.join(missing)}, which write "
+                    "modules in it; list them earlier and add them to "
+                    "`depends_on`, since the facade's tests run their code"
+                )
+    return errors
+
+
 def plan_errors(
     plan: ArchitecturePlan,
     driver: LanguageDriver,
@@ -241,6 +287,7 @@ def plan_errors(
                         f"production files; add a contract for {rel} or list "
                         "the task that creates it in `depends_on`)"
                     )
+    errors.extend(_facade_errors(plan, driver, by_id))
     owned = {m for t in plan.tasks for m in t.mutates_modules}
     for contract in plan.contracts:
         if contract.module_path not in owned:

@@ -308,6 +308,67 @@ def test_plan_accepts_actionable_task_content(runtime: Runtime) -> None:
     assert plan_errors(plan, runtime.driver, existing_files=[]) == []
 
 
+def _facade_plan(*facade_deps: str, add_deps: tuple[str, ...] = ()):
+    tasks = [
+        add_task("t-add", "add", registry=False).model_copy(
+            update={"depends_on": list(add_deps)}
+        ),
+        add_task("t-mul", "mul", registry=False),
+        add_task("t-api", "api", registry=False).model_copy(
+            update={
+                "mutates_modules": ["calc/__init__.py"],
+                "depends_on": list(facade_deps),
+            }
+        ),
+    ]
+    return ArchitecturePlan(
+        overview="o", contracts=[contract("add"), contract("mul")], tasks=tasks
+    )
+
+
+def test_plan_requires_a_facade_to_depend_on_its_package_writers(
+    runtime: Runtime,
+) -> None:
+    """Regression: a parallel facade task blocked on its siblings' stubs."""
+    errors = plan_errors(_facade_plan(), runtime.driver)
+    assert any(
+        "t-api: re-exports package calc but does not depend on t-add, t-mul"
+        in e
+        for e in errors
+    ), errors
+
+    assert plan_errors(_facade_plan("t-add", "t-mul"), runtime.driver) == []
+
+
+def test_plan_accepts_a_facade_reaching_writers_transitively(
+    runtime: Runtime,
+) -> None:
+    plan = _facade_plan("t-mul")
+    tasks = [
+        t.model_copy(update={"depends_on": ["t-add"]})
+        if t.task_id == "t-mul"
+        else t
+        for t in plan.tasks
+    ]
+    plan = plan.model_copy(update={"tasks": tasks})
+    assert plan_errors(plan, runtime.driver) == []
+
+
+def test_plan_facade_rule_never_demands_a_cycle(runtime: Runtime) -> None:
+    facade = add_task("t-api", "api", registry=False).model_copy(
+        update={"mutates_modules": ["calc/__init__.py"]}
+    )
+    builds_on_facade = add_task("t-add", "add", registry=False).model_copy(
+        update={"depends_on": ["t-api"]}
+    )
+    plan = ArchitecturePlan(
+        overview="o",
+        contracts=[contract("add")],
+        tasks=[facade, builds_on_facade],
+    )
+    assert plan_errors(plan, runtime.driver) == []
+
+
 MODELS = ModuleContract(
     module_path="calc/models.py",
     doc="Calculator records.",

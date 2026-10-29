@@ -99,6 +99,10 @@ class LanguageDriver(ABC):
     @abstractmethod
     def is_test_file(self, filepath: str) -> bool: ...
 
+    def package_facade(self, filepath: str) -> str | None:
+        """Package directory `filepath` re-exports, if it is a facade."""
+        return None
+
     @abstractmethod
     def check_syntax(self, source: str, filepath: str) -> None:
         """Raise ASTParseError if `source` does not parse."""

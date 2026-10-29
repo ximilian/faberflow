@@ -11,3 +11,4 @@ dist/
 .github/copilot-instructions.md
 .enola
 .vscode
+.github/context-mode

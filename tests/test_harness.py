@@ -17,6 +17,7 @@ from faberflow.harness import (
     build_command,
     evaluate_red,
     failure_signature,
+    foreign_stubs,
     run_guarded,
 )
 from faberflow.state import TestOutcome, TestResult
@@ -572,3 +573,42 @@ def test_go_profile_reads_failed_test_ids_including_subtests() -> None:
     assert GO.failed_test_ids(output) == frozenset(
         {"TestAdd", "TestAdd/negative", "TestDiv"}
     )
+
+
+# Shape of a facade test reaching a sibling task's stub (tui-jira log).
+PY_FOREIGN_STUB = """F                                                                        [100%]
+=================================== FAILURES ===================================
+_____________ test_default_date_window_is_reachable_and_documented _____________
+>       window = namespace["default_date_window"](CLOCK)
+tests/test_ui_history_public_api.py:197: 
+>       raise NotImplementedError
+E       NotImplementedError
+src/pkg/history_data.py:68: NotImplementedError
+___________________________________ test_add ___________________________________
+>       raise NotImplementedError
+E       NotImplementedError
+src/pkg/__init__.py:3: NotImplementedError
+=========================== short test summary info ============================
+FAILED tests/test_ui_history_public_api.py::test_default_date_window_is_reachable_and_documented
+FAILED tests/test_ui_history_public_api.py::test_add
+2 failed in 0.01s
+"""
+
+
+def test_python_profile_reads_the_sources_of_reached_stubs() -> None:
+    assert PY.not_implemented_sources(PY_FOREIGN_STUB) == frozenset(
+        {"src/pkg/history_data.py", "src/pkg/__init__.py"}
+    )
+    assert PY.not_implemented_sources(PY_ASSERT) == frozenset()
+    assert GO.not_implemented_sources(PY_FOREIGN_STUB) == frozenset()
+
+
+def test_foreign_stubs_names_only_unowned_contract_modules() -> None:
+    result = _result(PY_FOREIGN_STUB, TestOutcome.NOT_IMPLEMENTED)
+    contracts = ["src/pkg/history_data.py", "src/pkg/__init__.py"]
+    assert foreign_stubs(result, PY, ["src/pkg/__init__.py"], contracts) == [
+        "src/pkg/history_data.py"
+    ]
+    # A stub outside the plan's contracts is not another task's work.
+    assert foreign_stubs(result, PY, ["src/pkg/__init__.py"], []) == []
+    assert foreign_stubs(result, PY, contracts, contracts) == []

@@ -6,6 +6,7 @@ import errno
 import hashlib
 import re
 import shlex
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -94,6 +95,20 @@ def failure_signature(result: TestResult, profile: TestProfile) -> str:
     detail = first_e.group(1).strip() if first_e else ""
     payload = "\n".join([result.outcome.value, *tests, detail])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def foreign_stubs(
+    result: TestResult,
+    profile: TestProfile,
+    owned: Iterable[str],
+    contract_modules: Iterable[str],
+) -> list[str]:
+    """Contracted modules of other tasks whose stubs the failures reached.
+
+    The task cannot implement them, so such a red state can never go green.
+    """
+    reached = profile.not_implemented_sources(result.output)
+    return sorted((reached & set(contract_modules)) - set(owned))
 
 
 def evaluate_red(result: TestResult) -> RedVerdict:
