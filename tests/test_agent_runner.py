@@ -781,7 +781,9 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
     )
     assert suite.business_analyst("obj", context) == requirements
     assert (
-        suite.software_architect("obj", context, requirements, "smaller", cfg)
+        suite.software_architect(
+            "obj", context, requirements, "smaller", cfg
+        ).output
         == plan
     )
     assert "Reviewer feedback" in model.seen[-2][1].content

@@ -50,6 +50,7 @@ from faberflow.state import (
     ProjectContext,
     RecoveryKind,
     Requirements,
+    RunOutcome,
     SuiteBaseline,
     TaskDispatch,
     TaskRecord,
@@ -77,6 +78,13 @@ GATE_DECISION_FIELD = {
     GATE_INTEGRATION: "integration_decision",
 }
 _ACTIVE = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.BLOCKED)
+# A plan extracted after the tool budget ran out is often a placeholder; a
+# retry told only what was invalid would explore the same way and run out again.
+PLAN_EXHAUSTED_NOTE = (
+    "you used the whole tool-call budget (llm.max_tool_iterations) reading "
+    "files before answering; read only the files the plan depends on, then "
+    "return the complete plan"
+)
 ENVIRONMENT_RECOVERIES = (RecoveryKind.INFRA, RecoveryKind.HALTED)
 
 
@@ -344,7 +352,7 @@ def build_master_graph(
 
         def design() -> dict[str, Any]:
             try:
-                plan = rt.suite.software_architect(
+                run = rt.suite.software_architect(
                     state.objective,
                     context,
                     requirements,
@@ -355,7 +363,15 @@ def build_master_graph(
                 )
             except StructuredOutputError as exc:
                 return {"errors": exc.errors}
-            return {"plan": plan.model_dump(mode="json")}
+            assert run.output is not None
+            return {
+                "plan": run.output.model_dump(mode="json"),
+                **(
+                    {"exhausted": True}
+                    if run.outcome is RunOutcome.EXHAUSTED
+                    else {}
+                ),
+            }
 
         _attempt, done = operations.run_once(
             root,
@@ -377,6 +393,8 @@ def build_master_graph(
             if plan is not None
             else done["errors"]
         )
+        if errors and done.get("exhausted"):
+            errors = [PLAN_EXHAUSTED_NOTE, *errors]
         if plan is not None and not errors:
             return {
                 **progress,

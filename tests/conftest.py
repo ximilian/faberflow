@@ -23,6 +23,7 @@ from faberflow.state import (
     ModuleContract,
     ProjectContext,
     Requirements,
+    RunOutcome,
     SymbolStub,
     SyntaxIssue,
     TechnicalTask,
@@ -168,15 +169,17 @@ class FakeSuite:
 
     def software_architect(
         self, objective, context, requirements, feedback, config, audit=None
-    ) -> ArchitecturePlan:
+    ) -> AgentRun[ArchitecturePlan]:
         self.calls.append(("software_architect", feedback))
-        return ArchitecturePlan(
-            overview="Split into one task per operation.",
-            contracts=[contract(op) for op in self.ops],
-            tasks=[
-                add_task(f"t-{op}", op, registry=not self.disjoint)
-                for op in self.ops
-            ],
+        return AgentRun(
+            output=ArchitecturePlan(
+                overview="Split into one task per operation.",
+                contracts=[contract(op) for op in self.ops],
+                tasks=[
+                    add_task(f"t-{op}", op, registry=not self.disjoint)
+                    for op in self.ops
+                ],
+            )
         )
 
     def phase_red(self, task, contracts, feedback, config, audit=None):
@@ -285,26 +288,40 @@ def fake_suite() -> FakeSuite:
 
 
 def script_architect(fake_suite: FakeSuite, modes: list[str]) -> None:
-    """Each architect call pops a mode: `schema`, `ownership` or valid."""
+    """Each architect call pops a mode: `schema`, `ownership`, `exhausted`
+    (ownership-invalid after the tool budget ran out), `exhausted-valid` or
+    valid."""
     original = fake_suite.software_architect
 
     def architect(
         objective, context, requirements, feedback, config, audit=None
     ):
-        plan = original(
+        run = original(
             objective, context, requirements, feedback, config, audit
         )
+        plan = run.output
         mode = modes.pop(0) if modes else "valid"
         if mode == "schema":
             raise StructuredOutputError(
                 "ArchitecturePlan", ["tasks: List should have at least 1 item"]
             )
-        if mode == "ownership":
+        if mode == "exhausted-valid":
+            return AgentRun(output=plan, outcome=RunOutcome.EXHAUSTED)
+        if mode in ("ownership", "exhausted"):
             bad = plan.tasks[0].model_copy(
                 update={"mutates_modules": ["pyproject.toml"]}
             )
-            return plan.model_copy(update={"tasks": [bad, *plan.tasks[1:]]})
-        return plan
+            return AgentRun(
+                output=plan.model_copy(
+                    update={"tasks": [bad, *plan.tasks[1:]]}
+                ),
+                outcome=(
+                    RunOutcome.EXHAUSTED
+                    if mode == "exhausted"
+                    else RunOutcome.COMPLETED
+                ),
+            )
+        return run
 
     fake_suite.software_architect = architect  # type: ignore[method-assign]
 

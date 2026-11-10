@@ -68,7 +68,8 @@ def test_every_agent_and_tool_defines_activity_presentation(
     )
     ctx = ProjectContext(language="python")
     req = suite.business_analyst("obj", ctx)
-    plan = suite.software_architect("obj", ctx, req, "", {})
+    plan = suite.software_architect("obj", ctx, req, "", {}).output
+    assert plan is not None
     task = plan.tasks[0]
     suite.phase_red(task, [], "", {})
     suite.phase_green(task, [], {}, "", {})

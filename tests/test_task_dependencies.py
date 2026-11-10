@@ -9,6 +9,7 @@ import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from faberflow import git
+from faberflow.agents import AgentRun
 from faberflow.config import load_config
 from faberflow.contracts import apply_contracts, interface_violations
 from faberflow.drivers import LANGUAGES
@@ -79,15 +80,15 @@ def _approve(graphs) -> None:
 def _depend_mul_on_add(fake_suite: FakeSuite) -> None:
     original = fake_suite.software_architect
 
-    def architect(*args, **kwargs) -> ArchitecturePlan:
-        plan = original(*args, **kwargs)
+    def architect(*args, **kwargs) -> AgentRun[ArchitecturePlan]:
+        plan = original(*args, **kwargs).output
         tasks = [
             t.model_copy(update={"depends_on": ["t-add"]})
             if t.task_id == "t-mul"
             else t
             for t in plan.tasks
         ]
-        return plan.model_copy(update={"tasks": tasks})
+        return AgentRun(output=plan.model_copy(update={"tasks": tasks}))
 
     fake_suite.software_architect = architect  # type: ignore[method-assign]
 
@@ -95,15 +96,15 @@ def _depend_mul_on_add(fake_suite: FakeSuite) -> None:
 def _depend_sub_on_add_and_mul(fake_suite: FakeSuite) -> None:
     original = fake_suite.software_architect
 
-    def architect(*args, **kwargs) -> ArchitecturePlan:
-        plan = original(*args, **kwargs)
+    def architect(*args, **kwargs) -> AgentRun[ArchitecturePlan]:
+        plan = original(*args, **kwargs).output
         tasks = [
             t.model_copy(update={"depends_on": ["t-add", "t-mul"]})
             if t.task_id == "t-sub"
             else t
             for t in plan.tasks
         ]
-        return plan.model_copy(update={"tasks": tasks})
+        return AgentRun(output=plan.model_copy(update={"tasks": tasks}))
 
     fake_suite.software_architect = architect  # type: ignore[method-assign]
 

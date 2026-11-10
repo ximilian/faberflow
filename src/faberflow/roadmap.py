@@ -327,8 +327,8 @@ def pending_actions(
         if p.status is FeatureStatus.AWAITING_MERGE
     ]
     return actions + [
-        f"Feature {p.feature.feature_id!r} was aborted and its session id "
-        "cannot be reused: rename it in the roadmap to start it again."
+        f"Feature {p.feature.feature_id!r} was aborted: run `faberflow reset "
+        f"-s {p.session_id}` (or rename it in the roadmap) to start it again."
         for p in progress
         if p.status is FeatureStatus.ABORTED
     ]

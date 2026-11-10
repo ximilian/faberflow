@@ -83,7 +83,7 @@ class AgentSuite(Protocol):
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> ArchitecturePlan: ...
+    ) -> AgentRun[ArchitecturePlan]: ...
 
     def phase_red(
         self,
@@ -178,7 +178,7 @@ class LLMAgentSuite:
         config: RunnableConfig,
         schema: type[T],
         activity: Activity,
-    ) -> T:
+    ) -> AgentRun[T]:
         """Planning roles: their structured answer is the product."""
         run = self.engines.for_agent(agent).run(
             self._spec(agent, role, audit, activity),
@@ -188,7 +188,7 @@ class LLMAgentSuite:
         )
         if run.output is None:
             raise RuntimeError(f"{agent.value} returned no structured output")
-        return run.output
+        return run
 
     def _work(
         self,
@@ -210,7 +210,7 @@ class LLMAgentSuite:
         context: ProjectContext,
         audit: AuditHook | None = None,
     ) -> Requirements:
-        return self._ask(
+        run = self._ask(
             AgentName.BUSINESS_ANALYST,
             None,
             audit,
@@ -220,6 +220,8 @@ class LLMAgentSuite:
             Requirements,
             Activity("📋", "Analyzing requirements"),
         )
+        assert run.output is not None
+        return run.output
 
     def software_architect(
         self,
@@ -229,7 +231,7 @@ class LLMAgentSuite:
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> ArchitecturePlan:
+    ) -> AgentRun[ArchitecturePlan]:
         instruction = (
             f"# Objective\n{objective}\n\n"
             f"# Requirements\n{requirements.model_dump_json(indent=2)}\n\n"

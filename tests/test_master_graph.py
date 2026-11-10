@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from faberflow.agents import AgentRun
 from faberflow.audit import INVOCATION, AuditLog
 from faberflow.config import load_config
 from faberflow.drivers.go_driver import GoToolchainError
@@ -334,13 +335,16 @@ def test_invalid_plans_are_sent_back_to_the_architect(
     original = fake_suite.software_architect
 
     def sloppy_architect(*args, **kwargs):
-        plan = original(*args, **kwargs)
+        run = original(*args, **kwargs)
         if len(fake_suite.calls) > 2:
-            return plan
+            return run
+        plan = run.output
         bad = plan.tasks[0].model_copy(
             update={"mutates_modules": ["pyproject.toml"]}
         )
-        return plan.model_copy(update={"tasks": [bad, *plan.tasks[1:]]})
+        return AgentRun(
+            output=plan.model_copy(update={"tasks": [bad, *plan.tasks[1:]]})
+        )
 
     fake_suite.software_architect = sloppy_architect  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
@@ -356,10 +360,10 @@ def test_unstubbed_new_modules_in_plan_are_sent_back_to_the_architect(
     original = fake_suite.software_architect
 
     def unstubbed_architect(*args, **kwargs):
-        plan = original(*args, **kwargs)
+        run = original(*args, **kwargs)
         if len(fake_suite.calls) > 2:
-            return plan
-        return plan.model_copy(update={"contracts": []})
+            return run
+        return AgentRun(output=run.output.model_copy(update={"contracts": []}))
 
     fake_suite.software_architect = unstubbed_architect  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
@@ -579,7 +583,7 @@ def test_setup_runs_the_suite_before_committing_a_stub(
     ):
         plan = original(
             objective, context, requirements, feedback, config, audit
-        )
+        ).output
         # Every attempt stubs a new public declaration into a module whose
         # public surface a pre-existing test pins.
         plan.contracts.append(
@@ -597,7 +601,7 @@ def test_setup_runs_the_suite_before_committing_a_stub(
                 exports=["register_add"],
             )
         )
-        return plan
+        return AgentRun(output=plan)
 
     fake_suite.software_architect = architect  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
@@ -662,7 +666,7 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
     ):
         plan = original_architect(
             objective, context, requirements, feedback, config, audit
-        )
+        ).output
         # t-mul owns the pre-existing test, the way ui-facade-exports owned
         # test_ui_public_api.py without depending on the tasks it pinned.
         tasks = [
@@ -678,7 +682,7 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
             else task
             for task in plan.tasks
         ]
-        return plan.model_copy(update={"tasks": tasks})
+        return AgentRun(output=plan.model_copy(update={"tasks": tasks}))
 
     def red(task, contracts, feedback, config, audit=None):
         run = original_red(task, contracts, feedback, config, audit)
@@ -944,6 +948,31 @@ def test_invalid_plans_get_bounded_feedback(
     assert "human-owned" in feedback[2] and "at least 1 item" not in feedback[2]
     state = _state(graphs)
     assert state.plan is not None and state.plan_attempts == 0
+
+
+def test_exhausted_architect_is_told_to_stop_exploring(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    script_architect(fake_suite, ["exhausted", "ownership"])
+    start_master(graphs, SESSION, "objective")
+    feedback = _architect_feedback(fake_suite)
+    assert len(feedback) == 3
+    assert "llm.max_tool_iterations" in feedback[1]
+    assert "human-owned" in feedback[1]
+    # Only the run that actually ran out is told so.
+    assert "llm.max_tool_iterations" not in feedback[2]
+
+
+def test_valid_plan_after_exhaustion_is_accepted(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    script_architect(fake_suite, ["exhausted-valid"])
+    start_master(graphs, SESSION, "objective")
+    assert len(_architect_feedback(fake_suite)) == 1
+    state = _state(graphs)
+    assert state.plan is not None and not state.plan_diagnostics
 
 
 @pytest.mark.parametrize("mode", ["schema", "ownership"])

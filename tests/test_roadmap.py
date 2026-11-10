@@ -252,12 +252,14 @@ def test_progress_walks_from_not_started_to_merged() -> None:
     assert pending_actions(merged, "main") == []
 
 
-def test_aborted_features_block_their_dependants_and_ask_for_a_rename() -> None:
+def test_aborted_features_block_their_dependants_and_ask_for_a_reset() -> None:
     aborted = _state(MasterPhase.ABORTED, error="plan rejected")
     progress = _progress({"billing-v1-invoice-model": aborted}, set())
     assert progress[0].status is FeatureStatus.ABORTED
     assert progress[1].status is FeatureStatus.WAITING
-    assert "rename" in idle_reason(progress[:2], "main")
+    reason = idle_reason(progress[:2], "main")
+    assert "faberflow reset -s billing-v1-invoice-model" in reason
+    assert "rename" in reason
 
 
 def test_milestone_complete_message() -> None:
