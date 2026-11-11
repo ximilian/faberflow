@@ -109,7 +109,11 @@ from faberflow.state import (
     TaskStatus,
     TDDTaskState,
 )
-from faberflow.workshop import WorkshopError, install_into_sandbox
+from faberflow.workshop import (
+    WorkshopError,
+    install_into_sandbox,
+    sandbox_uri,
+)
 from faberflow.workshop import bootstrap as run_bootstrap
 from faberflow.worktree import WorktreeSafetyError
 
@@ -276,8 +280,9 @@ def bootstrap() -> None:
         run_bootstrap(paths, config, lambda msg: console.print(f"• {msg}"))
         console.print(
             "\nEnter the sandbox with "
-            f"[bold]workshop shell {config.sandbox.name}[/], then run "
-            '[bold]faberflow run -s <session> -o "<objective>"[/].'
+            f"[bold]workshop shell {config.sandbox.name}[/] (or open in "
+            "VS Code with [bold]code --folder-uri $(faberflow uri)[/]), "
+            'then run [bold]faberflow run -s <session> -o "<objective>"[/].'
         )
         console.print(
             "\nTo plan a whole milestone, create a roadmap with "
@@ -296,6 +301,28 @@ def install() -> None:
         install_into_sandbox(
             paths, config, lambda msg: console.print(f"• {msg}")
         )
+
+
+@app.command(epilog="Example: code --folder-uri $(faberflow uri)")
+def uri(
+    ssh: Annotated[
+        bool,
+        typer.Option(
+            "--ssh",
+            "--host",
+            "-H",
+            help=(
+                "Print the sandbox SSH hostname instead of the VS Code "
+                "folder URI."
+            ),
+        ),
+    ] = False,
+) -> None:
+    r"""\[host] Print the VS Code Remote-SSH URI or hostname of the sandbox."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        config = load_config(paths)
+        console.print(sandbox_uri(paths, config, ssh=ssh))
 
 
 # ------------------------------------------------------- sandbox commands

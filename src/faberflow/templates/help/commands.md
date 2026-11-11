@@ -15,6 +15,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `--force` | off | Overwrite existing Faberflow files (config, style guide, prompts, docs, README); `.gitignore` entries are added either way |
 | `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, install Faberflow in the sandbox (`faberflow help environment`), report orphaned worktrees. Safe to repeat; re-run it to push a newer Faberflow into the sandbox |
 | `install` (host) | none | | Install this Faberflow build into a running sandbox only; no launch, mounts, apt or state linking. Fails if the sandbox is not running (run `bootstrap` first) |
+| `uri` (host) | `-H, --host, --ssh` | off | Print the VS Code Remote-SSH folder URI (`vscode-remote://ssh-remote+<hostname>/project`) of the running sandbox, or with `--ssh` / `--host` / `-H` only the sandbox SSH hostname (`<workshop>.<project>.wp`) |
 | `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
 | | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
 | | `--resume` | off | List blocked task threads and resume / retry / abort one; with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |

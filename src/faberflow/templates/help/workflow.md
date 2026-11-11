@@ -24,7 +24,7 @@ faberflow init                # config, style guide, prompts, docs, .gitignore e
 $EDITOR .faberflow/config.yaml .faberflow/project_style.md   # test_command, model, limits
 git add -A && git commit -m "chore: faberflow init"
 faberflow bootstrap           # create/launch the Workshop, link state.db, install faberflow in it
-workshop shell faberflow      # enter the sandbox (the name is sandbox.name in the config)
+workshop shell faberflow      # enter the sandbox (or: code --folder-uri $(faberflow uri))
 faberflow version             # runs inside the sandbox
 ```
 

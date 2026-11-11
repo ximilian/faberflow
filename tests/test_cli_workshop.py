@@ -46,6 +46,7 @@ from faberflow.workshop import (
     install_into_sandbox,
     preflight_orphan_check,
     project_state_slug,
+    sandbox_uri,
 )
 from faberflow.worktree import WorktreeManager, WorktreeSafetyError
 from tests.conftest import git, script_architect
@@ -238,10 +239,16 @@ def test_render_document_counts_diagrams() -> None:
 
 
 class FakeWorkshop(WorkshopClient):
-    def __init__(self, project: Path, status: str | None = None) -> None:
+    def __init__(
+        self,
+        project: Path,
+        status: str | None = None,
+        hostname: str | None = "faberflow.demo.wp",
+    ) -> None:
         super().__init__(project)
         self.commands: list[tuple[str, ...]] = []
         self._status = status
+        self._hostname = hostname
         self.sandbox_home = project.parent / "sandbox-home"
 
     def available(self) -> bool:
@@ -256,6 +263,8 @@ class FakeWorkshop(WorkshopClient):
             if self._status is None:
                 return subprocess.CompletedProcess(args, 1, "", "not found")
             stdout = f"name: faberflow\nstatus: {self._status}\n"
+            if self._hostname is not None:
+                stdout += f"hostname: {self._hostname}\n"
         if args[0] == "exec" and "printf" in args[-1]:
             target = (
                 self.sandbox_home
@@ -487,6 +496,62 @@ def test_install_only_touches_the_installed_faberflow(
         "refreshed prompt templates: phase_green.md" in m for m in messages
     )
     assert "write_whole_file" in stale_prompt.read_text()
+
+
+def test_sandbox_uri_and_cli_command(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(project)
+    ready = FakeWorkshop(project.root, status="Ready")
+    assert ready.hostname("faberflow") == "faberflow.demo.wp"
+    assert (
+        sandbox_uri(project, config, client=ready)
+        == "vscode-remote://ssh-remote+faberflow.demo.wp/project"
+    )
+    assert (
+        sandbox_uri(project, config, ssh=True, client=ready)
+        == "faberflow.demo.wp"
+    )
+
+    class Missing(FakeWorkshop):
+        def available(self) -> bool:
+            return False
+
+    with pytest.raises(WorkshopError, match="not installed"):
+        sandbox_uri(project, config, client=Missing(project.root))
+
+    stopped = FakeWorkshop(project.root, status="Stopped")
+    with pytest.raises(WorkshopError, match=r"not running.*bootstrap"):
+        sandbox_uri(project, config, client=stopped)
+
+    no_host = FakeWorkshop(project.root, status="Ready", hostname="")
+    assert no_host.hostname("faberflow") is None
+    with pytest.raises(WorkshopError, match="did not report a hostname"):
+        sandbox_uri(project, config, client=no_host)
+
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr(
+        "faberflow.workshop.WorkshopClient",
+        lambda root: FakeWorkshop(root, status="Ready"),
+    )
+    res = runner.invoke(app, ["uri"])
+    assert res.exit_code == 0, res.output
+    assert (
+        res.output.strip()
+        == "vscode-remote://ssh-remote+faberflow.demo.wp/project"
+    )
+    for flag in ("--ssh", "--host", "-H"):
+        res_ssh = runner.invoke(app, ["uri", flag])
+        assert res_ssh.exit_code == 0, res_ssh.output
+        assert res_ssh.output.strip() == "faberflow.demo.wp"
+
+    monkeypatch.setattr(
+        "faberflow.workshop.WorkshopClient",
+        lambda root: FakeWorkshop(root, status=None),
+    )
+    failed = runner.invoke(app, ["uri"])
+    assert failed.exit_code == 1
+    assert "not running" in failed.output
 
 
 def test_state_slug_separates_same_named_projects(tmp_path: Path) -> None:

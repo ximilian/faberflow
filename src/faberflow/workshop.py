@@ -53,19 +53,34 @@ class WorkshopClient:
             raise WorkshopError(f"workshop {' '.join(args)} failed: {output}")
         return proc
 
-    def status(self, name: str) -> str | None:
+    def info(self, name: str) -> dict[str, str] | None:
         proc = self.run("info", name, check=False)
         if proc.returncode != 0:
             return None
         try:
-            info = yaml.safe_load(proc.stdout) or {}
+            raw = yaml.safe_load(proc.stdout) or {}
         except yaml.YAMLError:
-            return "unknown"
-        if isinstance(info, dict):
-            for key, value in info.items():
-                if str(key).lower() == "status":
-                    return str(value)
-        return "unknown"
+            return {"status": "unknown"}
+        if not isinstance(raw, dict):
+            return {"status": "unknown"}
+        return {
+            str(k).lower(): str(v)
+            for k, v in raw.items()
+            if isinstance(v, str | int | float | bool)
+        }
+
+    def status(self, name: str) -> str | None:
+        info = self.info(name)
+        if info is None:
+            return None
+        return info.get("status", "unknown")
+
+    def hostname(self, name: str) -> str | None:
+        info = self.info(name)
+        if info is None:
+            return None
+        host = info.get("hostname", "").strip()
+        return host or None
 
     def exec(self, name: str, command: str, *, root: bool = False) -> str:
         args = ["exec", "-I"]
@@ -359,3 +374,32 @@ def install_into_sandbox(
             "run `faberflow bootstrap` first"
         )
     install_faberflow(paths, config, client, report, builder)
+
+
+def sandbox_uri(
+    paths: ProjectPaths,
+    config: FaberflowConfig,
+    *,
+    ssh: bool = False,
+    client: WorkshopClient | None = None,
+) -> str:
+    """Return the VS Code Remote-SSH URI (or SSH hostname) of the sandbox."""
+    client = client or WorkshopClient(paths.root)
+    name = config.sandbox.name
+    if not client.available():
+        raise WorkshopError(
+            "the `workshop` CLI is not installed (snap install workshop)"
+        )
+    info = client.info(name)
+    status = None if info is None else info.get("status", "unknown")
+    if status is None or status.lower() not in ("ready", "waiting"):
+        raise WorkshopError(
+            f"workshop {name!r} is not running ({status or 'missing'}); "
+            "run `faberflow bootstrap` first"
+        )
+    hostname = (info or {}).get("hostname", "").strip()
+    if not hostname:
+        raise WorkshopError(f"workshop {name!r} did not report a hostname")
+    if ssh:
+        return hostname
+    return f"vscode-remote://ssh-remote+{hostname}{SANDBOX_PROJECT_DIR}"
