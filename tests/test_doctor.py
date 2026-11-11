@@ -28,6 +28,8 @@ from faberflow.paths import ProjectPaths
 from faberflow.persistence import open_checkpointer
 from faberflow.session import SessionError, start_master
 from faberflow.state import (
+    FailureCategory,
+    FailureDiagnosis,
     MasterPhase,
     MasterRecovery,
     MasterState,
@@ -500,6 +502,53 @@ def test_stalled_turns_and_degenerate_turn_are_reported(
     degenerate = findings["degenerate-turn"]
     assert "5655" in degenerate.title
     assert "max_tokens" in degenerate.remedy
+
+
+def test_investigation_limit_and_failure_diagnosis_are_reported(
+    tmp_path: Path,
+) -> None:
+    task_state = _task("t1").model_copy(
+        update={
+            "status": TaskStatus.BLOCKED,
+            "failure_diagnosis": FailureDiagnosis(
+                category=FailureCategory.SUSPECTED_TEST_DEFECT,
+                summary="Test compares unstable memory addresses in object repr",
+                affected_files=["tests/test_mod.py"],
+                proposed_action="Compare rendered text without object address.",
+            ),
+        }
+    )
+    ev = _evidence(
+        tmp_path,
+        master=_master(t1=TaskRecord(task_id="t1", status=TaskStatus.BLOCKED)),
+        tasks={"t1": task_state},
+        events=_events(
+            ("t1", {"event": "investigation_limit", "calls": 12, "limit": 12}),
+            (
+                "t1",
+                {
+                    "event": "run_deadline",
+                    "elapsed_seconds": 300.0,
+                    "limit": 300.0,
+                },
+            ),
+        ),
+    )
+
+    findings = {f.rule: f for f in examine(ev)}
+
+    assert sorted(findings) == [
+        "failure-diagnosis",
+        "investigation-limit",
+        "run-deadline",
+    ]
+    diag = findings["failure-diagnosis"]
+    assert diag.severity == "error"
+    assert "suspected_test_defect" in diag.title
+    assert "Compare rendered text" in diag.remedy
+    bundle = export_bundle(ev, list(findings.values()))
+    assert "diagnosis=suspected_test_defect:" in bundle
+    assert "calls: 12 limit: 12" in bundle
 
 
 def test_master_findings(tmp_path: Path) -> None:

@@ -18,6 +18,7 @@ from faberflow.paths import (
     ProjectPaths,
     integration_branch,
     parse_task_thread_id,
+    repair_branch,
     task_branch,
     task_thread_id,
     validate_identifier,
@@ -26,6 +27,7 @@ from faberflow.state import (
     ArchitecturePlan,
     ModuleContract,
     SymbolStub,
+    TaskRecoveryBudget,
     TechnicalTask,
 )
 
@@ -52,9 +54,12 @@ def test_thread_ids_roundtrip() -> None:
 
 def test_branch_names() -> None:
     assert task_branch("s1", "t1") == "faberflow/s1/tasks/t1"
+    assert repair_branch("s1", "t1") == "faberflow/s1/repair/t1"
+    assert repair_branch("s1", "t1", "ff") == "ff/s1/repair/t1"
     assert integration_branch("s1", "ff") == "ff/s1/integration"
     # A task called `integration` must not collide with the integration branch.
     assert task_branch("s1", "integration") != integration_branch("s1")
+    assert repair_branch("s1", "t1") != task_branch("s1", "t1")
 
 
 def test_project_paths_layout(tmp_path: Path) -> None:
@@ -64,9 +69,16 @@ def test_project_paths_layout(tmp_path: Path) -> None:
         paths.task_worktree("s", "t")
         == tmp_path / ".faberflow" / "worktrees" / "s" / "t"
     )
+    assert (
+        paths.repair_worktree("s", "t")
+        == tmp_path / ".faberflow" / "worktrees" / "s" / "_repair_t"
+    )
     assert paths.session_logs("s") == tmp_path / ".faberflow" / "logs" / "s"
+    assert "candidate_branch" not in TaskRecoveryBudget.model_fields
     with pytest.raises(InvalidIdentifierError):
         paths.task_worktree("s", "../../etc")
+    with pytest.raises(InvalidIdentifierError):
+        paths.repair_worktree("s", "../../etc")
 
 
 def test_discover_walks_up(tmp_path: Path) -> None:

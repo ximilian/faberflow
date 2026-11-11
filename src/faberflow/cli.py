@@ -191,7 +191,11 @@ def _open(
             engines = stack.enter_context(EngineRegistry(config.llm))
             engines.preflight()
             suite = LLMAgentSuite(
-                engines, PromptLibrary(paths), config.llm, config.limits
+                engines,
+                PromptLibrary(paths),
+                config.llm,
+                config.limits,
+                config.recovery,
             )
         saver = stack.enter_context(open_checkpointer(paths.state_db))
         if mutating:

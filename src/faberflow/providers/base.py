@@ -19,6 +19,7 @@ from faberflow.sanitize import (
 )
 
 if TYPE_CHECKING:
+    from faberflow.agents.budget import ExecutionBudget
     from faberflow.agents.runner import AgentRun
     from faberflow.config import AgentName, LLMConfig, ModelChoice
 
@@ -44,6 +45,7 @@ class AgentSpec:
     working_set_tokens: int = DEFAULT_WORKING_SET_TOKENS
     audit: AuditHook | None = None
     activity: Activity = _DEFAULT_AGENT_ACTIVITY
+    budget: ExecutionBudget | None = None
 
 
 class AgentEngine(Protocol):

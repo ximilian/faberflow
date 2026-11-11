@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 FABERFLOW_DIRNAME = ".faberflow"
 INTEGRATION_WORKTREE = "_integration"
 SETUP_WORKTREE = "_setup"
+REPAIR_WORKTREE_PREFIX = "_repair_"
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 # Runtime state and local secrets are never exposed to agents or stubs.
@@ -174,6 +175,13 @@ class ProjectPaths:
             task_id, "task id"
         )
 
+    def repair_worktree(self, session_id: str, task_id: str) -> Path:
+        valid_task = validate_identifier(task_id, "task id")
+        return (
+            self.session_worktrees(session_id)
+            / f"{REPAIR_WORKTREE_PREFIX}{valid_task}"
+        )
+
     def integration_worktree(self, session_id: str) -> Path:
         return self.session_worktrees(session_id) / INTEGRATION_WORKTREE
 
@@ -198,6 +206,12 @@ def task_branch(
     session_id: str, task_id: str, prefix: str = "faberflow"
 ) -> str:
     return f"{prefix}/{session_id}/tasks/{task_id}"
+
+
+def repair_branch(
+    session_id: str, task_id: str, prefix: str = "faberflow"
+) -> str:
+    return f"{prefix}/{session_id}/repair/{task_id}"
 
 
 def integration_branch(session_id: str, prefix: str = "faberflow") -> str:

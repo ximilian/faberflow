@@ -17,10 +17,22 @@ from pydantic import (
 
 from faberflow.paths import validate_identifier
 
-TaskVerifyNode = Literal["verify_red", "verify_green", "verify_refactor"]
+TaskVerifyNode = Literal[
+    "verify_red",
+    "verify_green",
+    "verify_refactor",
+    "verify_repaired_red",
+    "verify_repaired_green",
+]
 TaskSetupNode = Literal["prepare_dependencies"]
 TaskAgentNode = Literal[
-    "phase_red", "phase_green", "syntax_recovery", "phase_refactor"
+    "phase_red",
+    "phase_green",
+    "syntax_recovery",
+    "phase_refactor",
+    "review_failure",
+    "repair_tests",
+    "review_test_repair",
 ]
 MasterVerifyNode = Literal["run_unit_tests", "final_verification"]
 MasterAgentNode = Literal["reconciliation_agent", "technical_writer"]
@@ -257,6 +269,94 @@ class RunOutcome(StrEnum):
     EXHAUSTED = "exhausted"
 
 
+class AgentStopCause(StrEnum):
+    """Why an agent's execution loop terminated."""
+
+    COMPLETED = "completed"
+    MAX_ITERATIONS = "max_iterations"
+    MAX_TOOL_CALLS = "max_tool_calls"
+    OUTPUT_TRUNCATED = "output_truncated"
+    INVESTIGATION_LIMIT = "investigation_limit"
+    STALLED_TURNS = "stalled_turns"
+    DEGENERATE_TURN = "degenerate_turn"
+    RUN_DEADLINE = "run_deadline"
+    TEST_DEFECT_REPORTED = "test_defect_reported"
+
+
+class AgentExecutionSummary(_Model):
+    """Structured telemetry of a single agent invocation."""
+
+    stop_cause: AgentStopCause = AgentStopCause.COMPLETED
+    turns: int = 0
+    executed_tool_calls: int = 0
+    read_calls: int = 0
+    search_calls: int = 0
+    suppressed_calls: int = 0
+    effective_writes: int = 0
+    elapsed_seconds: float = 0.0
+    max_iterations: int = 0
+    max_tool_calls: int | None = None
+    max_investigation_calls: int | None = None
+    max_active_seconds: float | None = None
+    model: str = ""
+    finish_reason: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+
+
+class FailureCategory(StrEnum):
+    """Independent classification of why a task's verification is failing."""
+
+    IMPLEMENTATION_ISSUE = "implementation_issue"
+    SUSPECTED_TEST_DEFECT = "suspected_test_defect"
+    DEPENDENCY_OR_OWNERSHIP = "dependency_or_ownership"
+    ENVIRONMENT_ISSUE = "environment_issue"
+    INCONCLUSIVE = "inconclusive"
+
+
+class FailureDiagnosis(_Model):
+    """Structured verdict from an independent read-only failure reviewer."""
+
+    category: FailureCategory
+    summary: str = Field(min_length=1)
+    criterion_refs: list[str] = Field(default_factory=list)
+    affected_files: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    proposed_action: str = Field(default="")
+
+    @field_validator("affected_files")
+    @classmethod
+    def _normalize_affected(cls, values: list[str]) -> list[str]:
+        return sorted({normalize_repo_path(v) for v in values if v.strip()})
+
+
+class CandidateReviewVerdict(_Model):
+    """Independent review of a proposed test-only repair candidate."""
+
+    approved: bool
+    summary: str = Field(min_length=1)
+    criterion_refs: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    rejection_reasons: list[str] = Field(default_factory=list)
+
+
+class TaskRecoveryBudget(_Model):
+    """Persisted per-task allowances for automatic failure diagnosis/repair."""
+
+    review_calls_used: int = 0
+    repair_attempts_used: int = 0
+    directed_green_retries_used: int = 0
+    active_seconds_used: float = 0.0
+    incident_id: str = ""
+    candidate_worktree: str = ""
+    candidate_files: list[str] = Field(default_factory=list)
+    live_tree_head: str = ""
+    live_tree_digest: str = ""
+    last_stage: str = ""
+    rejection_reason: str = ""
+
+
 class HumanDecision(_Model):
     action: Literal["approve", "reject", "resume", "retry", "abort"]
     feedback: str = ""
@@ -350,6 +450,10 @@ class TDDTaskState(_Model):
     dependency_branches: list[str] = Field(default_factory=list)
     # Worktree HEAD once dependencies are merged: the interface to preserve.
     start_commit: str = ""
+    # Commit produced by accepted PhaseRed (or adopted test repair).
+    red_commit: str = ""
+    # Digest of accepted test files for provenance and cache validation.
+    accepted_test_digest: str = ""
     phase: TDDPhase = TDDPhase.RED
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""
@@ -378,6 +482,12 @@ class TDDTaskState(_Model):
     # Set when PhaseGreen reports that a test contradicts the acceptance
     # criteria; blocks the task with the diagnosis instead of retrying.
     test_defect: TestDefect | None = None
+    last_execution: AgentExecutionSummary | None = None
+    failure_diagnosis: FailureDiagnosis | None = None
+    candidate_review: CandidateReviewVerdict | None = None
+    recovery_budget: TaskRecoveryBudget = Field(
+        default_factory=TaskRecoveryBudget
+    )
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None
@@ -385,6 +495,7 @@ class TDDTaskState(_Model):
     green_commit: str = ""
     summary: str = ""
     last_outcome: RunOutcome = RunOutcome.COMPLETED
+    last_stop_cause: AgentStopCause = AgentStopCause.COMPLETED
     # Checkpointed counter that makes agent operation ids replay-stable.
     agent_runs: int = 0
 
@@ -468,6 +579,10 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     TestResult,
     SyntaxIssue,
     TestDefect,
+    AgentExecutionSummary,
+    FailureDiagnosis,
+    CandidateReviewVerdict,
+    TaskRecoveryBudget,
     HumanDecision,
     TaskRecord,
     MergeConflict,
@@ -485,4 +600,6 @@ ENUM_TYPES: tuple[type[StrEnum], ...] = (
     MasterPhase,
     RecoveryKind,
     RunOutcome,
+    AgentStopCause,
+    FailureCategory,
 )

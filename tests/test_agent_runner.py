@@ -12,7 +12,14 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, Field
 
-from faberflow.agents import StructuredOutputError, ToolCallingAgent
+from faberflow.agents import (
+    DEADLINE_NOTE,
+    INVESTIGATION_NOTE,
+    OUTPUT_TRUNCATED_NOTE,
+    ExecutionBudget,
+    StructuredOutputError,
+    ToolCallingAgent,
+)
 from faberflow.agents.runner import (
     DEGENERATE_TOOL_CALLS_PER_TURN,
     MAX_STALLED_TURNS,
@@ -27,7 +34,7 @@ from faberflow.agents.suite import task_brief
 from faberflow.paths import ProjectPaths
 from faberflow.prompts import PROMPT_NAMES, PromptLibrary
 from faberflow.sanitize import RECEIPT_KEY
-from faberflow.state import RunOutcome
+from faberflow.state import AgentStopCause, RunOutcome
 from faberflow.tools import Role, tools_for
 from tests.conftest import AgentReport, add_task, contract
 
@@ -441,7 +448,9 @@ def test_agent_nudges_once_on_length_truncation_then_exhausts(
     assert run.files_edited == ["new.py"]
     assert "output token limit" in model.seen[1][-1].content
 
-    # Repeated length truncation marks the run EXHAUSTED instead of COMPLETED.
+    # Repeated length truncation marks the run EXHAUSTED instead of COMPLETED,
+    # with an explicit output-truncation stop cause rather than a generic
+    # tool-call limit label.
     model2 = ScriptedChatModel(
         responses=[truncated, truncated],
         structured=RuntimeError("no structured call expected"),
@@ -454,7 +463,129 @@ def test_agent_nudges_once_on_length_truncation_then_exhausts(
         max_iterations=5,
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
     assert run2.outcome is RunOutcome.EXHAUSTED
-    assert "Stopped at the tool-call limit." in run2.summary
+    assert run2.stop_cause is AgentStopCause.OUTPUT_TRUNCATED
+    assert OUTPUT_TRUNCATED_NOTE in run2.summary
+    assert "tool-call limit" not in run2.summary
+
+
+def test_investigation_limit_warns_then_stops_and_noop_write_does_not_reset(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "owned.py").write_text("import os\n\nX = 1\n")
+    budget = ExecutionBudget.for_coding(
+        max_iterations=10,
+        max_tool_calls=20,
+        max_investigation_calls=3,
+        investigation_warn_at=2,
+        max_active_seconds=300.0,
+    )
+    model = ScriptedChatModel(
+        responses=[
+            _call(
+                "read_file", "r1", filepath="owned.py", start_line=1, end_line=1
+            ),
+            # No-op write: `import os` is already present, so content does not
+            # change and must not reset the investigation streak.
+            _call(
+                "add_import",
+                "w_noop",
+                filepath="owned.py",
+                import_statement="import os",
+            ),
+            _call(
+                "read_file", "r2", filepath="owned.py", start_line=2, end_line=3
+            ),
+            AIMessage(content="should not be reached"),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=10,
+        budget=budget,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path, writable=("owned.py",)))
+
+    assert run.outcome is RunOutcome.EXHAUSTED
+    assert run.stop_cause is AgentStopCause.INVESTIGATION_LIMIT
+    assert INVESTIGATION_NOTE in run.summary
+    assert run.files_edited == []
+    assert run.execution.effective_writes == 0
+    assert run.execution.read_calls == 2
+    assert "2/3 investigative tool calls" in model.seen[2][-1].content
+    assert [e for e, _ in events if e == "investigation_limit"] == [
+        "investigation_limit"
+    ]
+
+
+def test_report_test_defect_is_terminal_in_runner(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(
+        responses=[
+            _call(
+                "report_test_defect",
+                "d1",
+                test_id="tests/test_x.py::test_bad",
+                expected="1",
+                actual="2",
+                why="contradicts spec",
+            ),
+            AIMessage(content="extra turn that must not run"),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=5,
+    ).run("go", tool_config_for(tmp_path))
+
+    assert run.outcome is RunOutcome.COMPLETED
+    assert run.stop_cause is AgentStopCause.TEST_DEFECT_REPORTED
+    assert run.test_defect is not None
+    assert run.test_defect.test_id == "tests/test_x.py::test_bad"
+    assert len(model.seen) == 1
+
+
+def test_run_deadline_stops_loop_cleanly(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "a.py").write_text("X = 1\n")
+    ticks = iter([0.0, 1.0, 5.0, 6.0, 7.0])
+    budget = ExecutionBudget.for_coding(
+        max_iterations=10,
+        max_tool_calls=20,
+        max_investigation_calls=10,
+        investigation_warn_at=8,
+        max_active_seconds=4.0,
+    )
+    model = ScriptedChatModel(
+        responses=[
+            _call("read_file", "r1", filepath="a.py"),
+            AIMessage(content="never reached"),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    run = ToolCallingAgent(
+        model,
+        name="phase_green",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=10,
+        budget=budget,
+        clock=lambda: next(ticks, 10.0),
+    ).run("go", tool_config_for(tmp_path))
+
+    assert run.outcome is RunOutcome.EXHAUSTED
+    assert run.stop_cause is AgentStopCause.RUN_DEADLINE
+    assert DEADLINE_NOTE in run.summary
 
 
 def test_tool_calls_exceeding_per_turn_cap_are_rejected(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -9,14 +10,39 @@ from typing import Any
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from pydantic import BaseModel
 
 from faberflow import git, operations
-from faberflow.agents import AgentRun
+from faberflow.agents import (
+    DEADLINE_NOTE,
+    INVESTIGATION_NOTE,
+    OUTPUT_TRUNCATED_NOTE,
+    AgentRun,
+)
 from faberflow.agents.runner import OVERFLOW_NOTE, STALLED_NOTE
 from faberflow.audit import Activity, AuditHook
+from faberflow.config import TestDefectMode
 from faberflow.contracts import interface_violations
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
+from faberflow.graph.task_recovery import (
+    approved_repair_files,
+    bounded_test_runner,
+    build_candidate_review_brief,
+    build_failure_evidence_brief,
+    can_attempt_test_repair,
+    can_review_failure,
+    cleanup_recovery_worktree,
+    compute_incident_id,
+    copy_owned_modules,
+    format_diagnosis_blocker,
+    prepare_recovery_worktree,
+    recovery_worktree_path,
+    restore_baseline_modules,
+    test_files_digest,
+    tree_snapshot_digest,
+    validate_candidate_tests,
+)
 from faberflow.harness import (
     GuardedResult,
     RedVerdict,
@@ -27,6 +53,11 @@ from faberflow.harness import (
 )
 from faberflow.policy import AccessPolicy
 from faberflow.state import (
+    AgentExecutionSummary,
+    AgentStopCause,
+    CandidateReviewVerdict,
+    FailureCategory,
+    FailureDiagnosis,
     RecoveryKind,
     RunOutcome,
     SyntaxIssue,
@@ -39,7 +70,9 @@ from faberflow.state import (
     TechnicalTask,
     TestDefect,
     TestOutcome,
+    TestResult,
 )
+from faberflow.tools import _atomic_write
 
 HUMAN_BLOCKER_GATE = "human_blocker_gate"
 MAX_CACHED_FILE_CHARS = 20_000
@@ -47,6 +80,8 @@ AGENT_FOR: dict[str, TaskAgentNode] = {
     "verify_red": "phase_red",
     "verify_green": "phase_green",
     "verify_refactor": "phase_refactor",
+    "verify_repaired_red": "repair_tests",
+    "verify_repaired_green": "repair_tests",
 }
 # Fed back after a run that hit `llm.max_tool_iterations` and still failed.
 EXHAUSTED_NOTE = (
@@ -66,6 +101,21 @@ EXHAUSTED_CAUSE_NOTES = {
         "Your previous attempt requested far more tool calls in one response "
         "than a turn allows, which is a repetition loop. Call one tool at a "
         "time and make the required edits.\n\n"
+    ),
+    INVESTIGATION_NOTE: (
+        "Your previous attempt reached the investigation call limit without "
+        "making a content-changing edit. Make the required edit directly or "
+        "call `report_test_defect` if a test contradicts the acceptance "
+        "criteria.\n\n"
+    ),
+    OUTPUT_TRUNCATED_NOTE: (
+        "Your previous attempt hit the output token limit before calling a "
+        "tool or completing. Keep reasoning concise and call the required "
+        "tool directly.\n\n"
+    ),
+    DEADLINE_NOTE: (
+        "Your previous attempt reached the agent run time limit. Make the "
+        "required edit directly without extended exploration.\n\n"
     ),
 }
 NO_GREEN_EDITS_NOTE = (
@@ -327,6 +377,14 @@ def build_task_graph(
                 lambda r: {
                     "summary": r.summary,
                     "outcome": r.outcome.value,
+                    "stop_cause": getattr(
+                        r, "stop_cause", AgentStopCause.COMPLETED
+                    ).value,
+                    "execution": (
+                        r.execution.model_dump(mode="json")
+                        if getattr(r, "execution", None) is not None
+                        else None
+                    ),
                     "files_edited": r.files_edited,
                     "test_defect": (
                         r.test_defect.model_dump(mode="json")
@@ -345,10 +403,28 @@ def build_task_graph(
             )
             return {"recovery": recovery, **_blocked(str(exc))}
         defect = done.get("test_defect")
+        raw_exec = done.get("execution")
+        raw_cause = done.get("stop_cause")
+        outcome = RunOutcome(done["outcome"])
+        stop_cause = (
+            AgentStopCause(raw_cause)
+            if raw_cause
+            else (
+                AgentStopCause.MAX_ITERATIONS
+                if outcome is RunOutcome.EXHAUSTED
+                else AgentStopCause.COMPLETED
+            )
+        )
         return {
             "agent_runs": state.agent_runs + 1,
             "summary": done["summary"],
-            "last_outcome": RunOutcome(done["outcome"]),
+            "last_outcome": outcome,
+            "last_stop_cause": stop_cause,
+            "last_execution": (
+                AgentExecutionSummary.model_validate(raw_exec)
+                if raw_exec
+                else None
+            ),
             "last_files_edited": list(done.get("files_edited") or []),
             "test_defect": (
                 TestDefect.model_validate(defect) if defect else None
@@ -431,18 +507,22 @@ def build_task_graph(
             if foreign:
                 verdict = RedVerdict(False, foreign_stub_reason(state, foreign))
         if verdict.accepted:
-            git.commit_all(
+            sha = git.commit_all(
                 worktree,
                 git.with_operation(
                     f"test({state.task.task_id}): red phase",
                     operation_id(state, "verify_red"),
                 ),
                 paths=changed,
-            )
+            ) or git.head_commit(worktree)
             cache = cache_test_files(worktree, state.task.test_files)
             return {
                 "route": "phase_green",
                 "phase": TDDPhase.GREEN,
+                "red_commit": sha,
+                "accepted_test_digest": test_files_digest(
+                    worktree, state.task.test_files
+                ),
                 "latest_test_result": result,
                 "file_cache": cache,
                 "feedback": result.output,
@@ -558,23 +638,47 @@ def build_task_graph(
                 "test_defect": None,
             }
         retries = state.green_retries + 1
-        # A reported defect is a diagnosis, not a failed attempt: block with it
-        # before spending retry budget or guessing at the cause.
+
+        def route_to_review(
+            base: dict[str, Any], reason: str
+        ) -> dict[str, Any]:
+            budget = state.recovery_budget.model_copy(
+                update={
+                    "incident_id": compute_incident_id(state, result),
+                    "last_stage": "review_failure",
+                    "rejection_reason": reason,
+                }
+            )
+            return {
+                **base,
+                "recovery_budget": budget,
+                "route": "review_failure",
+            }
+
+        # A reported defect is a diagnosis, not a failed attempt: route to
+        # independent failure review (when automatic repair is enabled) or
+        # block immediately with the reported defect.
         if state.test_defect is not None:
             defect = state.test_defect
-            return {
+            defect_reason = (
+                f"PhaseGreen reports that the test is wrong: "
+                f"{defect.test_id}\n"
+                f"expected: {defect.expected or '(not given)'}\n"
+                f"actual: {defect.actual or '(not given)'}\n"
+                f"why: {defect.why or '(not given)'}\n\n"
+                "Fix the test or the task's acceptance criteria, then "
+                f"resume.\n{result.output}"
+            )
+            defect_update = {
                 "green_retries": retries,
                 "latest_test_result": result,
-                **_blocked(
-                    f"PhaseGreen reports that the test is wrong: "
-                    f"{defect.test_id}\n"
-                    f"expected: {defect.expected or '(not given)'}\n"
-                    f"actual: {defect.actual or '(not given)'}\n"
-                    f"why: {defect.why or '(not given)'}\n\n"
-                    "Fix the test or the task's acceptance criteria, then "
-                    f"resume.\n{result.output}"
-                ),
             }
+            if (
+                rt.config.recovery.test_defects is TestDefectMode.AUTOMATIC
+                and can_review_failure(rt, state, result)
+            ):
+                return route_to_review(defect_update, defect_reason)
+            return {**defect_update, **_blocked(defect_reason)}
         # Judge "did this attempt edit anything" from the agent run, not from
         # the worktree diff: failed attempts are never reverted, so `changed`
         # stays non-empty from the second attempt onwards.
@@ -594,13 +698,16 @@ def build_task_graph(
             "repeated_failures": repeated_failures,
             "feedback": exhaustion_note(state) + no_edits + result.output,
         }
+        investigation_stalled = (
+            state.last_stop_cause is AgentStopCause.INVESTIGATION_LIMIT
+            and result.outcome is not TestOutcome.NOT_IMPLEMENTED
+        )
         if no_edit_attempts >= MAX_NO_EDIT_ATTEMPTS:
             # Two very different failures look identical from the outside:
             # the agent never reached the writing step (it burned its tool
             # budget exploring, so the stubs are still untouched), or it
-            # edited and the tests still disagree. Only the second one means
-            # the tests are suspect; saying so for the first sends the human
-            # to inspect tests that were never the problem.
+            # edited and the tests still fail. Neither proves the tests are
+            # defective without an independent review.
             if result.outcome is TestOutcome.NOT_IMPLEMENTED:
                 reason = (
                     f"PhaseGreen edited nothing in {no_edit_attempts} "
@@ -613,27 +720,41 @@ def build_task_graph(
                     "llm.max_tool_iterations, or implement the owned modules "
                     "yourself and resume."
                 )
-            else:
-                reason = (
-                    f"PhaseGreen edited nothing in {no_edit_attempts} "
-                    "consecutive attempts while the tests kept failing. It "
-                    "cannot satisfy the tests by changing the owned modules, "
-                    "so the tests and the implementation probably disagree."
-                )
+                return {
+                    **update,
+                    **_blocked(f"{reason} Last failure:\n{result.output}"),
+                }
+            reason = (
+                f"PhaseGreen edited nothing in {no_edit_attempts} "
+                "consecutive attempts while the tests kept failing; "
+                "no progress was made and independent diagnosis is required "
+                "before concluding whether the implementation or a test is "
+                "at fault."
+            )
+            if can_review_failure(rt, state, result):
+                return route_to_review(update, reason)
             return {
                 **update,
                 **_blocked(f"{reason} Last failure:\n{result.output}"),
             }
+        if investigation_stalled and can_review_failure(rt, state, result):
+            reason = (
+                "PhaseGreen stopped at the investigation limit while tests "
+                "continued failing; running independent failure review."
+            )
+            return route_to_review(update, reason)
         if repeated_failures >= MAX_REPEATED_FAILURES:
+            reason = (
+                f"The same test failure repeated {repeated_failures} "
+                "times: the agent is not converging, so another "
+                "PhaseGreen attempt is unlikely to help. Inspect the test "
+                "and the task's acceptance criteria, then resume."
+            )
+            if can_review_failure(rt, state, result):
+                return route_to_review(update, reason)
             return {
                 **update,
-                **_blocked(
-                    f"The same test failure repeated {repeated_failures} "
-                    "times: the agent is not converging, so another "
-                    "PhaseGreen attempt is unlikely to help. Inspect the test "
-                    "and the task's acceptance criteria, then resume.\n"
-                    f"{result.output}"
-                ),
+                **_blocked(f"{reason}\n{result.output}"),
             }
         if retries >= limits.max_green_retries:
             return {
@@ -752,6 +873,870 @@ def build_task_graph(
             "route": "verify_red" if red else "verify_green",
         }
 
+    def run_review_agent[T: BaseModel](
+        state: TDDTaskState,
+        node: TaskAgentNode,
+        schema: type[T],
+        result_key: str,
+        invoke: Callable[[], AgentRun[T]],
+        fallback_reason: str,
+        exhausted_note: str,
+        error_prefix: str,
+        *,
+        cleanup_on_abort: bool = False,
+    ) -> tuple[tuple[T | None, int, float] | None, dict[str, Any] | None]:
+        """Run a budgeted read-only review agent with replay accounting."""
+        halted = rt.halts.reason(state.session_id)
+        if halted is not None:
+            rt.audit(state.session_id).task(
+                state.task.task_id,
+                "task_halted",
+                node=node,
+                reason=halted,
+            )
+            recovery = TaskRecovery(kind=RecoveryKind.HALTED, resume_node=node)
+            return None, {
+                "recovery": recovery,
+                **_blocked(
+                    "Stopped before calling the agent: another task could "
+                    f"not run tests.\n{halted}"
+                ),
+            }
+        worktree = Path(state.worktree_path)
+        op = operation_id(state, node)
+        prior_entry = operations.entry_of(worktree, op)
+        prior = (
+            prior_entry.result
+            if prior_entry and prior_entry.state == "completed"
+            else None
+        )
+        prior_attempts = (
+            prior_entry.attempt
+            if prior_entry
+            and prior_entry.state in ("started", "retry_authorized")
+            else 0
+        )
+        effective_used_calls = (
+            state.recovery_budget.review_calls_used + prior_attempts
+        )
+        if prior is None:
+            if effective_used_calls >= rt.config.recovery.max_review_calls:
+                if cleanup_on_abort:
+                    cleanup_recovery_worktree(rt, state)
+                budget = state.recovery_budget.model_copy(
+                    update={"review_calls_used": effective_used_calls}
+                )
+                return None, {
+                    "recovery_budget": budget,
+                    **_blocked(
+                        format_diagnosis_blocker(
+                            state,
+                            state.failure_diagnosis,
+                            fallback_reason,
+                            exhausted_note,
+                        )
+                    ),
+                }
+            if (
+                state.recovery_budget.active_seconds_used
+                >= rt.config.recovery.max_active_seconds
+            ):
+                if cleanup_on_abort:
+                    cleanup_recovery_worktree(rt, state)
+                return None, _blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        state.failure_diagnosis,
+                        fallback_reason,
+                        "Automatic recovery active time budget is exhausted.",
+                    )
+                )
+        started = time.monotonic()
+        try:
+            _run, done = operations.run_once(
+                worktree,
+                op,
+                invoke,
+                lambda r: {
+                    "summary": r.summary,
+                    "outcome": r.outcome.value,
+                    "stop_cause": getattr(
+                        r, "stop_cause", AgentStopCause.COMPLETED
+                    ).value,
+                    "execution": (
+                        r.execution.model_dump(mode="json")
+                        if getattr(r, "execution", None) is not None
+                        else None
+                    ),
+                    result_key: (
+                        r.output.model_dump(mode="json")
+                        if r.output is not None
+                        else None
+                    ),
+                },
+                read_only=True,
+                audit=hook(state, node),
+            )
+        except Exception as exc:
+            if cleanup_on_abort:
+                cleanup_recovery_worktree(rt, state)
+            elapsed = round(time.monotonic() - started, 3)
+            budget = state.recovery_budget.model_copy(
+                update={
+                    "review_calls_used": effective_used_calls + 1,
+                    "active_seconds_used": round(
+                        state.recovery_budget.active_seconds_used + elapsed, 3
+                    ),
+                    "last_stage": f"{node}_failed",
+                }
+            )
+            diag_context = state.failure_diagnosis if cleanup_on_abort else None
+            return None, {
+                "agent_runs": state.agent_runs + 1,
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diag_context,
+                        fallback_reason,
+                        f"{error_prefix}: {exc}",
+                    )
+                ),
+            }
+        raw_out = done.get(result_key)
+        parsed = schema.model_validate(raw_out) if raw_out else None
+        raw_exec = done.get("execution")
+        exec_summary = (
+            AgentExecutionSummary.model_validate(raw_exec) if raw_exec else None
+        )
+        elapsed = (
+            exec_summary.elapsed_seconds
+            if exec_summary is not None
+            else round(time.monotonic() - started, 3)
+        )
+        used_calls = effective_used_calls + (0 if prior is not None else 1)
+        used_time = round(
+            state.recovery_budget.active_seconds_used
+            + (0.0 if prior is not None else elapsed),
+            3,
+        )
+        return (parsed, used_calls, used_time), None
+
+    def review_failure(state: TDDTaskState) -> dict[str, Any]:
+        """Run an independent read-only review of why verification stalled."""
+        worktree = Path(state.worktree_path)
+        fallback_reason = (
+            state.recovery_budget.rejection_reason
+            or "Task verification stalled."
+        )
+        reviewed, blocked = run_review_agent(
+            state,
+            "review_failure",
+            FailureDiagnosis,
+            "diagnosis",
+            lambda: rt.suite.failure_review(
+                state.task,
+                state.contracts,
+                build_failure_evidence_brief(rt, state),
+                rt.tool_config(
+                    state.worktree_path,
+                    AccessPolicy.for_paths("failure_review", ()),
+                ),
+                hook(state, "review_failure"),
+            ),
+            fallback_reason,
+            "Independent failure review allowance is exhausted.",
+            "Independent failure review could not complete",
+        )
+        if blocked is not None:
+            return blocked
+        assert reviewed is not None
+        diagnosis, used_calls, used_time = reviewed
+        base_update: dict[str, Any] = {
+            "agent_runs": state.agent_runs + 1,
+            "failure_diagnosis": diagnosis,
+        }
+        if diagnosis is None:
+            budget = state.recovery_budget.model_copy(
+                update={
+                    "review_calls_used": used_calls,
+                    "active_seconds_used": used_time,
+                    "last_stage": "review_inconclusive",
+                }
+            )
+            return {
+                **base_update,
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        None,
+                        fallback_reason,
+                        "Independent failure review returned no structured "
+                        "diagnosis.",
+                    )
+                ),
+            }
+        can_repair, deny_note = can_attempt_test_repair(
+            rt,
+            state.model_copy(
+                update={
+                    "recovery_budget": state.recovery_budget.model_copy(
+                        update={
+                            "review_calls_used": used_calls,
+                            "active_seconds_used": used_time,
+                        }
+                    )
+                }
+            ),
+            diagnosis,
+        )
+        if not can_repair:
+            # If the reviewer concluded the implementation is at fault and a
+            # directed green retry is still available within budget, allow one
+            # focused PhaseGreen retry with the reviewer's guidance.
+            if (
+                rt.config.recovery.test_defects is TestDefectMode.AUTOMATIC
+                and diagnosis.category is FailureCategory.IMPLEMENTATION_ISSUE
+                and state.recovery_budget.directed_green_retries_used
+                < rt.config.recovery.max_directed_green_retries
+                and state.green_retries < limits.max_green_retries
+            ):
+                budget = state.recovery_budget.model_copy(
+                    update={
+                        "review_calls_used": used_calls,
+                        "active_seconds_used": used_time,
+                        "directed_green_retries_used": (
+                            state.recovery_budget.directed_green_retries_used
+                            + 1
+                        ),
+                        "last_stage": "directed_green_retry",
+                    }
+                )
+                guidance = (
+                    "Independent failure review concluded the tests are valid "
+                    "and the implementation is incomplete: "
+                    f"{diagnosis.summary}\n"
+                    f"Recommended action: {diagnosis.proposed_action}\n\n"
+                    f"{state.feedback}"
+                )
+                return {
+                    **base_update,
+                    "recovery_budget": budget,
+                    "no_edit_attempts": 0,
+                    "repeated_failures": 0,
+                    "test_defect": None,
+                    "feedback": guidance,
+                    "route": "phase_green",
+                }
+            budget = state.recovery_budget.model_copy(
+                update={
+                    "review_calls_used": used_calls,
+                    "active_seconds_used": used_time,
+                    "last_stage": "review_blocked",
+                    "rejection_reason": deny_note,
+                }
+            )
+            return {
+                **base_update,
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state, diagnosis, fallback_reason, deny_note
+                    )
+                ),
+            }
+        approved_files = approved_repair_files(state, diagnosis)
+        live_snap = git.snapshot_tree(worktree)
+        candidate_wt = prepare_recovery_worktree(rt, state, state.start_commit)
+        budget = state.recovery_budget.model_copy(
+            update={
+                "review_calls_used": used_calls,
+                "active_seconds_used": used_time,
+                "candidate_worktree": str(candidate_wt),
+                "candidate_files": approved_files,
+                "live_tree_head": live_snap.head,
+                "live_tree_digest": tree_snapshot_digest(live_snap),
+                "last_stage": "repair_tests",
+                "rejection_reason": "",
+            }
+        )
+        return {
+            **base_update,
+            "recovery_budget": budget,
+            "route": "repair_tests",
+        }
+
+    def repair_tests(state: TDDTaskState) -> dict[str, Any]:
+        """Run the test-only repair agent inside the disposable worktree."""
+        halted = rt.halts.reason(state.session_id)
+        if halted is not None:
+            rt.audit(state.session_id).task(
+                state.task.task_id,
+                "task_halted",
+                node="repair_tests",
+                reason=halted,
+            )
+            recovery = TaskRecovery(
+                kind=RecoveryKind.HALTED, resume_node="repair_tests"
+            )
+            return {
+                "recovery": recovery,
+                **_blocked(
+                    "Stopped before calling the agent: another task could "
+                    f"not run tests.\n{halted}"
+                ),
+            }
+        worktree = Path(state.worktree_path)
+        diagnosis = state.failure_diagnosis
+        assert diagnosis is not None
+        fallback = "Automatic test repair was rejected."
+        op = operation_id(state, "repair_tests")
+        prior_entry = operations.entry_of(worktree, op)
+        prior = (
+            prior_entry.result
+            if prior_entry and prior_entry.state == "completed"
+            else None
+        )
+        if prior is None:
+            if (
+                state.recovery_budget.repair_attempts_used
+                >= rt.config.recovery.max_repair_attempts
+            ):
+                cleanup_recovery_worktree(rt, state)
+                return _blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        "Task test-repair attempt allowance is exhausted.",
+                    )
+                )
+            if (
+                state.recovery_budget.active_seconds_used
+                >= rt.config.recovery.max_active_seconds
+            ):
+                cleanup_recovery_worktree(rt, state)
+                return _blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        "Automatic recovery active time budget is exhausted.",
+                    )
+                )
+        approved = (
+            state.recovery_budget.candidate_files
+            or approved_repair_files(state, diagnosis)
+        )
+        candidate_wt = (
+            Path(state.recovery_budget.candidate_worktree)
+            if state.recovery_budget.candidate_worktree
+            else recovery_worktree_path(rt, state)
+        )
+        # Re-entering repair_tests after a later stage (e.g. a human gate retry
+        # on verify_repaired_*) must start from a clean baseline worktree, not
+        # one holding copied owned modules or test side effects. An explicitly
+        # authorized retry of an interrupted repair_tests run keeps its tree.
+        reentering = (
+            prior_entry is None
+            and state.recovery_budget.last_stage != "repair_tests"
+        )
+        if not candidate_wt.is_dir() or reentering:
+            candidate_wt = prepare_recovery_worktree(
+                rt, state, state.start_commit
+            )
+        policy = AccessPolicy.for_paths("test_repair", approved)
+        cache = cache_test_files(candidate_wt, approved)
+        started = time.monotonic()
+        try:
+            _run, done = operations.run_once(
+                worktree,
+                op,
+                lambda: rt.suite.test_repair(
+                    state.task,
+                    state.contracts,
+                    diagnosis,
+                    cache,
+                    state.latest_test_result.output
+                    if state.latest_test_result
+                    else state.feedback,
+                    rt.tool_config(candidate_wt, policy),
+                    hook(state, "repair_tests"),
+                ),
+                lambda r: {
+                    "summary": r.summary,
+                    "outcome": r.outcome.value,
+                    "stop_cause": getattr(
+                        r, "stop_cause", AgentStopCause.COMPLETED
+                    ).value,
+                    "execution": (
+                        r.execution.model_dump(mode="json")
+                        if getattr(r, "execution", None) is not None
+                        else None
+                    ),
+                    "files_edited": r.files_edited,
+                },
+                audit=hook(state, "repair_tests"),
+            )
+        except operations.UncertainOperation as exc:
+            recovery = TaskRecovery(
+                kind=RecoveryKind.UNCERTAIN_OPERATION,
+                resume_node="repair_tests",
+                operation=exc.operation,
+                attempt=exc.attempt,
+            )
+            return {"recovery": recovery, **_blocked(str(exc))}
+        raw_exec = done.get("execution")
+        exec_summary = (
+            AgentExecutionSummary.model_validate(raw_exec) if raw_exec else None
+        )
+        elapsed = (
+            exec_summary.elapsed_seconds
+            if exec_summary is not None
+            else round(time.monotonic() - started, 3)
+        )
+        budget = state.recovery_budget.model_copy(
+            update={
+                "repair_attempts_used": (
+                    state.recovery_budget.repair_attempts_used
+                    + (0 if prior is not None else 1)
+                ),
+                "active_seconds_used": round(
+                    state.recovery_budget.active_seconds_used
+                    + (0.0 if prior is not None else elapsed),
+                    3,
+                ),
+                "candidate_worktree": str(candidate_wt),
+                "candidate_files": approved,
+                "last_stage": "verify_repaired_red",
+            }
+        )
+        return {
+            "agent_runs": state.agent_runs + 1,
+            "summary": done["summary"],
+            "recovery_budget": budget,
+            "route": "verify_repaired_red",
+        }
+
+    def verify_repaired_red(state: TDDTaskState) -> dict[str, Any]:
+        """Negative control: repaired tests must fail on baseline stubs."""
+        live_wt = Path(state.worktree_path)
+        candidate_wt = Path(
+            state.recovery_budget.candidate_worktree
+            or recovery_worktree_path(rt, state)
+        )
+        approved = state.recovery_budget.candidate_files
+        diagnosis = state.failure_diagnosis
+        fallback = "Automatic test repair was rejected."
+        if not candidate_wt.is_dir() or not state.start_commit:
+            cleanup_recovery_worktree(rt, state)
+            return _blocked(
+                format_diagnosis_blocker(
+                    state,
+                    diagnosis,
+                    fallback,
+                    "Disposable recovery worktree or start_commit is missing.",
+                )
+            )
+        restore_baseline_modules(
+            candidate_wt, state.start_commit, state.task.mutates_modules
+        )
+        _, violations = validate_candidate_tests(
+            rt, live_wt, candidate_wt, approved, state.task.test_files
+        )
+        if violations:
+            cleanup_recovery_worktree(rt, state)
+            return _blocked(
+                format_diagnosis_blocker(
+                    state,
+                    diagnosis,
+                    fallback,
+                    "Candidate test repair violated safety constraints:\n- "
+                    + "\n- ".join(violations),
+                )
+            )
+        bounded_runner, _ = bounded_test_runner(rt, state.recovery_budget)
+        if bounded_runner is None:
+            cleanup_recovery_worktree(rt, state)
+            return _blocked(
+                format_diagnosis_blocker(
+                    state,
+                    diagnosis,
+                    fallback,
+                    "Automatic recovery active time budget is exhausted.",
+                )
+            )
+        guarded = run_guarded(
+            bounded_runner,
+            candidate_wt,
+            rt.driver.test_targets(state.task.test_files),
+            hook(state, "verify_repaired_red"),
+        )
+        paused = check_pause(state, guarded, "verify_repaired_red")
+        if paused is not None:
+            return paused
+        result = guarded.result
+        budget = state.recovery_budget.model_copy(
+            update={
+                "active_seconds_used": round(
+                    state.recovery_budget.active_seconds_used
+                    + result.duration_seconds,
+                    3,
+                ),
+                "last_stage": "verify_repaired_green",
+            }
+        )
+        verdict = evaluate_red(result)
+        if verdict.accepted:
+            foreign = foreign_stubs(
+                result,
+                rt.driver.test_profile,
+                state.task.mutates_modules,
+                [c.module_path for c in state.contracts],
+            )
+            if foreign:
+                verdict = RedVerdict(False, foreign_stub_reason(state, foreign))
+        if not verdict.accepted:
+            cleanup_recovery_worktree(rt, state)
+            return {
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        "Repaired tests failed negative-control verification "
+                        f"against baseline stubs: {verdict.reason}",
+                    )
+                ),
+            }
+        operations.record(
+            live_wt,
+            operation_id(state, "verify_repaired_red"),
+            {"red_result": result.model_dump(mode="json")},
+        )
+        return {
+            "recovery_budget": budget,
+            "route": "verify_repaired_green",
+        }
+
+    def verify_repaired_green(state: TDDTaskState) -> dict[str, Any]:
+        """Verify repaired tests on current implementation twice."""
+        live_wt = Path(state.worktree_path)
+        candidate_wt = Path(
+            state.recovery_budget.candidate_worktree
+            or recovery_worktree_path(rt, state)
+        )
+        diagnosis = state.failure_diagnosis
+        fallback = "Automatic test repair was rejected."
+        if not candidate_wt.is_dir():
+            return _blocked(
+                format_diagnosis_blocker(
+                    state,
+                    diagnosis,
+                    fallback,
+                    "Disposable recovery worktree is missing.",
+                )
+            )
+        copy_owned_modules(live_wt, candidate_wt, state.task.mutates_modules)
+        runs: list[TestResult] = []
+        spent = state.recovery_budget.active_seconds_used
+        for _ in range(2):
+            temp_budget = state.recovery_budget.model_copy(
+                update={"active_seconds_used": spent}
+            )
+            bounded_runner, _ = bounded_test_runner(rt, temp_budget)
+            if bounded_runner is None:
+                cleanup_recovery_worktree(rt, state)
+                return _blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        "Automatic recovery active time budget is exhausted.",
+                    )
+                )
+            guarded = run_guarded(
+                bounded_runner,
+                candidate_wt,
+                rt.driver.test_targets(state.task.test_files),
+                hook(state, "verify_repaired_green"),
+            )
+            paused = check_pause(state, guarded, "verify_repaired_green")
+            if paused is not None:
+                return paused
+            runs.append(guarded.result)
+            spent = round(spent + guarded.result.duration_seconds, 3)
+            if not guarded.result.passed:
+                break
+        budget = state.recovery_budget.model_copy(
+            update={
+                "active_seconds_used": spent,
+                "last_stage": "review_test_repair",
+            }
+        )
+        sig_first = failure_signature(runs[0], rt.driver.test_profile)
+        if len(runs) == 2 and (
+            runs[0].outcome != runs[1].outcome
+            or sig_first != failure_signature(runs[1], rt.driver.test_profile)
+        ):
+            cleanup_recovery_worktree(rt, state)
+            return {
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        "Repaired tests are non-deterministic across repeated "
+                        "runs.",
+                    )
+                ),
+            }
+        if (
+            not runs[0].passed
+            and state.failure_signature
+            and sig_first == state.failure_signature
+        ):
+            cleanup_recovery_worktree(rt, state)
+            return {
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        "Repaired tests still fail with the identical failure "
+                        "signature.",
+                    )
+                ),
+            }
+        if runs[0].outcome in (
+            TestOutcome.COMPILATION_ERROR,
+            TestOutcome.UNDEFINED_NAME,
+            TestOutcome.RUNTIME_ERROR,
+            TestOutcome.NO_TESTS,
+            TestOutcome.TIMEOUT,
+            TestOutcome.OUTPUT_LIMIT,
+        ):
+            cleanup_recovery_worktree(rt, state)
+            return {
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        "Repaired tests produced an invalid test outcome: "
+                        f"{runs[0].outcome.value}.",
+                    )
+                ),
+            }
+        operations.record(
+            live_wt,
+            operation_id(state, "verify_repaired_green"),
+            {"green_runs": [r.model_dump(mode="json") for r in runs]},
+        )
+        return {
+            "recovery_budget": budget,
+            "route": "review_test_repair",
+        }
+
+    def review_test_repair(state: TDDTaskState) -> dict[str, Any]:
+        """Independent review of the candidate test diff and test runs."""
+        live_wt = Path(state.worktree_path)
+        candidate_wt = Path(
+            state.recovery_budget.candidate_worktree
+            or recovery_worktree_path(rt, state)
+        )
+        diagnosis = state.failure_diagnosis
+        assert diagnosis is not None
+        fallback = "Automatic test repair was not approved."
+        approved = state.recovery_budget.candidate_files
+        op = operation_id(state, "review_test_repair")
+        if operations.completed(live_wt, op) is None and (
+            not candidate_wt.is_dir() or not state.start_commit
+        ):
+            cleanup_recovery_worktree(rt, state)
+            return _blocked(
+                format_diagnosis_blocker(
+                    state,
+                    diagnosis,
+                    fallback,
+                    "Disposable recovery worktree or start_commit is missing.",
+                )
+            )
+
+        def invoke_candidate_review() -> AgentRun[CandidateReviewVerdict]:
+            restore_baseline_modules(
+                candidate_wt, state.start_commit, state.task.mutates_modules
+            )
+            prefix = f"{state.session_id}:{state.task.task_id}"
+            red_rec = operations.completed(
+                live_wt, f"{prefix}:verify_repaired_red:{state.agent_runs}"
+            )
+            green_rec = operations.completed(
+                live_wt, f"{prefix}:verify_repaired_green:{state.agent_runs}"
+            )
+            red_res = (
+                TestResult.model_validate(red_rec["red_result"])
+                if red_rec and "red_result" in red_rec
+                else state.latest_test_result
+            )
+            fallback_runs = (
+                [state.latest_test_result] if state.latest_test_result else []
+            )
+            green_runs = (
+                [TestResult.model_validate(r) for r in green_rec["green_runs"]]
+                if green_rec and "green_runs" in green_rec
+                else fallback_runs
+            )
+            assert red_res is not None
+            brief = build_candidate_review_brief(
+                live_wt, candidate_wt, approved, red_res, green_runs
+            )
+            return rt.suite.review_test_repair(
+                state.task,
+                state.contracts,
+                diagnosis,
+                brief,
+                rt.tool_config(
+                    candidate_wt,
+                    AccessPolicy.for_paths("failure_review", ()),
+                ),
+                hook(state, "review_test_repair"),
+            )
+
+        reviewed, blocked = run_review_agent(
+            state,
+            "review_test_repair",
+            CandidateReviewVerdict,
+            "verdict",
+            invoke_candidate_review,
+            fallback,
+            "Independent candidate review allowance is exhausted.",
+            "Independent candidate review failed",
+            cleanup_on_abort=True,
+        )
+        if blocked is not None:
+            return blocked
+        assert reviewed is not None
+        verdict, used_calls, used_time = reviewed
+        budget = state.recovery_budget.model_copy(
+            update={
+                "review_calls_used": used_calls,
+                "active_seconds_used": used_time,
+                "last_stage": "adopt_test_repair",
+            }
+        )
+        if verdict is None or not verdict.approved:
+            cleanup_recovery_worktree(rt, state)
+            reasons = (
+                "; ".join(verdict.rejection_reasons)
+                if verdict and verdict.rejection_reasons
+                else (verdict.summary if verdict else "no verdict returned")
+            )
+            return {
+                "agent_runs": state.agent_runs + 1,
+                "candidate_review": verdict,
+                "recovery_budget": budget,
+                **_blocked(
+                    format_diagnosis_blocker(
+                        state,
+                        diagnosis,
+                        fallback,
+                        f"Candidate review rejected the test repair: {reasons}",
+                    )
+                ),
+            }
+        return {
+            "agent_runs": state.agent_runs + 1,
+            "candidate_review": verdict,
+            "recovery_budget": budget,
+            "route": "adopt_test_repair",
+        }
+
+    def adopt_test_repair(state: TDDTaskState) -> dict[str, Any]:
+        """Adopt the approved test-only patch into the live task worktree."""
+        live_wt = Path(state.worktree_path)
+        candidate_wt = Path(
+            state.recovery_budget.candidate_worktree
+            or recovery_worktree_path(rt, state)
+        )
+        diagnosis = state.failure_diagnosis
+        approved = state.recovery_budget.candidate_files
+        adopt_op = operation_id(state, "adopt_test_repair")
+
+        def finalized(sha: str, digest: str) -> dict[str, Any]:
+            cleanup_recovery_worktree(rt, state)
+            budget = state.recovery_budget.model_copy(
+                update={
+                    "candidate_worktree": "",
+                    "last_stage": "adopted",
+                }
+            )
+            return {
+                "red_commit": sha,
+                "accepted_test_digest": digest,
+                "file_cache": cache_test_files(live_wt, state.task.test_files),
+                "recovery_budget": budget,
+                "no_edit_attempts": 0,
+                "failure_signature": "",
+                "repeated_failures": 0,
+                "test_defect": None,
+                "green_commit": "",
+                "route": "verify_green",
+            }
+
+        already = operations.completed(live_wt, adopt_op)
+        if already is not None:
+            return finalized(already["sha"], already["digest"])
+        live_snap = git.snapshot_tree(live_wt)
+        if (
+            state.recovery_budget.live_tree_digest
+            and tree_snapshot_digest(live_snap)
+            != state.recovery_budget.live_tree_digest
+        ):
+            cleanup_recovery_worktree(rt, state)
+            return _blocked(
+                format_diagnosis_blocker(
+                    state,
+                    diagnosis,
+                    "Refusing to adopt automatic test repair: the task "
+                    "worktree changed while recovery was running.",
+                )
+            )
+        restore_baseline_modules(
+            candidate_wt, state.start_commit, state.task.mutates_modules
+        )
+        updated_contents, violations = validate_candidate_tests(
+            rt, live_wt, candidate_wt, approved, state.task.test_files
+        )
+        if violations:
+            cleanup_recovery_worktree(rt, state)
+            return _blocked(
+                format_diagnosis_blocker(
+                    state,
+                    diagnosis,
+                    "Refusing to adopt automatic test repair.",
+                    "; ".join(violations),
+                )
+            )
+        for rel, content in updated_contents.items():
+            _atomic_write(live_wt / rel, content)
+        sha = git.commit_all(
+            live_wt,
+            git.with_operation(
+                f"test({state.task.task_id}): repair defective test",
+                adopt_op,
+            ),
+            paths=sorted(updated_contents),
+        ) or git.head_commit(live_wt)
+        digest = test_files_digest(live_wt, state.task.test_files)
+        operations.record(live_wt, adopt_op, {"sha": sha, "digest": digest})
+        return finalized(sha, digest)
+
     def phase_refactor(state: TDDTaskState) -> dict[str, Any]:
         policy = green_policy(state.task, "phase_refactor")
         return run_agent(
@@ -848,6 +1833,30 @@ def build_task_graph(
             human_blocker_gate,
             Activity("🚦", "Applying human decision"),
         ),
+        "review_failure": (
+            review_failure,
+            Activity("🔬", "Reviewing task failure"),
+        ),
+        "repair_tests": (
+            repair_tests,
+            Activity("🧪", "Repairing defective test"),
+        ),
+        "verify_repaired_red": (
+            verify_repaired_red,
+            Activity("🧪", "Verifying repaired test baseline"),
+        ),
+        "verify_repaired_green": (
+            verify_repaired_green,
+            Activity("🧪", "Verifying repaired test stability"),
+        ),
+        "review_test_repair": (
+            review_test_repair,
+            Activity("🔎", "Reviewing test repair candidate"),
+        ),
+        "adopt_test_repair": (
+            adopt_test_repair,
+            Activity("📝", "Adopting validated test repair"),
+        ),
         "phase_refactor": (
             phase_refactor,
             Activity("✨", "Refactoring implementation"),
@@ -890,8 +1899,39 @@ def build_task_graph(
             "phase_refactor",
             "phase_green",
             "syntax_recovery",
+            "review_failure",
             HUMAN_BLOCKER_GATE,
         ],
+    )
+    graph.add_conditional_edges(
+        "review_failure",
+        by_route,
+        ["repair_tests", "phase_green", HUMAN_BLOCKER_GATE],
+    )
+    graph.add_conditional_edges(
+        "repair_tests",
+        by_route,
+        ["verify_repaired_red", HUMAN_BLOCKER_GATE],
+    )
+    graph.add_conditional_edges(
+        "verify_repaired_red",
+        by_route,
+        ["verify_repaired_green", HUMAN_BLOCKER_GATE],
+    )
+    graph.add_conditional_edges(
+        "verify_repaired_green",
+        by_route,
+        ["review_test_repair", HUMAN_BLOCKER_GATE],
+    )
+    graph.add_conditional_edges(
+        "review_test_repair",
+        by_route,
+        ["adopt_test_repair", HUMAN_BLOCKER_GATE],
+    )
+    graph.add_conditional_edges(
+        "adopt_test_repair",
+        by_route,
+        ["verify_green", HUMAN_BLOCKER_GATE],
     )
     graph.add_conditional_edges(
         HUMAN_BLOCKER_GATE,
@@ -902,6 +1942,11 @@ def build_task_graph(
             "phase_green",
             "syntax_recovery",
             "phase_refactor",
+            "review_failure",
+            "repair_tests",
+            "verify_repaired_red",
+            "verify_repaired_green",
+            "review_test_repair",
             "verify_red",
             "verify_green",
             "verify_refactor",

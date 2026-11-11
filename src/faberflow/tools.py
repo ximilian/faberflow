@@ -477,6 +477,8 @@ class Role(StrEnum):
     SYNTAX_RECOVERY = "syntax_recovery"
     RECONCILIATION = "reconciliation"
     TECH_WRITER = "tech_writer"
+    FAILURE_REVIEW = "failure_review"
+    TEST_REPAIR = "test_repair"
 
 
 _MUTATORS = (
@@ -498,6 +500,8 @@ TOOL_ACCESS: dict[Role, frozenset[str]] = {
     # Reconciliation fixes merged code; only PhaseGreen may judge a test.
     Role.RECONCILIATION: frozenset(ALL_TOOLS) - {"report_test_defect"},
     Role.TECH_WRITER: frozenset({"read_file", "write_whole_file"}),
+    Role.FAILURE_REVIEW: frozenset(_READERS),
+    Role.TEST_REPAIR: frozenset({*_READERS, "write_whole_file"}),
 }
 
 

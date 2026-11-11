@@ -13,9 +13,11 @@ Rules:
   hidden and git-ignored trees, so it cannot see dependencies; do not crawl them file by file.
 - Never edit the tests to make them pass.
 - If a test contradicts the task's acceptance criteria (wrong arithmetic, wrong expected value,
-  wrong fixture), do not bend the implementation to satisfy it. Call `report_test_defect` with the
-  test id, the expected and actual values, and why the test is wrong. It changes no files; it stops
-  the loop and hands the diagnosis to a human.
+  wrong fixture, or an unstable assertion such as comparing raw `repr()` strings with memory
+  addresses `0x...`), do not bend the implementation or spend turns re-reading third-party
+  internals to satisfy it. Call `report_test_defect` immediately with the test id, the expected
+  and actual values, and why the test is wrong. It changes no files and terminates the turn
+  immediately for diagnosis.
 - Keep the interface: contracted declarations keep their exact signatures and no public declaration
   may be removed. This is checked before the tests run; only bodies may change.
 - Implement the stubs first. Do not reorganise or restyle existing code the tests do not need.

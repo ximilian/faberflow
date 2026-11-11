@@ -22,6 +22,14 @@ from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_function
 from pydantic import BaseModel, SecretStr
 
+from faberflow.agents.budget import (
+    DEADLINE_NOTE,
+    DEFECT_REPORTED_NOTE,
+    INVESTIGATION_NOTE,
+    TOOL_LIMIT_NOTE,
+    BudgetTracker,
+    ExecutionBudget,
+)
 from faberflow.agents.runner import (
     AgentRun,
     LLMDeadlineError,
@@ -33,7 +41,11 @@ from faberflow.agents.runner import (
 from faberflow.audit import Activity, AuditHook, UsageTotals
 from faberflow.providers.base import AgentSpec
 from faberflow.providers.schema import strict_schema
-from faberflow.state import RunOutcome
+from faberflow.state import (
+    AgentExecutionSummary,
+    AgentStopCause,
+    RunOutcome,
+)
 
 
 def _no_audit(_event: str, _fields: dict[str, Any]) -> None:
@@ -134,11 +146,32 @@ class _GateRefused(RuntimeError):
 class _ToolGate:
     """Caps tool calls and blocks new ones once the run has ended."""
 
-    def __init__(self, limit: int) -> None:
-        self._limit = limit
+    def __init__(
+        self,
+        limit: int,
+        budget: ExecutionBudget | None = None,
+        audit: AuditHook | None = None,
+    ) -> None:
+        effective = budget or ExecutionBudget(
+            max_iterations=limit,
+            max_tool_calls=limit,
+        )
+        if effective.max_tool_calls is None:
+            effective = ExecutionBudget(
+                max_iterations=effective.max_iterations,
+                max_tool_calls=limit,
+                max_investigation_calls=effective.max_investigation_calls,
+                investigation_warn_at=effective.investigation_warn_at,
+                max_active_seconds=effective.max_active_seconds,
+                require_mutation_progress=effective.require_mutation_progress,
+            )
+        self._limit = effective.max_tool_calls or limit
+        self.tracker = BudgetTracker(effective)
+        self._audit = audit or _no_audit
         self._calls = 0
         self._active = 0
         self._closed = False
+        self._halted_reason: str = ""
         self.exhausted = False
         self._cond = threading.Condition()
 
@@ -146,14 +179,74 @@ class _ToolGate:
         with self._cond:
             if self._closed:
                 raise _GateRefused("this agent run has ended")
+            if self._halted_reason:
+                raise _GateRefused(self._halted_reason)
+            if self.tracker.check_deadline():
+                self.exhausted = True
+                self._halted_reason = (
+                    "agent run time limit reached; give your final answer now"
+                )
+                self._audit(
+                    "run_deadline",
+                    {
+                        "elapsed_seconds": round(
+                            self.tracker.elapsed_seconds, 3
+                        ),
+                        "limit": self.tracker.budget.max_active_seconds,
+                    },
+                )
+                raise _GateRefused(self._halted_reason)
             if self._calls >= self._limit:
                 self.exhausted = True
-                raise _GateRefused(
+                self.tracker.mark_stopped(
+                    AgentStopCause.MAX_TOOL_CALLS, TOOL_LIMIT_NOTE
+                )
+                self._halted_reason = (
                     f"tool call limit ({self._limit}) reached; "
                     "give your final answer now"
                 )
+                raise _GateRefused(self._halted_reason)
             self._calls += 1
             self._active += 1
+
+    def record(self, name: str, message: ToolMessage) -> str:
+        with self._cond:
+            is_error = message.status == "error"
+            mutated = bool(message.additional_kwargs.get("mutated", False))
+            is_defect = name == "report_test_defect" and not is_error
+            self.tracker.record_tool(
+                name,
+                is_error=is_error,
+                mutated=mutated,
+                reported_defect=is_defect,
+            )
+            if is_defect:
+                self._halted_reason = (
+                    "test defect reported; give your final answer now"
+                )
+                return ""
+            if self.tracker.check_investigation_limit():
+                self.exhausted = True
+                self._halted_reason = (
+                    "investigation limit reached without a content-changing "
+                    "edit; give your final answer now"
+                )
+                self._audit(
+                    "investigation_limit",
+                    {
+                        "calls": self.tracker.investigation_streak,
+                        "limit": self.tracker.budget.max_investigation_calls,
+                    },
+                )
+                return f"\n\n[NOTICE: {INVESTIGATION_NOTE}]"
+            if self.tracker.should_warn_investigation():
+                limit = self.tracker.budget.max_investigation_calls
+                return (
+                    f"\n\n[NOTICE: {self.tracker.investigation_streak}/{limit} "
+                    "investigative calls without a content-changing edit. Make "
+                    "the required edit, call report_test_defect, or finish.]"
+                )
+            return ""
 
     def leave(self) -> None:
         with self._cond:
@@ -210,7 +303,7 @@ class CopilotEngine:
         output_schema: type[T] | None = None,
     ) -> AgentRun[T]:
         audit = spec.audit or _no_audit
-        gate = _ToolGate(spec.max_iterations)
+        gate = _ToolGate(spec.max_iterations, spec.budget, audit)
         transcript = _Transcript(instruction)
         audit(
             "agent_start",
@@ -229,12 +322,17 @@ class CopilotEngine:
         )
         # One send covers the whole tool loop; never let it outlive a model
         # call's wall-clock deadline.
+        effective_deadline = (
+            min(self.deadline_seconds, spec.budget.max_active_seconds)
+            if spec.budget and spec.budget.max_active_seconds is not None
+            else self.deadline_seconds
+        )
         wait = min(
             self.timeout_seconds * spec.max_iterations,
-            self.deadline_seconds,
+            effective_deadline,
         )
         # Structured-output correction can make one additional model call.
-        outer_timeout = 2 * self.deadline_seconds + 60
+        outer_timeout = 2 * effective_deadline + 60
         try:
             output, answer, run_usage = self.runtime.run(
                 lambda client: self._session(
@@ -246,6 +344,7 @@ class CopilotEngine:
                     gate,
                     transcript,
                     wait,
+                    effective_deadline,
                     audit,
                 ),
                 timeout=outer_timeout,
@@ -258,11 +357,50 @@ class CopilotEngine:
             for m in messages
             if isinstance(m, ToolMessage) and m.status == "error"
         ]
+        tracker = gate.tracker
+        outcome = (
+            RunOutcome.EXHAUSTED if gate.exhausted else RunOutcome.COMPLETED
+        )
+        stop_cause = tracker.stop_cause
+        note = tracker.stop_note
+        if (
+            outcome is RunOutcome.EXHAUSTED
+            and stop_cause is AgentStopCause.COMPLETED
+        ):
+            stop_cause = AgentStopCause.MAX_TOOL_CALLS
+            note = TOOL_LIMIT_NOTE
+        elif stop_cause is AgentStopCause.TEST_DEFECT_REPORTED:
+            note = DEFECT_REPORTED_NOTE
+        elif stop_cause is AgentStopCause.INVESTIGATION_LIMIT:
+            note = INVESTIGATION_NOTE
+        elif stop_cause is AgentStopCause.RUN_DEADLINE:
+            note = DEADLINE_NOTE
+        execution = AgentExecutionSummary(
+            stop_cause=stop_cause,
+            turns=tracker.turns,
+            executed_tool_calls=tracker.executed_tool_calls,
+            read_calls=tracker.read_calls,
+            search_calls=tracker.search_calls,
+            suppressed_calls=tracker.suppressed_calls,
+            effective_writes=tracker.effective_writes,
+            elapsed_seconds=round(tracker.elapsed_seconds, 3),
+            max_iterations=spec.max_iterations,
+            max_tool_calls=tracker.budget.max_tool_calls,
+            max_investigation_calls=tracker.budget.max_investigation_calls,
+            max_active_seconds=tracker.budget.max_active_seconds,
+            model=tracker.model or self.model,
+            finish_reason=tracker.last_finish_reason,
+            input_tokens=run_usage.input_tokens,
+            output_tokens=run_usage.output_tokens,
+            reasoning_tokens=run_usage.reasoning_tokens,
+        )
         audit(
             "agent_end",
             {
                 "agent": spec.name,
                 "tool_errors": len(tool_errors),
+                "stop_cause": stop_cause.value,
+                "execution": execution.model_dump(mode="json"),
                 "usage": None if run_usage.empty else run_usage,
             },
         )
@@ -271,7 +409,10 @@ class CopilotEngine:
             messages,
             tool_errors,
             run_usage,
-            RunOutcome.EXHAUSTED if gate.exhausted else RunOutcome.COMPLETED,
+            outcome,
+            note,
+            stop_cause=stop_cause,
+            execution=execution,
         )
 
     async def _session[T: BaseModel](
@@ -284,6 +425,7 @@ class CopilotEngine:
         gate: _ToolGate,
         transcript: _Transcript,
         wait: float,
+        effective_deadline: float,
         audit: AuditHook,
     ) -> tuple[T | None, str, UsageTotals]:
         from copilot.session_events import (
@@ -330,6 +472,7 @@ class CopilotEngine:
             else:
                 usage = {"output_tokens": data.output_tokens}
             run_usage = run_usage + UsageTotals.from_usage(usage)
+            gate.tracker.record_turn(model=data.model)
             audit(
                 "llm_turn",
                 {
@@ -357,12 +500,11 @@ class CopilotEngine:
                     session.send_and_wait(
                         prompt, timeout=wait, response_schema=response_schema
                     ),
-                    timeout=self.deadline_seconds,
+                    timeout=effective_deadline,
                 )
             except TimeoutError as exc:
                 raise LLMDeadlineError(
-                    "model call exceeded its "
-                    f"{self.deadline_seconds:g}s deadline"
+                    f"model call exceeded its {effective_deadline:g}s deadline"
                 ) from exc
             finally:
                 flush_usage()
@@ -452,11 +594,12 @@ class CopilotEngine:
                 message = execute_tool_call(
                     tools, tool_call, config, audit, agent
                 )
+                notice = gate.record(tool.name, message)
             finally:
                 gate.leave()
             transcript.add_call(tool_call, message)
             return ToolResult(
-                text_result_for_llm=str(message.content),
+                text_result_for_llm=str(message.content) + notice,
                 result_type="failure"
                 if message.status == "error"
                 else "success",

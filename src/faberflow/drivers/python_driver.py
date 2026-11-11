@@ -976,3 +976,107 @@ class PythonDriver(LanguageDriver):
 
     def test_targets(self, files: list[str]) -> list[str]:
         return sorted({f for f in files if f.endswith(".py")})
+
+    def test_repair_violations(
+        self, before_source: str, after_source: str, filepath: str
+    ) -> list[str]:
+        self.check_syntax(after_source, filepath)
+        before_tree = ast.parse(before_source, filename=filepath)
+        after_tree = ast.parse(after_source, filename=filepath)
+        before_tests = _python_test_cases(before_tree)
+        after_tests = _python_test_cases(after_tree)
+        violations: list[str] = []
+        removed = sorted(set(before_tests) - set(after_tests))
+        if removed:
+            violations.append(
+                f"{filepath}: removed or renamed test case(s): "
+                + ", ".join(removed)
+            )
+        for name, (skip_markers, has_check) in sorted(after_tests.items()):
+            prev_skips, prev_check = before_tests.get(name, (set(), False))
+            new_skips = sorted(skip_markers - prev_skips)
+            if new_skips:
+                violations.append(
+                    f"{filepath}: {name} added skip/xfail marker(s): "
+                    + ", ".join(new_skips)
+                )
+            if prev_check and not has_check:
+                violations.append(
+                    f"{filepath}: {name} removed all assertions/checks"
+                )
+        return violations
+
+
+def _decorator_skips(decorators: Sequence[ast.expr]) -> set[str]:
+    skips: set[str] = set()
+    for dec in decorators:
+        text = ast.unparse(dec)
+        if any(
+            tok in text for tok in ("skip", "skipif", "xfail", "unittest.skip")
+        ):
+            skips.add(f"@{text}")
+    return skips
+
+
+def _is_test_class(node: ast.ClassDef) -> bool:
+    if node.name.startswith("Test"):
+        return True
+    for base in node.bases:
+        text = ast.unparse(base)
+        if text == "TestCase" or text.endswith(".TestCase"):
+            return True
+    return False
+
+
+def _python_test_cases(
+    tree: ast.Module,
+) -> dict[str, tuple[set[str], bool]]:
+    cases: dict[str, tuple[set[str], bool]] = {}
+
+    def inspect_fn(
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        prefix: str = "",
+        inherited_skips: set[str] | None = None,
+    ) -> None:
+        if not node.name.startswith("test_"):
+            return
+        key = f"{prefix}{node.name}"
+        skips = set(inherited_skips or ()) | _decorator_skips(
+            node.decorator_list
+        )
+        has_check = False
+        for child in ast.walk(node):
+            if isinstance(child, ast.Assert):
+                # Reject trivial `assert True` when it is the only check.
+                if not (
+                    isinstance(child.test, ast.Constant)
+                    and child.test.value is True
+                ):
+                    has_check = True
+            elif isinstance(child, ast.Call):
+                func_text = ast.unparse(child.func)
+                if func_text in (
+                    "pytest.skip",
+                    "pytest.xfail",
+                    "skip",
+                    "xfail",
+                ) or func_text.endswith((".skip", ".xfail")):
+                    skips.add(func_text)
+                if (
+                    func_text
+                    in ("pytest.raises", "pytest.warns", "pytest.fail")
+                    or func_text.startswith("assert")
+                    or ".assert" in func_text
+                ):
+                    has_check = True
+        cases[key] = (skips, has_check)
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inspect_fn(stmt)
+        elif isinstance(stmt, ast.ClassDef) and _is_test_class(stmt):
+            class_skips = _decorator_skips(stmt.decorator_list)
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    inspect_fn(item, f"{stmt.name}.", class_skips)
+    return cases

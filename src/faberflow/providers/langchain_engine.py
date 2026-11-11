@@ -40,5 +40,6 @@ class LangChainEngine:
             structured_method=self.structured_method,
             deadline_seconds=self.deadline_seconds,
             activity=spec.activity,
+            budget=spec.budget,
         )
         return agent.run(instruction, config, output_schema)

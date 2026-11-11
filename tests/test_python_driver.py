@@ -400,3 +400,74 @@ def test_package_facade_is_the_package_of_an_init_module(
     assert py.package_facade("src/pkg/__init__.py") == "src/pkg"
     assert py.package_facade("src/pkg/mod.py") is None
     assert py.package_facade("tests/__init__.py") is None
+
+
+def test_python_driver_test_repair_violations(py: PythonDriver) -> None:
+    before = (
+        "import pytest\n\n"
+        "def test_one():\n    assert 1 == 1\n\n"
+        "def test_two():\n    with pytest.raises(ValueError):\n        int('x')\n"
+    )
+    assert py.test_repair_violations(before, before, "tests/test_x.py") == []
+
+    deleted = "def test_one():\n    assert 1 == 1\n"
+    assert any(
+        "removed or renamed test case(s): test_two" in v
+        for v in py.test_repair_violations(before, deleted, "tests/test_x.py")
+    )
+
+    skipped = (
+        "import pytest\n\n"
+        "@pytest.mark.skip\ndef test_one():\n    assert 1 == 1\n\n"
+        "def test_two():\n    with pytest.raises(ValueError):\n        int('x')\n"
+    )
+    assert any(
+        "added skip/xfail marker" in v
+        for v in py.test_repair_violations(before, skipped, "tests/test_x.py")
+    )
+
+    emptied = (
+        "import pytest\n\n"
+        "def test_one():\n    assert True\n\n"
+        "def test_two():\n    with pytest.raises(ValueError):\n        int('x')\n"
+    )
+    assert any(
+        "removed all assertions/checks" in v
+        for v in py.test_repair_violations(before, emptied, "tests/test_x.py")
+    )
+
+    cls_before = (
+        "import unittest\nimport pytest\n\n"
+        "class TestSuite:\n"
+        "    def test_a(self):\n        assert 1 == 1\n\n"
+        "class CalcChecks(unittest.TestCase):\n"
+        "    def test_b(self):\n        self.assertEqual(1, 1)\n"
+    )
+    cls_skipped = (
+        "import unittest\nimport pytest\n\n"
+        "@pytest.mark.skip\n"
+        "class TestSuite:\n"
+        "    def test_a(self):\n        assert 1 == 1\n\n"
+        "class CalcChecks(unittest.TestCase):\n"
+        "    def test_b(self):\n        self.assertEqual(1, 1)\n"
+    )
+    assert any(
+        "TestSuite.test_a added skip/xfail marker(s): @pytest.mark.skip" in v
+        for v in py.test_repair_violations(
+            cls_before, cls_skipped, "tests/test_x.py"
+        )
+    )
+
+    testcase_deleted = (
+        "import unittest\nimport pytest\n\n"
+        "class TestSuite:\n"
+        "    def test_a(self):\n        assert 1 == 1\n\n"
+        "class CalcChecks(unittest.TestCase):\n"
+        "    pass\n"
+    )
+    assert any(
+        "removed or renamed test case(s): CalcChecks.test_b" in v
+        for v in py.test_repair_violations(
+            cls_before, testcase_deleted, "tests/test_x.py"
+        )
+    )

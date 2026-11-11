@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import re
 import threading
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from langchain_core.exceptions import OutputParserException
@@ -25,6 +28,15 @@ from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
+from faberflow.agents.budget import (
+    DEADLINE_NOTE,
+    DEFECT_REPORTED_NOTE,
+    INVESTIGATION_NOTE,
+    OUTPUT_TRUNCATED_NOTE,
+    TOOL_LIMIT_NOTE,
+    BudgetTracker,
+    ExecutionBudget,
+)
 from faberflow.audit import Activity, AuditHook, UsageTotals
 from faberflow.sanitize import (
     DEFAULT_HISTORY_TOKENS,
@@ -36,8 +48,13 @@ from faberflow.sanitize import (
     sanitize_tool_history,
     window_messages,
 )
-from faberflow.state import RunOutcome, TestDefect
-from faberflow.tools import describe_tool_call, read_file
+from faberflow.state import (
+    AgentExecutionSummary,
+    AgentStopCause,
+    RunOutcome,
+    TestDefect,
+)
+from faberflow.tools import WORKTREE_KEY, describe_tool_call, read_file
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
 # Cap and deduplicate tool calls inside a single AIMessage turn:
@@ -203,6 +220,10 @@ class AgentRun[T: BaseModel = BaseModel]:
     tool_errors: list[str] = field(default_factory=list)
     usage: UsageTotals = field(default_factory=UsageTotals)
     outcome: RunOutcome = RunOutcome.COMPLETED
+    stop_cause: AgentStopCause = AgentStopCause.COMPLETED
+    execution: AgentExecutionSummary = field(
+        default_factory=AgentExecutionSummary
+    )
     summary: str = ""
     files_edited: list[str] = field(default_factory=list)
     # Set when the agent called `report_test_defect`: a test it cannot satisfy
@@ -215,7 +236,9 @@ def edited_files(messages: Sequence[AnyMessage]) -> list[str]:
     succeeded = {
         m.tool_call_id
         for m in messages
-        if isinstance(m, ToolMessage) and m.status != "error"
+        if isinstance(m, ToolMessage)
+        and m.status != "error"
+        and m.additional_kwargs.get("mutated", True)
     }
     files: list[str] = []
     for message in messages:
@@ -292,17 +315,48 @@ def finish_run[T: BaseModel](
     usage: UsageTotals,
     outcome: RunOutcome,
     note: str = "",
+    *,
+    stop_cause: AgentStopCause | None = None,
+    execution: AgentExecutionSummary | None = None,
 ) -> AgentRun[T]:
     files = edited_files(messages)
+    defect = reported_test_defect(messages)
+    if stop_cause is None:
+        if defect is not None and outcome is RunOutcome.COMPLETED:
+            stop_cause = AgentStopCause.TEST_DEFECT_REPORTED
+        elif outcome is RunOutcome.EXHAUSTED:
+            stop_cause = AgentStopCause.MAX_ITERATIONS
+        else:
+            stop_cause = AgentStopCause.COMPLETED
+    if execution is None:
+        execution = AgentExecutionSummary(
+            stop_cause=stop_cause,
+            effective_writes=len(files),
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+        )
+    else:
+        execution = execution.model_copy(
+            update={
+                "stop_cause": stop_cause,
+                "effective_writes": len(files),
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
+            }
+        )
     return AgentRun(
         output=output,
         messages=messages,
         tool_errors=tool_errors,
         usage=usage,
         outcome=outcome,
+        stop_cause=stop_cause,
+        execution=execution,
         summary=run_summary(messages, files, outcome, note),
         files_edited=files,
-        test_defect=reported_test_defect(messages),
+        test_defect=defect,
     )
 
 
@@ -370,6 +424,23 @@ def _schema_hint(schema: type[BaseModel]) -> str:
     )
 
 
+def _file_digest(config: RunnableConfig | None, filepath: Any) -> str | None:
+    if not isinstance(filepath, str) or not filepath.strip():
+        return None
+    configurable = (config or {}).get("configurable", {})
+    worktree = configurable.get(WORKTREE_KEY)
+    if not worktree:
+        return None
+    try:
+        root = Path(worktree).resolve(strict=True)
+        target = (root / filepath).resolve(strict=False)
+        if not target.is_relative_to(root) or not target.is_file():
+            return None
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def execute_tool_call(
     tools: Mapping[str, BaseTool],
     call: ToolCall,
@@ -379,6 +450,10 @@ def execute_tool_call(
 ) -> ToolMessage:
     """Run one tool call; failures are reported to the model, never raised."""
     name, args, call_id = call["name"], call.get("args", {}), call["id"]
+    filepath = args.get("filepath") if isinstance(args, Mapping) else None
+    before_digest = (
+        _file_digest(config, filepath) if name in MUTATING_TOOLS else None
+    )
     audit(
         "tool_start",
         {
@@ -403,6 +478,13 @@ def execute_tool_call(
             content, is_error = str(tool.invoke(args, config=config)), False
         except Exception as exc:  # report tool failures to the model
             content, is_error = f"ERROR: {type(exc).__name__}: {exc}", True
+    mutated = False
+    if not is_error and name in MUTATING_TOOLS:
+        after_digest = _file_digest(config, filepath)
+        if after_digest is not None:
+            mutated = after_digest != before_digest
+        else:
+            mutated = not content.startswith("Import already present in ")
     if len(content) > MAX_TOOL_OUTPUT_CHARS:
         content = content[:MAX_TOOL_OUTPUT_CHARS] + "\n[truncated]"
     receipt = make_receipt(name, args, content, is_error=is_error)
@@ -423,7 +505,7 @@ def execute_tool_call(
         tool_call_id=call_id or "",
         name=name,
         status="error" if is_error else "success",
-        additional_kwargs={RECEIPT_KEY: receipt},
+        additional_kwargs={RECEIPT_KEY: receipt, "mutated": mutated},
     )
 
 
@@ -475,6 +557,8 @@ class ToolCallingAgent:
         structured_method: str | None = None,
         deadline_seconds: float | None = None,
         activity: Activity | None = None,
+        budget: ExecutionBudget | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.llm = llm
         self.name = name
@@ -486,6 +570,8 @@ class ToolCallingAgent:
         self.audit = audit or (lambda _event, _fields: None)
         self.structured_method = structured_method
         self.deadline_seconds = deadline_seconds
+        self.budget = budget or ExecutionBudget(max_iterations=max_iterations)
+        self.clock = clock
         base = activity or Activity()
         self.activity = Activity(
             emoji=base.emoji or "🤖",
@@ -498,9 +584,15 @@ class ToolCallingAgent:
         runnable: Runnable[Any, Any],
         messages: list[AnyMessage],
         config: RunnableConfig,
+        deadline_override: float | None = None,
     ) -> Any:
+        deadline = (
+            deadline_override
+            if deadline_override is not None
+            else self.deadline_seconds
+        )
         return invoke_with_deadline(
-            runnable, messages, _llm_config(config), self.deadline_seconds
+            runnable, messages, _llm_config(config), deadline
         )
 
     def _execute(self, call: ToolCall, config: RunnableConfig) -> ToolMessage:
@@ -581,16 +673,56 @@ class ToolCallingAgent:
         outcome = RunOutcome.COMPLETED
         # Why the loop stopped early, when it was not a plain iteration cap.
         note = ""
+        tracker = BudgetTracker(self.budget, clock=self.clock)
         views = WorkingSet(self.working_set_tokens)
         read_since_edit: set[str] = set()
         length_nudged = False
         stalled_turns = 0
         if self.tools:
             for iteration in range(self.max_iterations):
+                if tracker.check_deadline():
+                    outcome = RunOutcome.EXHAUSTED
+                    note = DEADLINE_NOTE
+                    self.audit(
+                        "run_deadline",
+                        {
+                            "elapsed_seconds": round(
+                                tracker.elapsed_seconds, 3
+                            ),
+                            "limit": self.budget.max_active_seconds,
+                        },
+                    )
+                    break
                 sent = self._context(messages, views)
-                reply = self._invoke(bound, sent, config)
+                call_deadline = tracker.clamp_deadline(self.deadline_seconds)
+                try:
+                    reply = self._invoke(
+                        bound,
+                        sent,
+                        config,
+                        deadline_override=call_deadline,
+                    )
+                except LLMDeadlineError:
+                    if tracker.check_deadline():
+                        outcome = RunOutcome.EXHAUSTED
+                        note = DEADLINE_NOTE
+                        self.audit(
+                            "run_deadline",
+                            {
+                                "elapsed_seconds": round(
+                                    tracker.elapsed_seconds, 3
+                                ),
+                                "limit": self.budget.max_active_seconds,
+                            },
+                        )
+                        break
+                    raise
                 calls = reply.tool_calls if isinstance(reply, AIMessage) else []
                 meta = _reply_metadata(reply)
+                tracker.record_turn(
+                    finish_reason=meta.get("finish_reason"),
+                    model=meta.get("model"),
+                )
                 run_usage = run_usage + UsageTotals.from_usage(
                     meta.get("usage")
                 )
@@ -625,6 +757,9 @@ class ToolCallingAgent:
                     # iterations on a turn that was already pathological.
                     outcome = RunOutcome.EXHAUSTED
                     note = OVERFLOW_NOTE
+                    tracker.mark_stopped(
+                        AgentStopCause.DEGENERATE_TURN, OVERFLOW_NOTE
+                    )
                     self.audit(
                         "degenerate_turn",
                         {
@@ -638,6 +773,7 @@ class ToolCallingAgent:
                         if (
                             not length_nudged
                             and iteration + 1 < self.max_iterations
+                            and not tracker.check_deadline()
                         ):
                             length_nudged = True
                             if (
@@ -659,6 +795,19 @@ class ToolCallingAgent:
                             continue
                         messages.append(reply)
                         outcome = RunOutcome.EXHAUSTED
+                        note = OUTPUT_TRUNCATED_NOTE
+                        tracker.mark_stopped(
+                            AgentStopCause.OUTPUT_TRUNCATED,
+                            OUTPUT_TRUNCATED_NOTE,
+                        )
+                        self.audit(
+                            "output_truncated",
+                            {
+                                "iteration": iteration,
+                                "reasoning_tokens": run_usage.reasoning_tokens,
+                                "output_tokens": run_usage.output_tokens,
+                            },
+                        )
                         break
                     messages.append(reply)
                     break
@@ -669,6 +818,7 @@ class ToolCallingAgent:
                 suppressed_in_turn = 0
                 kept_calls: list[ToolCall] = []
                 turn_results: list[ToolMessage] = []
+                stop_loop = False
                 for idx, call in enumerate(calls):
                     key = _tool_call_key(call)
                     call_args = call.get("args")
@@ -685,6 +835,7 @@ class ToolCallingAgent:
                     )
                     if key in seen_in_turn:
                         suppressed_in_turn += 1
+                        tracker.record_suppressed()
                         kept_calls.append(call)
                         result = _synthetic_tool_message(
                             call,
@@ -699,6 +850,7 @@ class ToolCallingAgent:
                         and read_path in views.paths()
                     ):
                         suppressed_in_turn += 1
+                        tracker.record_suppressed()
                         kept_calls.append(call)
                         result = _synthetic_tool_message(
                             call,
@@ -724,21 +876,107 @@ class ToolCallingAgent:
                         tool_errors.append(str(result.content))
                         break
                     else:
+                        allowed, deny_reason = tracker.can_execute_tool()
+                        if not allowed:
+                            outcome = RunOutcome.EXHAUSTED
+                            if (
+                                tracker.stop_cause
+                                is AgentStopCause.RUN_DEADLINE
+                            ):
+                                note = DEADLINE_NOTE
+                                self.audit(
+                                    "run_deadline",
+                                    {
+                                        "elapsed_seconds": round(
+                                            tracker.elapsed_seconds, 3
+                                        ),
+                                        "limit": (
+                                            self.budget.max_active_seconds
+                                        ),
+                                    },
+                                )
+                            else:
+                                note = TOOL_LIMIT_NOTE
+                                self.audit(
+                                    "max_tool_calls",
+                                    {
+                                        "executed": (
+                                            tracker.executed_tool_calls
+                                        ),
+                                        "limit": self.budget.max_tool_calls,
+                                    },
+                                )
+                            kept_calls.append(call)
+                            result = _synthetic_tool_message(
+                                call,
+                                f"ERROR: {deny_reason}",
+                                is_error=True,
+                            )
+                            turn_results.append(result)
+                            tool_errors.append(str(result.content))
+                            stop_loop = True
+                            break
                         executed_in_turn += 1
                         kept_calls.append(call)
                         result = self._execute(call, config)
                         self._track(call, result, views, config)
-                        if result.status != "error":
-                            if call["name"] in MUTATING_TOOLS:
+                        is_error = result.status == "error"
+                        mutated = bool(
+                            result.additional_kwargs.get("mutated", False)
+                        )
+                        is_defect = (
+                            call["name"] == "report_test_defect"
+                            and not is_error
+                        )
+                        tracker.record_tool(
+                            call["name"],
+                            is_error=is_error,
+                            mutated=mutated,
+                            reported_defect=is_defect,
+                        )
+                        if not is_error:
+                            if mutated:
                                 seen_in_turn.clear()
                                 read_since_edit.clear()
                             else:
                                 seen_in_turn.add(key)
                                 if read_path is not None:
                                     read_since_edit.add(read_path)
-                        if result.status == "error":
+                        if is_error:
                             tool_errors.append(str(result.content))
                         turn_results.append(result)
+                        if is_defect:
+                            note = DEFECT_REPORTED_NOTE
+                            stop_loop = True
+                            break
+                        if tracker.check_investigation_limit():
+                            outcome = RunOutcome.EXHAUSTED
+                            note = INVESTIGATION_NOTE
+                            self.audit(
+                                "investigation_limit",
+                                {
+                                    "calls": tracker.investigation_streak,
+                                    "limit": (
+                                        self.budget.max_investigation_calls
+                                    ),
+                                },
+                            )
+                            stop_loop = True
+                            break
+                        if tracker.check_deadline():
+                            outcome = RunOutcome.EXHAUSTED
+                            note = DEADLINE_NOTE
+                            self.audit(
+                                "run_deadline",
+                                {
+                                    "elapsed_seconds": round(
+                                        tracker.elapsed_seconds, 3
+                                    ),
+                                    "limit": self.budget.max_active_seconds,
+                                },
+                            )
+                            stop_loop = True
+                            break
                 if len(kept_calls) < len(calls) and isinstance(
                     reply, AIMessage
                 ):
@@ -756,6 +994,8 @@ class ToolCallingAgent:
                     )
                 messages.append(reply)
                 messages.extend(turn_results)
+                if stop_loop:
+                    break
                 # A turn that only re-asked for files it already had made no
                 # progress. Counting it lets the loop stop with a diagnosis
                 # instead of silently spending the rest of the budget.
@@ -767,13 +1007,32 @@ class ToolCallingAgent:
                 if stalled_turns >= MAX_STALLED_TURNS:
                     outcome = RunOutcome.EXHAUSTED
                     note = STALLED_NOTE
+                    tracker.mark_stopped(
+                        AgentStopCause.STALLED_TURNS, STALLED_NOTE
+                    )
                     self.audit(
                         "stalled_turns",
                         {"turns": stalled_turns, "limit": MAX_STALLED_TURNS},
                     )
                     break
+                if tracker.should_warn_investigation():
+                    limit = self.budget.max_investigation_calls
+                    messages.append(
+                        HumanMessage(
+                            "You have made "
+                            f"{tracker.investigation_streak}/{limit} "
+                            "investigative tool calls without a "
+                            "content-changing edit. Make the required edit "
+                            "to an owned file, call `report_test_defect` if "
+                            "a test contradicts the acceptance criteria, or "
+                            "finish your turn."
+                        )
+                    )
             else:
                 outcome = RunOutcome.EXHAUSTED
+                tracker.mark_stopped(
+                    AgentStopCause.MAX_ITERATIONS, TOOL_LIMIT_NOTE
+                )
                 self.audit("max_iterations", {"limit": self.max_iterations})
 
         output: T | None = None
@@ -801,14 +1060,35 @@ class ToolCallingAgent:
             )
         elif output_schema is not None:
             output, struct_usage = self._invoke_structured(
-                output_schema, messages, views, config
+                output_schema, messages, views, config, tracker
             )
             run_usage = run_usage + struct_usage
+        execution = AgentExecutionSummary(
+            stop_cause=tracker.stop_cause,
+            turns=tracker.turns,
+            executed_tool_calls=tracker.executed_tool_calls,
+            read_calls=tracker.read_calls,
+            search_calls=tracker.search_calls,
+            suppressed_calls=tracker.suppressed_calls,
+            effective_writes=tracker.effective_writes,
+            elapsed_seconds=round(tracker.elapsed_seconds, 3),
+            max_iterations=self.max_iterations,
+            max_tool_calls=self.budget.max_tool_calls,
+            max_investigation_calls=self.budget.max_investigation_calls,
+            max_active_seconds=self.budget.max_active_seconds,
+            model=tracker.model,
+            finish_reason=tracker.last_finish_reason,
+            input_tokens=run_usage.input_tokens,
+            output_tokens=run_usage.output_tokens,
+            reasoning_tokens=run_usage.reasoning_tokens,
+        )
         self.audit(
             "agent_end",
             {
                 "agent": self.name,
                 "tool_errors": len(tool_errors),
+                "stop_cause": tracker.stop_cause.value,
+                "execution": execution.model_dump(mode="json"),
                 "usage": None if run_usage.empty else run_usage,
             },
         )
@@ -819,6 +1099,8 @@ class ToolCallingAgent:
             run_usage,
             outcome,
             note,
+            stop_cause=tracker.stop_cause,
+            execution=execution,
         )
 
     def _invoke_structured[T: BaseModel](
@@ -827,6 +1109,7 @@ class ToolCallingAgent:
         messages: list[AnyMessage],
         views: WorkingSet,
         config: RunnableConfig,
+        tracker: BudgetTracker | None = None,
     ) -> tuple[T, UsageTotals]:
         structured = (
             self.llm.with_structured_output(
@@ -846,6 +1129,11 @@ class ToolCallingAgent:
         total_usage = UsageTotals()
         last_usage: dict[str, Any] | None = None
         for attempt in range(STRUCTURED_OUTPUT_ATTEMPTS):
+            if tracker is not None and tracker.check_deadline():
+                raise LLMDeadlineError(
+                    "agent run exceeded its "
+                    f"{self.budget.max_active_seconds:g}s deadline"
+                )
             reason = (
                 "; ".join(schema_errors(last_exc))
                 if last_exc
@@ -863,9 +1151,17 @@ class ToolCallingAgent:
             context = self._context([*messages, HumanMessage(prompt)], views)
             last_sent = len(context)
             last_usage = None
+            call_deadline = (
+                tracker.clamp_deadline(self.deadline_seconds)
+                if tracker is not None
+                else self.deadline_seconds
+            )
             try:
                 result = self._invoke(
-                    structured, _drop_dangling_tool_calls(context), config
+                    structured,
+                    _drop_dangling_tool_calls(context),
+                    config,
+                    deadline_override=call_deadline,
                 )
                 if isinstance(result, Mapping) and (
                     "raw" in result

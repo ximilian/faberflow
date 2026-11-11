@@ -27,6 +27,10 @@ from faberflow.graph.task_graph import (
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
 from faberflow.persistence import open_checkpointer
 from faberflow.state import (
+    AgentStopCause,
+    CandidateReviewVerdict,
+    FailureCategory,
+    FailureDiagnosis,
     HumanDecision,
     RecoveryKind,
     RunOutcome,
@@ -38,6 +42,7 @@ from faberflow.state import (
     TestOutcome,
 )
 from tests.conftest import (
+    AgentRun,
     FakeSuite,
     RunnerFaults,
     add_task,
@@ -470,10 +475,10 @@ def test_green_blocks_after_consecutive_no_edit_attempts(
     assert "probably disagree" not in blocked.blocker_reason
 
 
-def test_green_no_edit_blocker_names_a_test_disagreement_when_stubs_ran(
+def test_green_no_edit_blocker_runs_independent_diagnosis_when_stubs_ran(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
-    """A no-edit streak with a real assertion failure does mean the tests are wrong."""
+    """A no-edit streak on assertion failure invokes independent diagnosis."""
     graphs = build_graphs(runtime, saver)
     state, config = _prepare(runtime, "add")
     runtime.limits.max_green_retries = 5
@@ -495,7 +500,9 @@ def test_green_no_edit_blocker_names_a_test_disagreement_when_stubs_ran(
     blocked = TDDTaskState.model_validate(graphs.task.get_state(config).values)
     assert blocked.status is TaskStatus.BLOCKED
     assert blocked.latest_test_result.outcome is TestOutcome.ASSERTION_FAILURE
-    assert "probably disagree" in blocked.blocker_reason
+    assert blocked.failure_diagnosis is not None
+    assert "independent diagnosis is required" in blocked.blocker_reason
+    assert "Independent failure review" in blocked.blocker_reason
     assert "never reached the writing step" not in blocked.blocker_reason
 
 
@@ -932,3 +939,558 @@ def test_lost_completion_record_pauses_instead_of_rerunning(
         _run(graph, state, config)
     _run(graph, None, config)
     _assert_uncertain_green(graph, config, fake_suite)
+
+
+FLAKY_REPR_TEST = """\
+from calc.add import add
+
+
+class _Blank:
+    pass
+
+
+def _render_snapshot() -> str:
+    return f"{_Blank()} result={add(2, 3)}"
+
+
+def test_add_leaves_snapshot_unchanged():
+    before = _render_snapshot()
+    assert add(2, 3) == 5
+    assert _render_snapshot() == before
+"""
+
+FIXED_REPR_TEST = """\
+from calc.add import add
+
+
+class _Blank:
+    pass
+
+
+def _render_snapshot() -> str:
+    return f"result={add(2, 3)}"
+
+
+def test_add_leaves_snapshot_unchanged():
+    before = _render_snapshot()
+    assert add(2, 3) == 5
+    assert _render_snapshot() == before
+"""
+
+
+def test_automatic_test_repair_fixes_unstable_repr_test_and_preserves_dirty_edits(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """End-to-end reproduction of the unstable repr assertion incident."""
+    runtime.config.recovery.test_defects = (
+        runtime.config.recovery.test_defects.__class__.AUTOMATIC
+    )
+    runtime.limits.max_green_retries = 5
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+
+    def red_with_repr_bug(task, contracts, feedback, cfg, audit=None):
+        fake_suite.calls.append(("phase_red", task.task_id))
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FLAKY_REPR_TEST,
+        )
+        return report("wrote test with repr bug", ["tests/test_add.py"])
+
+    green_attempts = 0
+    original_green = fake_suite.phase_green
+
+    def green_implements_then_stalls(
+        task, contracts, file_cache, feedback, cfg, audit=None
+    ):
+        nonlocal green_attempts
+        green_attempts += 1
+        if green_attempts == 1:
+            return original_green(
+                task, contracts, file_cache, feedback, cfg, audit
+            )
+        fake_suite.calls.append(("phase_green", task.task_id))
+        run = report("Stopped at investigation limit.")
+        run.outcome = RunOutcome.EXHAUSTED
+        run.stop_cause = AgentStopCause.INVESTIGATION_LIMIT
+        return run
+
+    def diagnose_repr_bug(task, contracts, evidence_brief, cfg, audit=None):
+        fake_suite.calls.append(("failure_review", task.task_id))
+        assert "test_add_leaves_snapshot_unchanged" in evidence_brief
+        return AgentRun(
+            output=FailureDiagnosis(
+                category=FailureCategory.SUSPECTED_TEST_DEFECT,
+                summary="_render_snapshot embeds default object repr with memory address",
+                criterion_refs=["add works"],
+                affected_files=["tests/test_add.py"],
+                evidence=["_Blank() stringifies with 0x... address"],
+                proposed_action="Compare only stable rendered text without _Blank() repr.",
+            )
+        )
+
+    def repair_repr_bug(
+        task, contracts, diagnosis, file_cache, feedback, cfg, audit=None
+    ):
+        fake_suite.calls.append(("test_repair", task.task_id))
+        # Trying to write production code in test_repair must be rejected.
+        with pytest.raises(PermissionError, match="may not modify"):
+            invoke_tool(
+                "write_whole_file",
+                cfg,
+                filepath="calc/add.py",
+                content="def add(a: int, b: int) -> int:\n    return 999\n",
+            )
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FIXED_REPR_TEST,
+        )
+        return report("fixed unstable repr assertion", ["tests/test_add.py"])
+
+    def approve_candidate(
+        task, contracts, diagnosis, candidate_brief, cfg, audit=None
+    ):
+        fake_suite.calls.append(("review_test_repair", task.task_id))
+        assert "Diff for `tests/test_add.py`" in candidate_brief
+        assert "not_implemented" in candidate_brief
+        return AgentRun(
+            output=CandidateReviewVerdict(
+                approved=True,
+                summary="Fixes incidental repr address comparison while preserving red/green semantics.",
+                criterion_refs=["add works"],
+                evidence=[
+                    "negative control fails on NotImplementedError; green passes twice"
+                ],
+            )
+        )
+
+    fake_suite.phase_red = red_with_repr_bug  # type: ignore[method-assign]
+    fake_suite.phase_green = green_implements_then_stalls  # type: ignore[method-assign]
+    fake_suite.failure_review = diagnose_repr_bug  # type: ignore[method-assign]
+    fake_suite.test_repair = repair_repr_bug  # type: ignore[method-assign]
+    fake_suite.review_test_repair = approve_candidate  # type: ignore[method-assign]
+
+    _run(graph, state, config)
+
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.phase is TDDPhase.DONE
+    assert final.recovery_budget.review_calls_used == 2
+    assert final.recovery_budget.repair_attempts_used == 1
+    worktree = Path(state.worktree_path)
+    assert "_Blank()" not in (worktree / "tests/test_add.py").read_text()
+    assert "return a + b" in (worktree / "calc/add.py").read_text()
+    # Disposable recovery worktree is cleaned up after adoption.
+    assert not (
+        runtime.paths.session_worktrees(SESSION) / "_repair_t-add"
+    ).exists()
+
+
+def test_automatic_test_repair_rejects_deleted_or_skipped_tests(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    runtime.config.recovery.test_defects = (
+        runtime.config.recovery.test_defects.__class__.AUTOMATIC
+    )
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+
+    def green_reports_defect(
+        task, contracts, file_cache, feedback, cfg, audit=None
+    ):
+        fake_suite.calls.append(("phase_green", task.task_id))
+        return report(
+            "test is wrong",
+            test_defect=TestDefect(
+                test_id="tests/test_add.py::test_add",
+                why="bad assertion",
+            ),
+        )
+
+    def diagnose_defect(task, contracts, evidence_brief, cfg, audit=None):
+        fake_suite.calls.append(("failure_review", task.task_id))
+        return AgentRun(
+            output=FailureDiagnosis(
+                category=FailureCategory.SUSPECTED_TEST_DEFECT,
+                summary="test is defective",
+                affected_files=["tests/test_add.py"],
+            )
+        )
+
+    def repair_by_skipping(
+        task, contracts, diagnosis, file_cache, feedback, cfg, audit=None
+    ):
+        fake_suite.calls.append(("test_repair", task.task_id))
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=(
+                "import pytest\nfrom calc.add import add\n\n"
+                "@pytest.mark.skip\ndef test_add():\n    assert add(2, 3) == 5\n"
+            ),
+        )
+        return report("skipped test", ["tests/test_add.py"])
+
+    fake_suite.phase_green = green_reports_defect  # type: ignore[method-assign]
+    fake_suite.failure_review = diagnose_defect  # type: ignore[method-assign]
+    fake_suite.test_repair = repair_by_skipping  # type: ignore[method-assign]
+
+    _run(graph, state, config)
+
+    blocked = _state_of(graph, config)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert "added skip/xfail marker" in blocked.blocker_reason
+    worktree = Path(state.worktree_path)
+    assert "skip" not in (worktree / "tests/test_add.py").read_text()
+
+
+def test_automatic_test_repair_refuses_adoption_when_live_worktree_changed(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    runtime.config.recovery.test_defects = (
+        runtime.config.recovery.test_defects.__class__.AUTOMATIC
+    )
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    worktree = Path(state.worktree_path)
+
+    def red_with_repr_bug(task, contracts, feedback, cfg, audit=None):
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FLAKY_REPR_TEST,
+        )
+        return report("wrote test", ["tests/test_add.py"])
+
+    def green_reports_defect(
+        task, contracts, file_cache, feedback, cfg, audit=None
+    ):
+        invoke_tool(
+            "replace_ast_node",
+            cfg,
+            filepath="calc/add.py",
+            target_identifier="add",
+            new_code="def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        return report(
+            "defect",
+            files_edited=["calc/add.py"],
+            test_defect=TestDefect(
+                test_id="tests/test_add.py::test_add_leaves_snapshot_unchanged",
+                why="repr address",
+            ),
+        )
+
+    def diagnose_defect(task, contracts, evidence_brief, cfg, audit=None):
+        return AgentRun(
+            output=FailureDiagnosis(
+                category=FailureCategory.SUSPECTED_TEST_DEFECT,
+                summary="repr defect",
+                affected_files=["tests/test_add.py"],
+            )
+        )
+
+    def repair_test(
+        task, contracts, diagnosis, file_cache, feedback, cfg, audit=None
+    ):
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FIXED_REPR_TEST,
+        )
+        return report("fixed", ["tests/test_add.py"])
+
+    def approve_and_touch_live_tree(
+        task, contracts, diagnosis, candidate_brief, cfg, audit=None
+    ):
+        # Simulate an external edit to the live worktree during recovery.
+        (worktree / "calc/add.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b  # user edit\n"
+        )
+        return AgentRun(
+            output=CandidateReviewVerdict(approved=True, summary="ok")
+        )
+
+    fake_suite.phase_red = red_with_repr_bug  # type: ignore[method-assign]
+    fake_suite.phase_green = green_reports_defect  # type: ignore[method-assign]
+    fake_suite.failure_review = diagnose_defect  # type: ignore[method-assign]
+    fake_suite.test_repair = repair_test  # type: ignore[method-assign]
+    fake_suite.review_test_repair = approve_and_touch_live_tree  # type: ignore[method-assign]
+
+    _run(graph, state, config)
+
+    blocked = _state_of(graph, config)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert (
+        "worktree changed while recovery was running" in blocked.blocker_reason
+    )
+    assert "# user edit" in (worktree / "calc/add.py").read_text()
+    assert "_Blank()" in (worktree / "tests/test_add.py").read_text()
+
+
+def _setup_auto_repair(runtime: Runtime, fake_suite: FakeSuite) -> None:
+    """Wire red/green/diagnosis/repair stubs for candidate-stage tests."""
+    runtime.config.recovery.test_defects = (
+        runtime.config.recovery.test_defects.__class__.AUTOMATIC
+    )
+
+    def red_with_repr_bug(task, contracts, feedback, cfg, audit=None):
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FLAKY_REPR_TEST,
+        )
+        return report("wrote test", ["tests/test_add.py"])
+
+    def green_implements_and_reports_defect(
+        task, contracts, file_cache, feedback, cfg, audit=None
+    ):
+        invoke_tool(
+            "replace_ast_node",
+            cfg,
+            filepath="calc/add.py",
+            target_identifier="add",
+            new_code="def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        return report(
+            "defect",
+            files_edited=["calc/add.py"],
+            test_defect=TestDefect(
+                test_id="tests/test_add.py::test_add_leaves_snapshot_unchanged",
+                why="repr address",
+            ),
+        )
+
+    def diagnose_defect(task, contracts, evidence_brief, cfg, audit=None):
+        fake_suite.calls.append(("failure_review", task.task_id))
+        return AgentRun(
+            output=FailureDiagnosis(
+                category=FailureCategory.SUSPECTED_TEST_DEFECT,
+                summary="repr defect",
+                affected_files=["tests/test_add.py"],
+            )
+        )
+
+    def repair_test(
+        task, contracts, diagnosis, file_cache, feedback, cfg, audit=None
+    ):
+        fake_suite.calls.append(("test_repair", task.task_id))
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FIXED_REPR_TEST,
+        )
+        return report("fixed", ["tests/test_add.py"])
+
+    fake_suite.phase_red = red_with_repr_bug  # type: ignore[method-assign]
+    fake_suite.phase_green = green_implements_and_reports_defect  # type: ignore[method-assign]
+    fake_suite.failure_review = diagnose_defect  # type: ignore[method-assign]
+    fake_suite.test_repair = repair_test  # type: ignore[method-assign]
+
+
+def test_review_test_repair_exception_charges_budget_and_cleans_worktree(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    _setup_auto_repair(runtime, fake_suite)
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+
+    def boom(task, contracts, diagnosis, candidate_brief, cfg, audit=None):
+        fake_suite.calls.append(("review_test_repair", task.task_id))
+        raise RuntimeError("reviewer exploded")
+
+    fake_suite.review_test_repair = boom  # type: ignore[method-assign]
+    _run(graph, state, config)
+
+    blocked = _state_of(graph, config)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert "Independent candidate review failed" in blocked.blocker_reason
+    assert blocked.recovery_budget.review_calls_used == 2
+    assert blocked.recovery_budget.last_stage == "review_test_repair_failed"
+    assert not runtime.paths.repair_worktree(SESSION, "t-add").exists()
+
+
+def test_review_test_repair_respects_active_seconds_budget(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    _setup_auto_repair(runtime, fake_suite)
+    runtime.config.recovery.max_active_seconds = 10.0
+
+    def slow_repair(
+        task, contracts, diagnosis, file_cache, feedback, cfg, audit=None
+    ):
+        fake_suite.calls.append(("test_repair", task.task_id))
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FIXED_REPR_TEST,
+        )
+        run = report("fixed", ["tests/test_add.py"])
+        run.execution = run.execution.model_copy(
+            update={"elapsed_seconds": 9.95}
+        )
+        return run
+
+    fake_suite.test_repair = slow_repair  # type: ignore[method-assign]
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    _run(graph, state, config)
+
+    blocked = _state_of(graph, config)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert "active time budget is exhausted" in blocked.blocker_reason
+    assert not any(c[0] == "review_test_repair" for c in fake_suite.calls)
+    assert not runtime.paths.repair_worktree(SESSION, "t-add").exists()
+
+
+def test_repair_tests_reentry_enforces_budget_after_mutation_pause(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+) -> None:
+    _setup_auto_repair(runtime, fake_suite)
+    runtime.config.recovery.max_repair_attempts = 1
+    repair_wt = runtime.paths.repair_worktree(SESSION, "t-add")
+    runner_faults.only_in = repair_wt
+    runner_faults.mutate_on = {2: _append("pyproject.toml")}
+
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    _run(graph, state, config)
+
+    paused = _state_of(graph, config)
+    assert paused.recovery == TaskRecovery(
+        kind=RecoveryKind.TEST_MUTATION, resume_node="verify_repaired_green"
+    )
+    assert sum(c[0] == "test_repair" for c in fake_suite.calls) == 1
+
+    # Retrying at the gate routes to repair_tests, which must refuse an
+    # unbudgeted second repair attempt and clean up the disposable worktree.
+    _decide(graph, config, "retry")
+    blocked = _state_of(graph, config)
+    assert blocked.status is TaskStatus.BLOCKED
+    assert "attempt allowance is exhausted" in blocked.blocker_reason
+    assert sum(c[0] == "test_repair" for c in fake_suite.calls) == 1
+    assert not repair_wt.exists()
+
+
+def test_repair_tests_reentry_resets_dirty_worktree_when_budget_allows(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+) -> None:
+    _setup_auto_repair(runtime, fake_suite)
+    runtime.config.recovery.max_repair_attempts = 2
+    runtime.config.recovery.max_review_calls = 2
+    repair_wt = runtime.paths.repair_worktree(SESSION, "t-add")
+    runner_faults.only_in = repair_wt
+    runner_faults.mutate_on = {2: _append("pyproject.toml")}
+
+    seen_stub_states: list[bool] = []
+
+    def repair_checking_clean_tree(
+        task, contracts, diagnosis, file_cache, feedback, cfg, audit=None
+    ):
+        fake_suite.calls.append(("test_repair", task.task_id))
+        wt = Path(cfg["configurable"]["worktree_path"])
+        # Owned module must be back at baseline stub and side effect wiped.
+        pyproject = wt / "pyproject.toml"
+        seen_stub_states.append(
+            "NotImplementedError" in (wt / "calc/add.py").read_text()
+            and (
+                not pyproject.exists()
+                or SIDE_EFFECT not in pyproject.read_text()
+            )
+        )
+        invoke_tool(
+            "write_whole_file",
+            cfg,
+            filepath="tests/test_add.py",
+            content=FIXED_REPR_TEST,
+        )
+        return report("fixed", ["tests/test_add.py"])
+
+    def approve(task, contracts, diagnosis, candidate_brief, cfg, audit=None):
+        fake_suite.calls.append(("review_test_repair", task.task_id))
+        return AgentRun(
+            output=CandidateReviewVerdict(approved=True, summary="ok")
+        )
+
+    fake_suite.test_repair = repair_checking_clean_tree  # type: ignore[method-assign]
+    fake_suite.review_test_repair = approve  # type: ignore[method-assign]
+
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    _run(graph, state, config)
+    assert _state_of(graph, config).recovery == TaskRecovery(
+        kind=RecoveryKind.TEST_MUTATION, resume_node="verify_repaired_green"
+    )
+
+    _decide(graph, config, "retry")
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert seen_stub_states == [True, True]
+    assert final.recovery_budget.repair_attempts_used == 2
+    assert not repair_wt.exists()
+
+
+def test_adopt_test_repair_replay_updates_recovery_budget(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_auto_repair(runtime, fake_suite)
+
+    def approve(task, contracts, diagnosis, candidate_brief, cfg, audit=None):
+        return AgentRun(
+            output=CandidateReviewVerdict(approved=True, summary="ok")
+        )
+
+    fake_suite.review_test_repair = approve  # type: ignore[method-assign]
+
+    from faberflow.graph import task_graph as tg
+
+    original_cleanup = tg.cleanup_recovery_worktree
+    crashed = False
+
+    def crash_once_after_record(rt_arg: Runtime, st_arg: TDDTaskState) -> None:
+        nonlocal crashed
+        # Crash inside adopt_test_repair after operations.record succeeded.
+        adopt_op = f"{st_arg.session_id}:{st_arg.task.task_id}:adopt_test_repair:{st_arg.agent_runs}"
+        if (
+            not crashed
+            and operations.completed(Path(st_arg.worktree_path), adopt_op)
+            is not None
+        ):
+            crashed = True
+            raise RuntimeError("simulated crash after adopt record")
+        original_cleanup(rt_arg, st_arg)
+
+    monkeypatch.setattr(
+        tg, "cleanup_recovery_worktree", crash_once_after_record
+    )
+
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _run(graph, state, config)
+
+    # Replaying resumes adopt_test_repair from its journaled record.
+    _run(graph, None, config)
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.recovery_budget.candidate_worktree == ""
+    assert final.recovery_budget.last_stage == "adopted"

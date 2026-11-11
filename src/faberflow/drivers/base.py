@@ -200,6 +200,12 @@ class LanguageDriver(ABC):
     def is_public(self, key: str) -> bool:
         """Whether a `signatures` key is part of the module's public API."""
 
+    def test_repair_violations(
+        self, before_source: str, after_source: str, filepath: str
+    ) -> list[str]:
+        """Reasons a candidate repair weakens or deletes tests in `filepath`."""
+        return []
+
 
 def parse_position(position: str) -> tuple[str, str | None]:
     if position in ("append", "prepend"):

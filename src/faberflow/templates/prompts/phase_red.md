@@ -15,6 +15,9 @@ Rules:
   assertions or `isinstance` checks. A single undefined name rejects the whole attempt and hides every
   other failure in the run, so a missing import costs a full retry.
 - Cover every acceptance criterion with at least one focused test.
+- Assert on stable, deterministic domain values, public attributes or rendered text—never on raw
+  object `repr()` strings that embed runtime memory addresses (`0x...`), wall-clock timestamps or
+  arbitrary dictionary iteration order.
 - Do not modify any other file: only the declared test files are writable, and any other change
   is reverted before the tests run.
 - When feedback from a rejected attempt is provided, fix exactly the reported problem.

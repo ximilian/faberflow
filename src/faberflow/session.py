@@ -22,8 +22,10 @@ from faberflow.graph import (
     thread_config,
 )
 from faberflow.paths import (
+    REPAIR_WORKTREE_PREFIX,
     ProjectPaths,
     parse_task_thread_id,
+    repair_branch,
     task_branch,
     task_thread_id,
 )
@@ -305,7 +307,12 @@ class Orphan:
 
 
 def _thread_for(wt: WorktreeDir) -> tuple[str, bool]:
-    # Task ids start alphanumerically; `_`-prefixed trees belong to the session.
+    # Task ids start alphanumerically; `_`-prefixed trees belong to the session
+    # unless they are `_repair_<task_id>` disposable recovery worktrees.
+    if wt.name.startswith(REPAIR_WORKTREE_PREFIX):
+        return task_thread_id(
+            wt.session_id, wt.name.removeprefix(REPAIR_WORKTREE_PREFIX)
+        ), False
     if wt.name.startswith("_"):
         return wt.session_id, True
     return task_thread_id(wt.session_id, wt.name), False
@@ -433,6 +440,12 @@ def reset_task_worktree(
         dirty=rt.worktrees.is_dirty(worktree) if worktree.exists() else False,
     )
     rt.worktrees.remove(worktree, delete_branch=branch)
+    rt.worktrees.remove(
+        rt.paths.repair_worktree(session_id, task_id),
+        delete_branch=repair_branch(
+            session_id, task_id, rt.config.git.branch_prefix
+        ),
+    )
     saver.delete_thread(task_thread_id(session_id, task_id))
     rt.halts.clear(session_id, task_id)
 

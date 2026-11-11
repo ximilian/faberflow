@@ -372,18 +372,24 @@ EXPECTED_MATRIX = {
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
         Role.TECH_WRITER,
+        Role.FAILURE_REVIEW,
+        Role.TEST_REPAIR,
     },
     "search_codebase": {
         Role.ARCHITECT,
         Role.PHASE_RED,
         Role.PHASE_GREEN,
         Role.RECONCILIATION,
+        Role.FAILURE_REVIEW,
+        Role.TEST_REPAIR,
     },
     "inspect_ast_exports": {
         Role.ARCHITECT,
         Role.PHASE_RED,
         Role.PHASE_GREEN,
         Role.RECONCILIATION,
+        Role.FAILURE_REVIEW,
+        Role.TEST_REPAIR,
     },
     "replace_ast_node": {
         Role.PHASE_GREEN,
@@ -412,6 +418,7 @@ EXPECTED_MATRIX = {
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
         Role.TECH_WRITER,
+        Role.TEST_REPAIR,
     },
     "report_test_defect": {
         # Only the phase that is blocked by a wrong test may judge it.

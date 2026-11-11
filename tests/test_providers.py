@@ -14,7 +14,7 @@ from copilot.session_events import (
 )
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from faberflow.agents import StructuredOutputError
+from faberflow.agents import ExecutionBudget, StructuredOutputError
 from faberflow.agents.runner import LLMDeadlineError
 from faberflow.config import AgentName, LLMConfig
 from faberflow.providers import EngineRegistry
@@ -24,7 +24,7 @@ from faberflow.providers.langchain_engine import LangChainEngine
 from faberflow.providers.openrouter import BASE_URL
 from faberflow.providers.schema import strict_schema
 from faberflow.sanitize import RECEIPT_KEY
-from faberflow.state import ArchitecturePlan, RunOutcome
+from faberflow.state import AgentStopCause, ArchitecturePlan, RunOutcome
 from faberflow.tools import Role, tools_for
 from tests.conftest import AgentReport
 
@@ -490,3 +490,61 @@ def test_copilot_engine_captures_assistant_usage_events(
     assert flushed["usage"]["premium_requests"] == 1.0
     (end_event,) = [f for e, f in recorded if e == "agent_end"]
     assert end_event["usage"] == run.usage
+
+
+def test_copilot_engine_enforces_investigation_limit_and_defect_stop(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "main.py").write_text("x = 1\n")
+    outcomes: list[Any] = []
+
+    async def script(session: FakeSession, _turn: int) -> Any:
+        for _ in range(3):
+            outcomes.append(await session.call("read_file", filepath="main.py"))
+        return _reply("")
+
+    budget = ExecutionBudget.for_coding(
+        max_iterations=10,
+        max_tool_calls=10,
+        max_investigation_calls=2,
+        investigation_warn_at=1,
+    )
+    spec = AgentSpec(
+        name="phase_green",
+        system_prompt="sys",
+        tools=tools_for(Role.PHASE_GREEN),
+        max_iterations=10,
+        budget=budget,
+    )
+    engine, _ = _engine(script)
+    run = engine.run(spec, "go", tool_config_for(tmp_path))
+
+    assert run.outcome is RunOutcome.EXHAUSTED
+    assert run.stop_cause is AgentStopCause.INVESTIGATION_LIMIT
+    assert "1/2 investigative calls" in outcomes[0].text_result_for_llm
+    assert outcomes[2].result_type == "failure"
+    assert "investigation limit reached" in outcomes[2].text_result_for_llm
+
+    # Reporting a test defect halts further tool execution in the same session.
+    defect_outcomes: list[Any] = []
+
+    async def defect_script(session: FakeSession, _turn: int) -> Any:
+        defect_outcomes.append(
+            await session.call(
+                "report_test_defect",
+                test_id="tests/test_a.py::test_x",
+                why="unstable repr assertion",
+            )
+        )
+        defect_outcomes.append(
+            await session.call("read_file", filepath="main.py")
+        )
+        return _reply("")
+
+    engine2, _ = _engine(defect_script)
+    run2 = engine2.run(spec, "go", tool_config_for(tmp_path))
+    assert run2.outcome is RunOutcome.COMPLETED
+    assert run2.stop_cause is AgentStopCause.TEST_DEFECT_REPORTED
+    assert run2.test_defect is not None
+    assert defect_outcomes[0].result_type == "success"
+    assert defect_outcomes[1].result_type == "failure"

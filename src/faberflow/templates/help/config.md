@@ -29,10 +29,20 @@ limits:
   max_green_retries: 5
   max_syntax_retries: 3
   max_reconcile_retries: 3
+  max_coding_tool_calls: 60          # total executed tool calls per coding agent run
+  max_investigation_calls: 12        # reads/searches allowed without a content-changing edit
+  investigation_warn_at: 8           # warn the coding agent before hitting the investigation ceiling
+  max_coding_active_seconds: 300     # wall-clock cap per coding agent run
   traceback_token_budget: 1500
   history_tokens: 24000              # recent agent history kept per model call
   working_set_tokens: 16000          # latest copy of files the agent read or edited
   stale_worktree_hours: 24           # gc reports (never deletes) idle worktrees
+recovery:
+  test_defects: diagnose_only        # diagnose_only (default) | automatic (opt-in bounded test repair)
+  max_review_calls: 2                # max failure_review calls per task (diagnosis + candidate review)
+  max_repair_attempts: 1             # max test_repair attempts per task
+  max_directed_green_retries: 1      # max directed PhaseGreen retries when review blames implementation
+  max_active_seconds: 600            # total active time cap across automatic recovery stages
 git: {base_branch: main, branch_prefix: faberflow}
 sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}
 ```

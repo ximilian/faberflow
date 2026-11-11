@@ -64,7 +64,7 @@ def test_init_scaffolds_everything(
     assert config.project_name == "demo" and config.language.name == "python"
     assert paths.style_file.is_file() and paths.architecture_doc.is_file()
     assert "# demo" in paths.readme.read_text()
-    assert len(list(paths.prompts_dir.glob("*.md"))) == 8
+    assert len(list(paths.prompts_dir.glob("*.md"))) == 10
     gitignore = (git_repo / ".gitignore").read_text()
     assert (
         ".faberflow/state.db*" in gitignore

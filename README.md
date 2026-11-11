@@ -185,13 +185,20 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   summary is the closing message (or a digest of the files their tools edited). A run that stops at
   `llm.max_tool_iterations` is verified like any other and, if it fails, uses a normal retry with
   that fact in the feedback; only a run interrupted mid-loop needs a human retry.
-- **Loop detection.** A model that keeps re-requesting files already in its working set is looping,
-  not working: every suppressed duplicate still costs an iteration, so three consecutive turns that
-  only re-read known files end the run with a stall diagnosis instead of spending the whole budget.
-  A single response asking for more than four times the per-turn tool-call cap is a token-repetition
-  loop and ends the run immediately rather than being truncated and continued. Both cases are
-  reported by `faberflow doctor` (`stalled-turns`, `degenerate-turn`) with model advice, and the
-  retry feedback names the cause instead of the generic limit message.
+- **Loop detection and bounded investigation.** Coding agents have bounded investigation windows
+  (`limits.max_investigation_calls`, warning at `limits.investigation_warn_at`), total tool-call
+  caps (`limits.max_coding_tool_calls`) and active run deadlines (`limits.max_coding_active_seconds`).
+  Failed or no-op writes do not reset the investigation streak, and calling `report_test_defect`
+  terminates the agent loop immediately. Every run records a structured `AgentStopCause`
+  (`completed`, `max_iterations`, `max_tool_calls`, `output_truncated`, `investigation_limit`,
+  `stalled_turns`, `degenerate_turn`, `run_deadline`, `test_defect_reported`) so output-token
+  truncation is never mislabeled as a tool-call limit. When a task stalls after reaching the
+  writing step, an independent read-only `failure_review` agent diagnoses whether the failure is an
+  implementation bug or a suspected test defect; when `recovery.test_defects: automatic` is enabled,
+  Faberflow can run one bounded `test_repair` candidate in a disposable worktree, verify its Red
+  negative control against baseline stubs and its deterministic Green behaviour on the current
+  implementation, review the diff with `failure_review`, and adopt the test-only patch without
+  losing dirty production edits.
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
 - **LLM usage & cost tracking.** Every model call records token counts (input, output, cached,
   reasoning) and provider-native cost metrics (USD on OpenRouter via `usage.include: true`, premium

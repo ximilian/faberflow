@@ -97,6 +97,27 @@ class AgentName(StrEnum):
     PHASE_REFACTOR = "phase_refactor"
     RECONCILIATION = "reconciliation"
     TECHNICAL_WRITER = "technical_writer"
+    FAILURE_REVIEW = "failure_review"
+    TEST_REPAIR = "test_repair"
+
+
+class TestDefectMode(StrEnum):
+    DIAGNOSE_ONLY = "diagnose_only"
+    AUTOMATIC = "automatic"
+
+
+class RecoveryConfig(_Strict):
+    test_defects: TestDefectMode = TestDefectMode.DIAGNOSE_ONLY
+    max_review_calls: int = Field(default=2, ge=1, le=6)
+    max_repair_attempts: int = Field(default=1, ge=1, le=3)
+    max_directed_green_retries: int = Field(default=1, ge=0, le=3)
+    max_active_seconds: float = Field(default=600.0, gt=0)
+    review_max_active_seconds: float = Field(default=90.0, gt=0)
+    review_max_tool_calls: int = Field(default=8, ge=1, le=50)
+    review_max_turns: int = Field(default=8, ge=1, le=50)
+    repair_max_active_seconds: float = Field(default=180.0, gt=0)
+    repair_max_tool_calls: int = Field(default=16, ge=1, le=50)
+    repair_max_turns: int = Field(default=12, ge=1, le=50)
 
 
 class ModelChoice(BaseModel):
@@ -198,12 +219,25 @@ class LimitsConfig(_Strict):
     max_green_retries: int = Field(default=5, ge=1)
     max_syntax_retries: int = Field(default=3, ge=1)
     max_reconcile_retries: int = Field(default=3, ge=1)
+    max_coding_tool_calls: int = Field(default=60, ge=1, le=500)
+    max_investigation_calls: int = Field(default=12, ge=1, le=200)
+    investigation_warn_at: int = Field(default=8, ge=1, le=200)
+    max_coding_active_seconds: float = Field(default=300.0, gt=0)
     traceback_token_budget: int = Field(default=1500, ge=100)
     # Agent context per model call (LangChain providers; Copilot's SDK manages
     # its own): recent history, and the latest copy of files read or edited.
     history_tokens: int = Field(default=DEFAULT_HISTORY_TOKENS, ge=1000)
     working_set_tokens: int = Field(default=DEFAULT_WORKING_SET_TOKENS, ge=1000)
     stale_worktree_hours: float = Field(default=24.0, gt=0)
+
+    @model_validator(mode="after")
+    def _valid_investigation_bounds(self) -> LimitsConfig:
+        if self.investigation_warn_at > self.max_investigation_calls:
+            raise ValueError(
+                "limits.investigation_warn_at must not exceed "
+                "limits.max_investigation_calls"
+            )
+        return self
 
 
 _REF = r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:[./][A-Za-z0-9][A-Za-z0-9_-]*)*$"
@@ -235,6 +269,7 @@ class FaberflowConfig(_Strict):
     language: LanguageConfig = Field(default_factory=LanguageConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    recovery: RecoveryConfig = Field(default_factory=RecoveryConfig)
     git: GitConfig = Field(default_factory=GitConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 

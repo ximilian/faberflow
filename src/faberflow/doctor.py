@@ -614,11 +614,103 @@ def rule_degenerate_turn(ev: Evidence) -> Iterator[Finding]:
         )
 
 
+def rule_investigation_limit(ev: Evidence) -> Iterator[Finding]:
+    """The agent hit the investigation call limit without making an edit."""
+    for task_id, group in _group_by_task(
+        _by(ev, "investigation_limit")
+    ).items():
+        calls = max((int(e.record.get("calls") or 0) for e in group), default=0)
+        yield Finding(
+            rule="investigation-limit",
+            severity="warning",
+            task_id=task_id,
+            title=(
+                "An agent stopped at the investigation limit without editing "
+                f"({len(group)}x, {calls} calls)"
+            ),
+            evidence=_refs(group[-1:]),
+            remedy=(
+                "The agent spent its investigation budget reading/searching "
+                "without making a content-changing edit. Inspect the failure "
+                "diagnosis, retry with specific guidance, or adjust "
+                "limits.max_investigation_calls."
+            ),
+            command=(
+                "faberflow run --resume" if _resumable(ev, task_id) else None
+            ),
+            worktree=_worktree(ev, task_id),
+        )
+
+
+def rule_run_deadline(ev: Evidence) -> Iterator[Finding]:
+    """An agent run hit its active wall-clock time limit."""
+    for task_id, group in _group_by_task(_by(ev, "run_deadline")).items():
+        yield Finding(
+            rule="run-deadline",
+            severity="warning",
+            task_id=task_id,
+            title=f"An agent hit its active run time limit ({len(group)}x)",
+            evidence=_refs(group[-1:]),
+            remedy=(
+                "The agent exceeded limits.max_coding_active_seconds (or the "
+                "recovery active time limit). Retry with narrower guidance or "
+                "raise limits.max_coding_active_seconds."
+            ),
+            command=(
+                "faberflow run --resume" if _resumable(ev, task_id) else None
+            ),
+            worktree=_worktree(ev, task_id),
+        )
+
+
+def rule_failure_diagnosis(ev: Evidence) -> Iterator[Finding]:
+    """Independent failure review classified a blocked task's root cause."""
+    for task_id, state in _unfinished(ev):
+        diag = state.failure_diagnosis
+        if diag is None:
+            continue
+        severity: Severity = (
+            "error"
+            if diag.category.value
+            in ("suspected_test_defect", "dependency_or_ownership")
+            else "warning"
+        )
+        remedy_parts = [_clip(diag.summary, 240)]
+        if diag.proposed_action:
+            remedy_parts.append(f"Proposed fix: {_clip(diag.proposed_action)}")
+        if state.recovery_budget.rejection_reason:
+            note = _clip(state.recovery_budget.rejection_reason)
+            remedy_parts.append(f"Recovery note: {note}")
+        yield Finding(
+            rule="failure-diagnosis",
+            severity=severity,
+            task_id=task_id,
+            title=(
+                f"Independent failure review ({diag.category.value}): "
+                f"{_clip(diag.summary, 100)}"
+            ),
+            evidence=_refs(
+                [
+                    e
+                    for e in _by(ev, "structured_output")
+                    if e.task_id == task_id
+                    and e.record.get("schema") == "FailureDiagnosis"
+                ][-1:]
+            ),
+            remedy=" ".join(remedy_parts),
+            command=(
+                "faberflow run --resume" if _resumable(ev, task_id) else None
+            ),
+            worktree=_worktree(ev, task_id),
+        )
+
+
 def rule_output_truncated(ev: Evidence) -> Iterator[Finding]:
     truncated = [
         e
-        for e in _by(ev, "llm_turn")
-        if e.record.get("finish_reason") == "length"
+        for e in _by(ev, "llm_turn", "output_truncated")
+        if e.name == "output_truncated"
+        or e.record.get("finish_reason") == "length"
     ]
     for task_id, group in _group_by_task(truncated).items():
         yield Finding(
@@ -888,6 +980,9 @@ RULES: tuple[Rule, ...] = (
     rule_max_iterations,
     rule_stalled_turns,
     rule_degenerate_turn,
+    rule_investigation_limit,
+    rule_run_deadline,
+    rule_failure_diagnosis,
     rule_output_truncated,
     rule_contract_violation,
     rule_test_defect,
@@ -984,6 +1079,19 @@ def _excerpt(event: LogEvent) -> str:
                 f"tool_calls: {record.get('tool_calls')} "
                 f"limit: {record.get('limit')}"
             )
+        case "investigation_limit":
+            return f"calls: {record.get('calls')} limit: {record.get('limit')}"
+        case "run_deadline":
+            return (
+                f"elapsed_seconds: {record.get('elapsed_seconds')} "
+                f"limit: {record.get('limit')}"
+            )
+        case "output_truncated":
+            return (
+                f"iteration: {record.get('iteration')} "
+                f"output_tokens: {record.get('output_tokens')} "
+                f"reasoning_tokens: {record.get('reasoning_tokens')}"
+            )
         case "contract_violation":
             return "\n".join(str(v) for v in record.get("violations", []))
         case "task_halted":
@@ -1052,9 +1160,14 @@ def _tasks_section(ev: Evidence) -> list[str]:
                 f"phase={state.phase}",
                 f"retries red/green/syntax="
                 f"{state.red_retries}/{state.green_retries}/{state.syntax_retries}",
+                f"stop_cause={state.last_stop_cause}",
                 f"mutates={', '.join(state.task.mutates_modules)}",
                 f"tests={', '.join(state.task.test_files)}",
             ]
+            if state.failure_diagnosis is not None:
+                diag = state.failure_diagnosis
+                summary = _clip(diag.summary, 120)
+                parts.append(f"diagnosis={diag.category.value}:{summary}")
             if state.blocker_reason:
                 parts.append(f"blocker={_clip(state.blocker_reason, 300)}")
         lines.append(f"- `{task_id}`: " + "; ".join(parts))

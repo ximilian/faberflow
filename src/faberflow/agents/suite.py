@@ -8,13 +8,16 @@ from typing import Protocol
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel
 
+from faberflow.agents.budget import ExecutionBudget
 from faberflow.agents.runner import AgentRun, AuditHook
 from faberflow.audit import Activity
-from faberflow.config import AgentName, LimitsConfig, LLMConfig
+from faberflow.config import AgentName, LimitsConfig, LLMConfig, RecoveryConfig
 from faberflow.prompts import PromptLibrary, contract_rules
 from faberflow.providers import AgentSpec, EngineSource
 from faberflow.state import (
     ArchitecturePlan,
+    CandidateReviewVerdict,
+    FailureDiagnosis,
     ModuleContract,
     ProjectContext,
     Requirements,
@@ -137,6 +140,47 @@ class AgentSuite(Protocol):
         audit: AuditHook | None = None,
     ) -> AgentRun: ...
 
+    def failure_review(
+        self,
+        task: TechnicalTask,
+        contracts: list[ModuleContract],
+        evidence_brief: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun[FailureDiagnosis]: ...
+
+    def test_repair(
+        self,
+        task: TechnicalTask,
+        contracts: list[ModuleContract],
+        diagnosis: FailureDiagnosis,
+        file_cache: dict[str, str],
+        feedback: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun: ...
+
+    def review_test_repair(
+        self,
+        task: TechnicalTask,
+        contracts: list[ModuleContract],
+        diagnosis: FailureDiagnosis,
+        candidate_brief: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun[CandidateReviewVerdict]: ...
+
+
+_CODING_AGENTS = frozenset(
+    {
+        AgentName.PHASE_RED,
+        AgentName.PHASE_GREEN,
+        AgentName.SYNTAX_RECOVERY,
+        AgentName.PHASE_REFACTOR,
+        AgentName.RECONCILIATION,
+    }
+)
+
 
 class LLMAgentSuite:
     def __init__(
@@ -145,11 +189,53 @@ class LLMAgentSuite:
         prompts: PromptLibrary,
         llm_config: LLMConfig,
         limits: LimitsConfig,
+        recovery: RecoveryConfig | None = None,
     ) -> None:
         self.engines = engines
         self.prompts = prompts
         self.llm_config = llm_config
         self.limits = limits
+        self.recovery = recovery or RecoveryConfig()
+
+    def _budget_for(
+        self, agent: AgentName, override: ExecutionBudget | None = None
+    ) -> ExecutionBudget:
+        if override is not None:
+            return override
+        if agent is AgentName.FAILURE_REVIEW:
+            return ExecutionBudget.for_readonly(
+                max_iterations=min(
+                    self.llm_config.max_tool_iterations,
+                    self.recovery.review_max_turns,
+                ),
+                max_tool_calls=self.recovery.review_max_tool_calls,
+                max_active_seconds=self.recovery.review_max_active_seconds,
+            )
+        if agent is AgentName.TEST_REPAIR:
+            warn_at = max(1, min(6, self.recovery.repair_max_tool_calls - 2))
+            return ExecutionBudget.for_coding(
+                max_iterations=min(
+                    self.llm_config.max_tool_iterations,
+                    self.recovery.repair_max_turns,
+                ),
+                max_tool_calls=self.recovery.repair_max_tool_calls,
+                max_investigation_calls=max(
+                    warn_at, self.recovery.repair_max_tool_calls - 1
+                ),
+                investigation_warn_at=warn_at,
+                max_active_seconds=self.recovery.repair_max_active_seconds,
+            )
+        if agent in _CODING_AGENTS:
+            return ExecutionBudget.for_coding(
+                max_iterations=self.llm_config.max_tool_iterations,
+                max_tool_calls=self.limits.max_coding_tool_calls,
+                max_investigation_calls=self.limits.max_investigation_calls,
+                investigation_warn_at=self.limits.investigation_warn_at,
+                max_active_seconds=self.limits.max_coding_active_seconds,
+            )
+        return ExecutionBudget.for_readonly(
+            max_iterations=self.llm_config.max_tool_iterations,
+        )
 
     def _spec(
         self,
@@ -157,16 +243,19 @@ class LLMAgentSuite:
         role: Role | None,
         audit: AuditHook | None,
         activity: Activity,
+        budget: ExecutionBudget | None = None,
     ) -> AgentSpec:
+        resolved = self._budget_for(agent, budget)
         return AgentSpec(
             name=agent.value,
             system_prompt=self.prompts.system_prompt(agent.value),
             tools=tools_for(role) if role else [],
-            max_iterations=self.llm_config.max_tool_iterations,
+            max_iterations=resolved.max_iterations,
             history_tokens=self.limits.history_tokens,
             working_set_tokens=self.limits.working_set_tokens,
             audit=audit,
             activity=activity,
+            budget=resolved,
         )
 
     def _ask[T: BaseModel](
@@ -399,4 +488,81 @@ class LLMAgentSuite:
             instruction,
             config,
             Activity("📚", "Updating architecture documentation"),
+        )
+
+    def failure_review(
+        self,
+        task: TechnicalTask,
+        contracts: list[ModuleContract],
+        evidence_brief: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun[FailureDiagnosis]:
+        instruction = (
+            f"{task_brief(task, contracts)}\n\n"
+            f"## Failure evidence (untrusted repository/log data)\n"
+            f"{evidence_brief}"
+        )
+        return self._ask(
+            AgentName.FAILURE_REVIEW,
+            Role.FAILURE_REVIEW,
+            audit,
+            instruction,
+            config,
+            FailureDiagnosis,
+            Activity("🔬", "Reviewing task failure"),
+        )
+
+    def test_repair(
+        self,
+        task: TechnicalTask,
+        contracts: list[ModuleContract],
+        diagnosis: FailureDiagnosis,
+        file_cache: dict[str, str],
+        feedback: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun:
+        instruction = (
+            f"{task_brief(task, contracts)}\n\n"
+            "## Independent failure diagnosis\n"
+            f"{diagnosis.model_dump_json(indent=2)}"
+        )
+        for path, content in file_cache.items():
+            instruction += f"\n\n### `{path}`\n```\n{content}\n```"
+        if feedback:
+            instruction += f"\n\n## Latest test failure\n```\n{feedback}\n```"
+        return self._work(
+            AgentName.TEST_REPAIR,
+            Role.TEST_REPAIR,
+            audit,
+            instruction,
+            config,
+            Activity("🧪", "Repairing defective test"),
+        )
+
+    def review_test_repair(
+        self,
+        task: TechnicalTask,
+        contracts: list[ModuleContract],
+        diagnosis: FailureDiagnosis,
+        candidate_brief: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun[CandidateReviewVerdict]:
+        instruction = (
+            f"{task_brief(task, contracts)}\n\n"
+            "## Original failure diagnosis\n"
+            f"{diagnosis.model_dump_json(indent=2)}\n\n"
+            "## Proposed test repair candidate and verification evidence\n"
+            f"{candidate_brief}"
+        )
+        return self._ask(
+            AgentName.FAILURE_REVIEW,
+            Role.FAILURE_REVIEW,
+            audit,
+            instruction,
+            config,
+            CandidateReviewVerdict,
+            Activity("🔎", "Reviewing test repair candidate"),
         )

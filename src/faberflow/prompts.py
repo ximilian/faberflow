@@ -15,6 +15,8 @@ PROMPT_NAMES = (
     "phase_refactor",
     "reconciliation",
     "technical_writer",
+    "failure_review",
+    "test_repair",
 )
 
 

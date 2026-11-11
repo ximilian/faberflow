@@ -103,6 +103,10 @@ def completed(worktree: Path, operation: str) -> dict[str, Any] | None:
     return entry.result if entry and entry.state == "completed" else None
 
 
+def entry_of(worktree: Path, operation: str) -> Entry | None:
+    return _load(journal_path(worktree)).get(operation)
+
+
 def record(worktree: Path, operation: str, result: dict[str, Any]) -> None:
     _put(
         worktree, operation, Entry(state="completed", attempt=1, result=result)

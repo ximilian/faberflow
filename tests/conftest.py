@@ -20,6 +20,9 @@ from faberflow.policy import AccessPolicy
 from faberflow.scaffold import scaffold
 from faberflow.state import (
     ArchitecturePlan,
+    CandidateReviewVerdict,
+    FailureCategory,
+    FailureDiagnosis,
     ModuleContract,
     ProjectContext,
     Requirements,
@@ -281,6 +284,46 @@ class FakeSuite:
         )
         return report("docs updated")
 
+    def failure_review(
+        self, task, contracts, evidence_brief, config, audit=None
+    ) -> AgentRun[FailureDiagnosis]:
+        self.calls.append(("failure_review", task.task_id))
+        return AgentRun(
+            output=FailureDiagnosis(
+                category=FailureCategory.INCONCLUSIVE,
+                summary="No automated diagnosis scripted.",
+                criterion_refs=list(task.acceptance_criteria[:1]),
+                affected_files=list(task.test_files[:1]),
+                evidence=["default fake review"],
+                proposed_action="Inspect the failing test and implementation.",
+            )
+        )
+
+    def test_repair(
+        self,
+        task,
+        contracts,
+        diagnosis,
+        file_cache,
+        feedback,
+        config,
+        audit=None,
+    ) -> AgentRun:
+        self.calls.append(("test_repair", task.task_id))
+        return report("no test repair scripted")
+
+    def review_test_repair(
+        self, task, contracts, diagnosis, candidate_brief, config, audit=None
+    ) -> AgentRun[CandidateReviewVerdict]:
+        self.calls.append(("review_test_repair", task.task_id))
+        return AgentRun(
+            output=CandidateReviewVerdict(
+                approved=False,
+                summary="No candidate review scripted.",
+                rejection_reasons=["not scripted"],
+            )
+        )
+
 
 @pytest.fixture
 def fake_suite() -> FakeSuite:
@@ -300,6 +343,7 @@ def script_architect(fake_suite: FakeSuite, modes: list[str]) -> None:
             objective, context, requirements, feedback, config, audit
         )
         plan = run.output
+        assert plan is not None
         mode = modes.pop(0) if modes else "valid"
         if mode == "schema":
             raise StructuredOutputError(
