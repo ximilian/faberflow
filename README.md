@@ -41,6 +41,8 @@ faberflow help roadmap run     # usage of one command (same as `faberflow roadma
 
 The sources are in `src/faberflow/templates/help/`; change them together with the CLI.
 
+Tab completion for commands, session ids and task ids: `faberflow --install-completion`.
+
 ## Architecture
 
 ```mermaid
@@ -131,6 +133,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `workshop.py` | Host bootstrap against the `workshop` CLI; sandbox-local state; installs Faberflow into the sandbox |
 | `scaffold.py` | `init`: writes Faberflow's own files only |
 | `helptopics.py` | Topic registry for the packaged user guide behind `faberflow help` (`templates/help/`) |
+| `completion.py` | Shell-completion callbacks (sessions, tasks, help topics) that read logs/worktrees; keep `cli.py` and this module free of heavy top-level imports, as they run on every Tab press |
 
 ## Design decisions
 

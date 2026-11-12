@@ -45,6 +45,15 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `--details` | off | Also list every feature of every milestone (ignored with `[file]`, which already lists features) |
 | `roadmap run` (sandbox) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap whose next feature runs |
 | | `--resume` | off | Unblock a paused task in the feature in progress (same as `faberflow run --resume`) |
+| `--install-completion` (any) | none | | Install tab completion for the current shell (bash, zsh, fish, PowerShell); restart the shell afterwards |
+| `--show-completion` (any) | none | | Print the completion script instead of installing it |
+
+## Shell completion
+
+Tab completes commands, options and help topics anywhere. In a project, it also completes session ids
+(`--session/-s`, `reset --session`), task ids (`reset-worktree <task_id>`, `doctor --task`) and the
+words after `help`. Sessions and tasks come from `.faberflow/logs/` and `.faberflow/worktrees/`, so they
+work outside the sandbox too. Tasks belong to the `--session` typed before them, else to the last session.
 
 Exit codes: `0` success, `1` an expected error (configuration, session, git, provider, lock), `2`
 invalid usage.

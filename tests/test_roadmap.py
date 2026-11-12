@@ -653,9 +653,9 @@ def test_cli_roadmap_run_resume_unblocks_the_active_feature(
     from tests.test_cli_workshop import _NoEngines, _scripted_questionary
 
     monkeypatch.chdir(project.root)
-    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
     monkeypatch.setattr(
-        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
     )
     fake_suite.ops = ("add",)
     project.roadmap_file.write_text(

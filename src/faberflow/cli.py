@@ -6,11 +6,9 @@ import json
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-import questionary
 import typer
-from langgraph.checkpoint.sqlite import SqliteSaver
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -18,108 +16,34 @@ from rich.table import Table
 from rich.text import Text
 
 from faberflow import format_version
-from faberflow.agents import LLMAgentSuite
-from faberflow.audit import UsageTotals, session_usage, task_usage
-from faberflow.config import ConfigError, FaberflowConfig, load_config
-from faberflow.docs import render_document
-from faberflow.doctor import (
-    Finding,
-    collect,
-    default_export_path,
-    examine,
-    export_bundle,
-    write_bundle,
+from faberflow.completion import (
+    complete_help_topic,
+    complete_session,
+    complete_task,
 )
-from faberflow.drivers import LANGUAGES, detect_language
-from faberflow.drivers.go_driver import GoToolchainError
-from faberflow.git import GitError
-from faberflow.graph import (
-    GATE_BLOCKED_TASKS,
-    GATE_DECISION_FIELD,
-    GATE_INTEGRATION,
-    GATE_MERGE_CONFLICT,
-    GATE_TASK_APPROVAL,
-    Graphs,
-    Runtime,
-    build_graphs,
-    thread_config,
-)
-from faberflow.graph.master_graph import environment_blocked
 from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import (
-    InvalidIdentifierError,
     ProjectPaths,
     task_thread_id,
     validate_identifier,
 )
-from faberflow.persistence import (
-    ProjectBusyError,
-    SharedStateError,
-    open_checkpointer,
-    project_lock,
-)
-from faberflow.progress import LiveActivity, format_node, format_task
-from faberflow.prompts import PromptLibrary
-from faberflow.providers import EngineRegistry, ProviderError
-from faberflow.roadmap import (
-    ROADMAP_TEMPLATE,
-    FeatureProgress,
-    FeatureStatus,
-    Roadmap,
-    RoadmapError,
-    feature_counts,
-    feature_objective,
-    idle_reason,
-    load_roadmap,
-    milestone_now,
-    next_feature,
-    pending_actions,
-    roadmap_schema,
-)
-from faberflow.scaffold import scaffold
-from faberflow.session import (
-    BlockedTask,
-    Orphan,
-    SessionError,
-    SessionSummary,
-    apply_gate_decision,
-    continue_master,
-    find_orphans,
-    find_stale,
-    list_blocked_tasks,
-    list_sessions,
-    master_snapshot,
-    purge_orphans,
-    require_sandbox_state,
-    reset_plan,
-    reset_project,
-    reset_session,
-    reset_task_worktree,
-    resume_task,
-    roadmap_progress,
-    run_command_for,
-    session_reset_plan,
-    start_master,
-)
-from faberflow.state import (
-    HumanDecision,
-    MasterPhase,
-    MasterState,
-    RecoveryKind,
-    TaskStatus,
-    TDDTaskState,
-)
-from faberflow.workshop import (
-    WorkshopError,
-    install_into_sandbox,
-    sandbox_uri,
-)
-from faberflow.workshop import bootstrap as run_bootstrap
-from faberflow.worktree import WorktreeSafetyError
+
+# Everything else is imported inside the commands: shell completion imports
+# this module on every Tab press, and langgraph/langchain/libcst cost ~0.7s.
+if TYPE_CHECKING:
+    import questionary
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from faberflow.config import FaberflowConfig
+    from faberflow.doctor import Finding
+    from faberflow.graph import Graphs, Runtime
+    from faberflow.roadmap import FeatureProgress, Roadmap
+    from faberflow.session import BlockedTask, Orphan, SessionSummary
+    from faberflow.state import HumanDecision, MasterState
 
 app = typer.Typer(
     no_args_is_help=True,
-    add_completion=False,
+    add_completion=True,
     help="Faberflow: config-driven TDD agent pipeline.",
     epilog=(
         "New here? Run `faberflow help` for the guide, or "
@@ -129,41 +53,32 @@ app = typer.Typer(
 console = Console(highlight=False)
 err_console = Console(stderr=True, highlight=False)
 
-_EXPECTED_ERRORS = (
-    ConfigError,
-    SessionError,
-    WorkshopError,
-    SharedStateError,
-    GitError,
-    InvalidIdentifierError,
-    GoToolchainError,
-    ProjectBusyError,
-    WorktreeSafetyError,
-    RoadmapError,
-    ProviderError,
-)
+# The enums are StrEnums, so plain string keys match their members.
 _STATUS_STYLE = {
-    TaskStatus.PENDING: "dim",
-    TaskStatus.RUNNING: "cyan",
-    TaskStatus.BLOCKED: "yellow",
-    TaskStatus.COMPLETED: "green",
-    TaskStatus.FAILED: "red",
+    "pending": "dim",
+    "running": "cyan",
+    "blocked": "yellow",
+    "completed": "green",
+    "failed": "red",
 }
 _PHASE_STYLE = {
-    MasterPhase.PLANNING: "cyan",
-    MasterPhase.AWAITING_APPROVAL: "yellow",
-    MasterPhase.EXECUTING: "cyan",
-    MasterPhase.RECONCILING: "cyan",
-    MasterPhase.DOCUMENTING: "cyan",
-    MasterPhase.AWAITING_INTEGRATION: "magenta",
-    MasterPhase.COMPLETED: "green",
-    MasterPhase.ABORTED: "red",
+    "planning": "cyan",
+    "awaiting_approval": "yellow",
+    "executing": "cyan",
+    "reconciling": "cyan",
+    "documenting": "cyan",
+    "awaiting_integration": "magenta",
+    "completed": "green",
+    "aborted": "red",
 }
 
 SessionOpt = Annotated[
     str | None,
     typer.Option(
-        "--session", "-s", help="Session id (defaults to the last used)."
+        "--session",
+        "-s",
+        help="Session id (defaults to the last used).",
+        autocompletion=complete_session,
     ),
 ]
 
@@ -175,11 +90,41 @@ class _OfflineSuite:
         raise RuntimeError(f"agent {name!r} is not available in this command")
 
 
+def _expected_errors() -> tuple[type[Exception], ...]:
+    from faberflow.config import ConfigError
+    from faberflow.drivers.go_driver import GoToolchainError
+    from faberflow.git import GitError
+    from faberflow.paths import InvalidIdentifierError
+    from faberflow.persistence import ProjectBusyError, SharedStateError
+    from faberflow.providers import ProviderError
+    from faberflow.roadmap import RoadmapError
+    from faberflow.session import SessionError
+    from faberflow.workshop import WorkshopError
+    from faberflow.worktree import WorktreeSafetyError
+
+    return (
+        ConfigError,
+        SessionError,
+        WorkshopError,
+        SharedStateError,
+        GitError,
+        InvalidIdentifierError,
+        GoToolchainError,
+        ProjectBusyError,
+        WorktreeSafetyError,
+        RoadmapError,
+        ProviderError,
+    )
+
+
 @contextmanager
 def _cli_errors() -> Iterator[None]:
     try:
         yield
-    except _EXPECTED_ERRORS as exc:
+    except Exception as exc:
+        # Resolved only on failure so the success path imports nothing extra.
+        if not isinstance(exc, _expected_errors()):
+            raise
         console.print(f"[bold red]error:[/] {exc}")
         raise typer.Exit(1) from None
 
@@ -188,10 +133,18 @@ def _cli_errors() -> Iterator[None]:
 def _open(
     paths: ProjectPaths, *, with_llm: bool, mutating: bool = False
 ) -> Iterator[tuple[Runtime, Graphs, SqliteSaver]]:
+    from faberflow.config import load_config
+    from faberflow.graph import Runtime, build_graphs
+    from faberflow.persistence import open_checkpointer, project_lock
+
     config = load_config(paths)
     with ExitStack() as stack:
         suite: Any = _OfflineSuite()
         if with_llm:
+            from faberflow.agents import LLMAgentSuite
+            from faberflow.prompts import PromptLibrary
+            from faberflow.providers import EngineRegistry
+
             engines = stack.enter_context(EngineRegistry(config.llm))
             engines.preflight()
             suite = LLMAgentSuite(
@@ -209,6 +162,8 @@ def _open(
 
 
 def _resolve_session(paths: ProjectPaths, session: str | None) -> str:
+    from faberflow.session import SessionError
+
     value = session or paths.read_current_session()
     if not value:
         raise SessionError("no session given; pass --session/-s")
@@ -218,6 +173,9 @@ def _resolve_session(paths: ProjectPaths, session: str | None) -> str:
 def _master_state(
     graphs: Graphs, session_id: str
 ) -> tuple[MasterState | None, tuple[str, ...]]:
+    from faberflow.session import master_snapshot
+    from faberflow.state import MasterState
+
     snapshot = master_snapshot(graphs, session_id)
     if not snapshot.values:
         return None, ()
@@ -249,6 +207,9 @@ def init(
     ] = False,
 ) -> None:
     """\\[host] Scaffold .faberflow/ config, style guide, docs and prompts."""
+    from faberflow.drivers import LANGUAGES, detect_language
+    from faberflow.scaffold import scaffold
+
     paths = ProjectPaths(Path.cwd().resolve())
     detected = language or detect_language(paths.root)
     if detected not in LANGUAGES:
@@ -274,6 +235,9 @@ def init(
 )
 def bootstrap() -> None:
     """\\[host] Create/launch the Workshop, link state, install Faberflow."""
+    from faberflow.config import load_config
+    from faberflow.workshop import bootstrap as run_bootstrap
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
@@ -295,6 +259,9 @@ def bootstrap() -> None:
 @app.command(epilog="Next: workshop shell <sandbox.name>, then faberflow run.")
 def install() -> None:
     """\\[host] Install this Faberflow build into the running sandbox only."""
+    from faberflow.config import load_config
+    from faberflow.workshop import install_into_sandbox
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
@@ -319,6 +286,9 @@ def uri(
     ] = False,
 ) -> None:
     r"""\[host] Print the VS Code Remote-SSH URI or hostname of the sandbox."""
+    from faberflow.config import load_config
+    from faberflow.workshop import sandbox_uri
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
@@ -329,6 +299,8 @@ def uri(
 
 
 def _session_usage_text(rt: Runtime | None, session_id: str) -> str:
+    from faberflow.audit import session_usage
+
     if rt is None or not rt.config.llm.show_usage:
         return ""
     return session_usage(rt.paths.session_logs(session_id)).format_compact()
@@ -381,12 +353,18 @@ def _render_plan(state: MasterState, usage: str = "") -> None:
 
 def _ask_feedback(prompt: str) -> str | None:
     """Free-text answer; None means the user cancelled (Ctrl-C)."""
+    import questionary
+
     return questionary.text(prompt).ask()
 
 
 def _ask_task_approval(
     state: MasterState, usage: str = ""
 ) -> HumanDecision | None:
+    import questionary
+
+    from faberflow.state import HumanDecision
+
     if state.plan is None:
         console.print(
             Panel(
@@ -423,6 +401,8 @@ def _ask_task_approval(
 
 
 def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
+    from faberflow.state import RecoveryKind
+
     conflict = state.merge_conflict
     files = ", ".join(conflict.files) if conflict and conflict.files else "-"
     recovery = state.recovery
@@ -465,6 +445,10 @@ def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
 
 
 def _ask_merge_conflict(state: MasterState) -> HumanDecision | None:
+    import questionary
+
+    from faberflow.state import HumanDecision
+
     panel, choices = _conflict_panel(state)
     console.print(panel)
     if (
@@ -485,6 +469,10 @@ def _ask_merge_conflict(state: MasterState) -> HumanDecision | None:
 def _ask_integration(
     state: MasterState, usage: str = ""
 ) -> HumanDecision | None:
+    import questionary
+
+    from faberflow.state import HumanDecision
+
     usage_line = f"Usage: {escape(usage)}\n" if usage else ""
     console.print(
         Panel(
@@ -509,6 +497,12 @@ def _ask_integration(
 def _ask_gate(
     node: str, state: MasterState, usage: str = ""
 ) -> HumanDecision | None:
+    from faberflow.graph import (
+        GATE_INTEGRATION,
+        GATE_MERGE_CONFLICT,
+        GATE_TASK_APPROVAL,
+    )
+
     if node == GATE_TASK_APPROVAL:
         return _ask_task_approval(state, usage=usage)
     if node == GATE_MERGE_CONFLICT:
@@ -526,6 +520,8 @@ def _doctor_hint(session_id: str) -> str:
 def _report_environment_block(
     state: MasterState, session_id: str, run_cmd: str = "faberflow run"
 ) -> None:
+    from faberflow.state import RecoveryKind
+
     infra = {
         task_id: record.error
         for task_id, record in state.tasks.items()
@@ -556,6 +552,8 @@ def _report_environment_block(
 def _report_finished(
     session_id: str, state: MasterState, usage: str = ""
 ) -> None:
+    from faberflow.state import MasterPhase
+
     console.print(
         f"[bold green]Session {session_id} finished[/] — phase: {state.phase}"
     )
@@ -583,6 +581,10 @@ def _drive_gate(
     state: MasterState,
     run_cmd: str = "faberflow run",
 ) -> bool:
+    from faberflow.graph import GATE_DECISION_FIELD
+    from faberflow.progress import LiveActivity, format_node
+    from faberflow.session import apply_gate_decision, continue_master
+
     usage = _session_usage_text(graphs.runtime, session_id)
     decision = _ask_gate(node, state, usage=usage)
     if decision is None:
@@ -601,6 +603,11 @@ def _drive_gate(
 def _drive(
     graphs: Graphs, session_id: str, run_cmd: str = "faberflow run"
 ) -> None:
+    from faberflow.graph import GATE_BLOCKED_TASKS, GATE_DECISION_FIELD
+    from faberflow.graph.master_graph import environment_blocked
+    from faberflow.progress import LiveActivity, format_node
+    from faberflow.session import continue_master
+
     synced = False
     while True:
         state, pending = _master_state(graphs, session_id)
@@ -641,12 +648,15 @@ def _drive(
 
 
 _RESUME_ALL = "__resume_all__"
-_ENVIRONMENT_RECOVERIES = (RecoveryKind.INFRA, RecoveryKind.HALTED)
+_ENVIRONMENT_RECOVERIES = ("infra", "halted")
 
 
 def _resume_one(
     graphs: Graphs, choice: BlockedTask, decision: HumanDecision
 ) -> None:
+    from faberflow.progress import LiveActivity, format_task
+    from faberflow.session import resume_task
+
     try:
         with LiveActivity(
             console,
@@ -675,12 +685,13 @@ def _resume_one(
 def _blocked_choices(
     blocked: list[BlockedTask], environment: list[BlockedTask]
 ) -> list[questionary.Choice]:
+    import questionary
+
     # Reasons can be multi-line; a newline would break the one-line menu entry.
     choices = [
         questionary.Choice(
             title=(
-                f"{b.task_id} · {b.node} · "
-                f"{' '.join(b.reason.split())[:90]}"
+                f"{b.task_id} · {b.node} · {' '.join(b.reason.split())[:90]}"
             ),
             value=b,
         )
@@ -701,6 +712,10 @@ def _blocked_choices(
 
 
 def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
+    import questionary
+
+    from faberflow.state import HumanDecision
+
     action = questionary.select(
         f"Action for {choice.task_id} ({choice.retries}):",
         choices=choice.actions,
@@ -718,6 +733,11 @@ def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
 def _resume_blocked(
     graphs: Graphs, saver: SqliteSaver, session_id: str
 ) -> None:
+    import questionary
+
+    from faberflow.session import list_blocked_tasks
+    from faberflow.state import HumanDecision, RecoveryKind
+
     blocked = list_blocked_tasks(graphs, saver, session_id)
     if not blocked:
         console.print("No blocked tasks.")
@@ -747,6 +767,8 @@ ResumeOpt = Annotated[
 
 
 def _ensure_session(paths: ProjectPaths, session: str | None) -> str:
+    import questionary
+
     session_id = session or paths.read_current_session()
     if not session_id:
         session_id = questionary.text("Session id:").ask()
@@ -758,6 +780,11 @@ def _ensure_session(paths: ProjectPaths, session: str | None) -> str:
 def _start_new_session(
     graphs: Graphs, session_id: str, objective: str | None
 ) -> None:
+    import questionary
+
+    from faberflow.progress import LiveActivity
+    from faberflow.session import SessionError, start_master
+
     objective = objective or questionary.text("Objective:").ask()
     if not objective:
         raise SessionError("an objective is required to start a session")
@@ -786,6 +813,8 @@ def run(
     resume: ResumeOpt = False,
 ) -> None:
     """\\[sandbox] Start or continue a session; --resume unblocks tasks."""
+    from faberflow.session import SessionError, run_command_for
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _ensure_session(paths, session)
@@ -809,6 +838,10 @@ def run(
 
 
 def _print_tasks(graphs: Graphs, state: MasterState) -> None:
+    from faberflow.audit import task_usage
+    from faberflow.graph import thread_config
+    from faberflow.state import TDDTaskState
+
     rt = graphs.runtime
     show_usage = bool(rt and rt.config.llm.show_usage)
     table = Table(title=f"Tasks · {state.session_id}")
@@ -861,6 +894,8 @@ def _print_status_summary(
     pending: tuple[str, ...],
     usage: str = "",
 ) -> None:
+    from faberflow.graph import GATE_DECISION_FIELD
+
     summary = Table.grid(padding=(0, 2))
     summary.add_row("Session", session_id)
     summary.add_row("Objective", state.objective)
@@ -882,6 +917,8 @@ def _print_status_summary(
 @app.command(epilog="Blocked tasks: faberflow run --resume.")
 def status(session: SessionOpt = None) -> None:
     """\\[sandbox] Show active nodes, pending approvals and blocked tasks."""
+    from faberflow.session import SessionError
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _resolve_session(paths, session)
@@ -925,7 +962,11 @@ def doctor(
     session: SessionOpt = None,
     task: Annotated[
         str | None,
-        typer.Option("--task", help="Only report findings of this task."),
+        typer.Option(
+            "--task",
+            help="Only report findings of this task.",
+            autocompletion=complete_task,
+        ),
     ] = None,
     all_runs: Annotated[
         bool,
@@ -951,6 +992,15 @@ def doctor(
     ] = None,
 ) -> None:
     """\\[sandbox] Check the last run for problems and suggest fixes."""
+    from faberflow.doctor import (
+        collect,
+        default_export_path,
+        examine,
+        export_bundle,
+        write_bundle,
+    )
+    from faberflow.session import SessionError, require_sandbox_state
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         require_sandbox_state(paths)
@@ -1029,6 +1079,8 @@ def _print_sessions(items: list[SessionSummary]) -> None:
 @app.command(epilog="Details for one session: faberflow status -s <id>.")
 def sessions() -> None:
     """\\[sandbox] List all sessions in state.db."""
+    from faberflow.session import list_sessions, require_sandbox_state
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         require_sandbox_state(paths)
@@ -1052,6 +1104,8 @@ def docs(
     ] = False,
 ) -> None:
     """\\[sandbox] Render the architecture document and diagrams."""
+    from faberflow.docs import render_document
+
     paths = ProjectPaths.discover()
     target = paths.architecture_doc
     session_id = session or paths.read_current_session()
@@ -1098,6 +1152,10 @@ def gc(
     ] = False,
 ) -> None:
     """\\[sandbox] Remove worktrees of finished/missing sessions."""
+    import questionary
+
+    from faberflow.session import find_orphans, find_stale, purge_orphans
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         with _open(paths, with_llm=False, mutating=True) as (
@@ -1140,7 +1198,10 @@ def gc(
 @app.command("reset-worktree")
 def reset_worktree(
     task_id: Annotated[
-        str, typer.Argument(help="Task id to wipe and restart.")
+        str,
+        typer.Argument(
+            help="Task id to wipe and restart.", autocompletion=complete_task
+        ),
     ],
     session: SessionOpt = None,
     yes: Annotated[
@@ -1148,6 +1209,10 @@ def reset_worktree(
     ] = False,
 ) -> None:
     """\\[sandbox] Wipe a task's worktree, branch and thread to restart it."""
+    import questionary
+
+    from faberflow.session import reset_task_worktree, run_command_for
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         session_id = _resolve_session(paths, session)
@@ -1190,6 +1255,11 @@ def _reset_single_session(
     *,
     yes: bool,
 ) -> None:
+    import questionary
+
+    from faberflow.persistence import open_checkpointer, project_lock
+    from faberflow.session import reset_session, session_reset_plan
+
     session_id = validate_identifier(session, "session id")
     with ExitStack() as stack:
         saver: SqliteSaver | None = None
@@ -1234,6 +1304,15 @@ def _reset_single_session(
 def _reset_all_sessions(
     paths: ProjectPaths, config: FaberflowConfig, *, yes: bool
 ) -> None:
+    import questionary
+
+    from faberflow.persistence import project_lock
+    from faberflow.session import (
+        reset_plan,
+        reset_project,
+        run_command_for,
+    )
+
     with project_lock(paths.state_db):
         plan = reset_plan(
             paths, config.git.branch_prefix, config.git.base_branch
@@ -1279,6 +1358,7 @@ def reset(
             "--session",
             "-s",
             help="Erase only this session instead of all sessions.",
+            autocompletion=complete_session,
         ),
     ] = None,
     yes: Annotated[
@@ -1286,6 +1366,9 @@ def reset(
     ] = False,
 ) -> None:
     """\\[sandbox] Erase all sessions (or one with --session)."""
+    from faberflow.config import load_config
+    from faberflow.session import require_sandbox_state
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         config = load_config(paths)
@@ -1321,10 +1404,13 @@ def help_command(
             help="A help topic or a command name, e.g. 'workflow' or "
             "'roadmap run'.",
             show_default=False,
+            autocompletion=complete_help_topic,
         ),
     ] = None,
 ) -> None:
     """\\[any] Show the user guide, a help topic or a command's usage."""
+    from faberflow.docs import render_document
+
     words = topic or []
     if not words:
         render_document(console, topic_text(OVERVIEW))
@@ -1363,16 +1449,18 @@ RoadmapFile = Annotated[
     ),
 ]
 _FEATURE_STYLE = {
-    FeatureStatus.NOT_STARTED: "cyan",
-    FeatureStatus.WAITING: "dim",
-    FeatureStatus.IN_PROGRESS: "yellow",
-    FeatureStatus.AWAITING_MERGE: "magenta",
-    FeatureStatus.MERGED: "green",
-    FeatureStatus.ABORTED: "red",
+    "not started": "cyan",
+    "waiting": "dim",
+    "in progress": "yellow",
+    "awaiting merge": "magenta",
+    "merged": "green",
+    "aborted": "red",
 }
 
 
 def _load_roadmap(paths: ProjectPaths, file: Path | None) -> Roadmap:
+    from faberflow.roadmap import load_roadmap
+
     return load_roadmap(file or paths.roadmap_file)
 
 
@@ -1384,6 +1472,8 @@ def _load_roadmaps(
     A broken file is reported and skipped so one typo cannot hide the rest of
     the project's milestones; when nothing loads its error is raised.
     """
+    from faberflow.roadmap import RoadmapError, load_roadmap
+
     if file is not None:
         return [(file, load_roadmap(file))]
     loaded: list[tuple[Path, Roadmap]] = []
@@ -1434,6 +1524,9 @@ def _print_roadmap_summary(
     paths: ProjectPaths,
     show_usage: bool,
 ) -> None:
+    from faberflow.audit import UsageTotals, session_usage
+    from faberflow.roadmap import feature_counts, milestone_now, next_feature
+
     table = Table(title="Roadmaps")
     columns = [
         "Milestone",
@@ -1480,6 +1573,8 @@ def _print_summary_actions(
     base_branch: str,
     paths: ProjectPaths,
 ) -> None:
+    from faberflow.roadmap import next_feature, pending_actions
+
     for path, roadmap, progress in entries:
         for action in pending_actions(progress, base_branch):
             console.print(f"{roadmap.milestone_id}: {action}")
@@ -1498,6 +1593,8 @@ def _print_progress(
     paths: ProjectPaths | None = None,
     show_usage: bool = False,
 ) -> None:
+    from faberflow.audit import session_usage
+
     with_usage = show_usage and paths is not None
     table = Table(title=f"Milestone {roadmap.milestone_id} · {roadmap.title}")
     columns = [
@@ -1530,6 +1627,8 @@ def _print_progress(
 
 
 def _print_next(progress: list[FeatureProgress], base_branch: str) -> None:
+    from faberflow.roadmap import idle_reason, next_feature, pending_actions
+
     actions = pending_actions(progress, base_branch)
     for action in actions:
         console.print(action)
@@ -1551,6 +1650,8 @@ def roadmap_init(
     ] = False,
 ) -> None:
     """\\[any] Write a lorem ipsum roadmap template to edit."""
+    from faberflow.roadmap import ROADMAP_TEMPLATE, RoadmapError
+
     with _cli_errors():
         target = file or ProjectPaths.discover().roadmap_file
         if target.exists() and not force:
@@ -1571,6 +1672,8 @@ def roadmap_schema_command(
     ] = None,
 ) -> None:
     """\\[any] Print the roadmap JSON Schema, for an LLM to write against."""
+    from faberflow.roadmap import roadmap_schema
+
     text = json.dumps(roadmap_schema(), indent=2)
     if output is None:
         typer.echo(text)
@@ -1605,6 +1708,8 @@ def roadmap_status(
     ] = False,
 ) -> None:
     """\\[sandbox] Show every milestone's status and what to do next."""
+    from faberflow.session import roadmap_progress
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         roadmaps = _load_roadmaps(paths, file)
@@ -1635,6 +1740,10 @@ def roadmap_status(
 def _start_roadmap_feature(
     rt: Runtime, graphs: Graphs, roadmap: Roadmap, target: FeatureProgress
 ) -> None:
+    from faberflow.progress import LiveActivity, format_task
+    from faberflow.roadmap import feature_objective
+    from faberflow.session import start_master
+
     feature = target.feature
     rt.audit(target.session_id).master(
         "roadmap_feature_start",
@@ -1661,6 +1770,9 @@ def roadmap_run(
     resume: ResumeOpt = False,
 ) -> None:
     """\\[sandbox] Continue the milestone: one feature per invocation."""
+    from faberflow.roadmap import FeatureStatus, next_feature
+    from faberflow.session import roadmap_progress
+
     with _cli_errors():
         paths = ProjectPaths.discover()
         roadmap = _load_roadmap(paths, file)

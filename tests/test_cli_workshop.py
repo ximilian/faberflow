@@ -715,9 +715,9 @@ def _scripted_questionary(
                 return _Answer(value(choices) if callable(value) else value)
         raise AssertionError(f"unexpected prompt {message!r}")
 
-    monkeypatch.setattr("faberflow.cli.questionary.select", select)
+    monkeypatch.setattr("questionary.select", select)
     monkeypatch.setattr(
-        "faberflow.cli.questionary.text",
+        "questionary.text",
         lambda message, **_: _Answer(text),
     )
     return asked
@@ -743,9 +743,9 @@ def test_run_command_end_to_end(
     project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(project.root)
-    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
     monkeypatch.setattr(
-        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
     )
     fake_suite.green_failures["t-mul"] = 10
     asked = _scripted_questionary(
@@ -792,9 +792,9 @@ def test_cancelling_retry_guidance_does_not_resume_task(
     project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(project.root)
-    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
     monkeypatch.setattr(
-        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
     )
     fake_suite.green_failures["t-mul"] = 10
     _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
@@ -806,7 +806,7 @@ def test_cancelling_retry_guidance_does_not_resume_task(
 
     resumed: list[object] = []
     monkeypatch.setattr(
-        "faberflow.cli.resume_task", lambda *a: resumed.append(a)
+        "faberflow.session.resume_task", lambda *a: resumed.append(a)
     )
     asked = _scripted_questionary(
         monkeypatch,
@@ -824,9 +824,9 @@ def test_cancelling_retry_guidance_does_not_resume_task(
 
 def _cli_suite(monkeypatch: pytest.MonkeyPatch, project, fake_suite) -> None:
     monkeypatch.chdir(project.root)
-    monkeypatch.setattr("faberflow.cli.EngineRegistry", _NoEngines)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
     monkeypatch.setattr(
-        "faberflow.cli.LLMAgentSuite", lambda *a, **k: fake_suite
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
     )
     fake_suite.ops = ("add",)
 
