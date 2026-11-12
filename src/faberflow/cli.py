@@ -14,9 +14,11 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from typer._completion_classes import completion_init
 
 from faberflow import format_version
 from faberflow.completion import (
+    Shell,
     complete_help_topic,
     complete_session,
     complete_task,
@@ -41,9 +43,13 @@ if TYPE_CHECKING:
     from faberflow.session import BlockedTask, Orphan, SessionSummary
     from faberflow.state import HumanDecision, MasterState
 
+# Typer registers the shell classes only when add_completion=True.
+completion_init()
+
 app = typer.Typer(
     no_args_is_help=True,
-    add_completion=True,
+    # Replaced by the `completion` group so it is listed like any command.
+    add_completion=False,
     help="Faberflow: config-driven TDD agent pipeline.",
     epilog=(
         "New here? Run `faberflow help` for the guide, or "
@@ -1429,6 +1435,63 @@ def help_command(
     console.print(f"[red]No help topic or command {' '.join(words)!r}.[/]")
     console.print(f"Topics: {', '.join(TOPICS)}. Commands: faberflow --help.")
     raise typer.Exit(2)
+
+
+# ------------------------------------------------------------- completion
+
+completion_app = typer.Typer(
+    no_args_is_help=True,
+    help="Install or print the shell tab-completion script.",
+)
+app.add_typer(completion_app, name="completion")
+
+ShellArg = Annotated[
+    Shell | None,
+    typer.Argument(
+        help="Shell to target (default: the current shell).",
+        show_default=False,
+    ),
+]
+
+
+def _resolve_shell(shell: Shell | None) -> str:
+    if shell is not None:
+        return shell.value
+    import shellingham
+
+    try:
+        return shellingham.detect_shell()[0]
+    except shellingham.ShellDetectionFailure:
+        err_console.print(
+            "[red]Cannot detect the current shell; pass one, e.g. "
+            "`faberflow completion install bash`.[/]"
+        )
+        raise typer.Exit(2) from None
+
+
+@completion_app.command("install")
+def completion_install(shell: ShellArg = None) -> None:
+    """\\[any] Install tab completion for the current shell."""
+    from typer._completion_shared import install
+
+    name = _resolve_shell(shell)
+    installed, path = install(shell=name)
+    console.print(f"[green]{installed} completion installed in {path}[/]")
+    console.print("Completion will take effect once you restart the terminal.")
+
+
+@completion_app.command("show")
+def completion_show(ctx: typer.Context, shell: ShellArg = None) -> None:
+    """\\[any] Print the completion script instead of installing it."""
+    from typer._completion_shared import get_completion_script
+
+    prog_name = ctx.find_root().info_name or "faberflow"
+    script = get_completion_script(
+        prog_name=prog_name,
+        complete_var=f"_{prog_name.replace('-', '_').upper()}_COMPLETE",
+        shell=_resolve_shell(shell),
+    )
+    typer.echo(script)
 
 
 # ---------------------------------------------------------------- roadmap

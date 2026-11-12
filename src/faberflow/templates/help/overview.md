@@ -14,6 +14,7 @@ integration branch that you merge yourself.
 | host    | `faberflow bootstrap`               | Create the Workshop, link sandbox-local state, install Faberflow in it |
 | host    | `faberflow install`                 | Reinstall this Faberflow build into the running sandbox only |
 | host    | `faberflow uri`                     | Print the VS Code Remote-SSH URI (or `--ssh` hostname) of the sandbox |
+| host    | `faberflow completion install`      | Install tab completion for commands, sessions and tasks   |
 | sandbox | `faberflow run -s <id> -o "<goal>"` | Plan, approve, run TDD, merge, verify                     |
 | sandbox | `faberflow sessions`                | List all sessions and their phase                         |
 | sandbox | `faberflow status`                  | Active node, pending approvals, per-task table            |

@@ -7,14 +7,19 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import shellingham
 import typer
+from typer.testing import CliRunner
 
+from faberflow.cli import app
 from faberflow.completion import (
     complete_help_topic,
     complete_session,
     complete_task,
 )
 from faberflow.paths import ProjectPaths
+
+runner = CliRunner()
 
 
 def _ctx(**params: Any) -> typer.Context:
@@ -87,7 +92,7 @@ def test_complete_help_topic_offers_topics_and_commands() -> None:
         ),
     )
     names = _values(complete_help_topic(ctx, ""))
-    assert {"workflow", "reset-worktree", "roadmap"} <= set(names)
+    assert {"workflow", "reset-worktree", "roadmap", "completion"} <= set(names)
     assert len(names) == len(set(names))
 
     nested = cast(
@@ -146,6 +151,52 @@ def test_shell_completion_protocol(populated: ProjectPaths) -> None:
     ]
     assert _shell_complete(populated, "faberflow help road") == ["roadmap"]
     assert "check" in _shell_complete(populated, "faberflow help roadmap ")
+    assert _shell_complete(populated, "faberflow comp") == ["completion"]
+    assert _shell_complete(populated, "faberflow completion ") == [
+        "install",
+        "show",
+    ]
+
+
+def test_completion_is_a_command_not_an_option() -> None:
+    result = runner.invoke(app, ["--help"])
+    assert "completion" in result.output
+    assert "--install-completion" not in result.output
+    assert runner.invoke(app, ["--install-completion"]).exit_code == 2
+
+
+def test_completion_show_prints_the_script() -> None:
+    result = runner.invoke(
+        app, ["completion", "show", "bash"], prog_name="faberflow"
+    )
+    assert result.exit_code == 0, result.output
+    assert "_FABERFLOW_COMPLETE=complete_bash" in result.output
+
+
+def test_completion_install_writes_the_script(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = runner.invoke(
+        app, ["completion", "install", "bash"], prog_name="faberflow"
+    )
+    assert result.exit_code == 0, result.output
+    script = tmp_path / ".bash_completions" / "faberflow.sh"
+    assert "_FABERFLOW_COMPLETE" in script.read_text()
+    assert "restart" in result.output
+
+
+def test_completion_without_a_detectable_shell_exits_2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def undetectable() -> tuple[str, str]:
+        raise shellingham.ShellDetectionFailure
+
+    monkeypatch.setattr(shellingham, "detect_shell", undetectable)
+    result = runner.invoke(app, ["completion", "show"])
+    assert result.exit_code == 2
+    assert "pass one" in result.output
+    assert runner.invoke(app, ["completion", "show", "tcsh"]).exit_code == 2
 
 
 def test_importing_the_cli_stays_light() -> None:

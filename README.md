@@ -41,7 +41,7 @@ faberflow help roadmap run     # usage of one command (same as `faberflow roadma
 
 The sources are in `src/faberflow/templates/help/`; change them together with the CLI.
 
-Tab completion for commands, session ids and task ids: `faberflow --install-completion`.
+Tab completion for commands, session ids and task ids: `faberflow completion install`.
 
 ## Architecture
 

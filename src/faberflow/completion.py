@@ -7,6 +7,7 @@ must never raise or print: a traceback would be pasted into the command line.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,16 @@ _INTERNAL_PREFIX = "_"
 _TASK_LOG_PREFIX = "task_"
 
 Completions = list[tuple[str, str]]
+
+
+class Shell(StrEnum):
+    """Shells Typer can generate a completion script for."""
+
+    BASH = "bash"
+    ZSH = "zsh"
+    FISH = "fish"
+    POWERSHELL = "powershell"
+    PWSH = "pwsh"
 
 
 def _is_valid(identifier: str) -> bool:
