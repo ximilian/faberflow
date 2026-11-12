@@ -24,6 +24,10 @@ from faberflow.graph.task_graph import (
     MAX_REPEATED_FAILURES,
     NO_GREEN_EDITS_NOTE,
 )
+from faberflow.graph.task_recovery import (
+    prepare_recovery_worktree,
+    validate_candidate_tests,
+)
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
 from faberflow.persistence import open_checkpointer
 from faberflow.state import (
@@ -1088,6 +1092,43 @@ def test_automatic_test_repair_fixes_unstable_repr_test_and_preserves_dirty_edit
     assert not (
         runtime.paths.session_worktrees(SESSION) / "_repair_t-add"
     ).exists()
+
+
+def test_candidate_validation_flags_only_changed_unapproved_test_files(
+    runtime: Runtime,
+) -> None:
+    """Copied-in, unchanged test files are not "modified" by the repair."""
+    state, _ = _prepare(runtime, "add")
+    live = Path(state.worktree_path)
+    tests = ["tests/test_a.py", "tests/test_b.py"]
+    state = state.model_copy(
+        update={
+            "task": state.task.model_copy(update={"test_files": tests}),
+            "start_commit": git(live, "rev-parse", "HEAD").strip(),
+        }
+    )
+    for rel in tests:
+        (live / rel).write_text("def test_x():\n    assert 1 == 1\n")
+    candidate = prepare_recovery_worktree(runtime, state, state.start_commit)
+    approved = ["tests/test_a.py"]
+
+    (candidate / "tests/test_a.py").write_text(
+        "def test_x():\n    assert 2 == 2\n"
+    )
+    _, violations = validate_candidate_tests(
+        runtime, live, candidate, approved, tests
+    )
+    assert violations == []
+
+    (candidate / "tests/test_b.py").write_text(
+        "def test_x():\n    assert 3 == 3\n"
+    )
+    _, violations = validate_candidate_tests(
+        runtime, live, candidate, approved, tests
+    )
+    assert any(
+        "unapproved test file(s): tests/test_b.py" in v for v in violations
+    )
 
 
 def test_automatic_test_repair_rejects_deleted_or_skipped_tests(

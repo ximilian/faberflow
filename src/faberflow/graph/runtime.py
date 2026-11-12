@@ -25,6 +25,7 @@ from faberflow.paths import ProjectPaths
 from faberflow.policy import AccessPolicy
 from faberflow.prompts import PromptLibrary
 from faberflow.tools import (
+    DEPENDENCY_ROOT_KEY,
     FORMATTER_KEY,
     LANGUAGE_KEY,
     POLICY_KEY,
@@ -107,7 +108,10 @@ class Runtime:
         return AuditLog(self.paths.session_logs(session_id), self.on_event)
 
     def tool_config(
-        self, worktree: Path | str, policy: AccessPolicy
+        self,
+        worktree: Path | str,
+        policy: AccessPolicy,
+        dependency_root: Path | str | None = None,
     ) -> RunnableConfig:
         return {
             "configurable": {
@@ -115,6 +119,9 @@ class Runtime:
                 LANGUAGE_KEY: self.config.language.name,
                 FORMATTER_KEY: self.config.language.formatter,
                 POLICY_KEY: policy,
+                DEPENDENCY_ROOT_KEY: (
+                    str(dependency_root) if dependency_root else None
+                ),
             }
         }
 

@@ -125,6 +125,32 @@ def test_search_codebase_reaches_installed_dependencies(
     assert "widgets.py:1:class ListView" in out
 
 
+def test_dependencies_fall_back_to_the_reference_worktree(
+    worktree: Path, tmp_path: Path, tool_config_for
+) -> None:
+    """A fresh recovery worktree has no `.venv`; reads use the live one."""
+    live = tmp_path / "live"
+    site = live / ".venv" / "lib" / "python3.14" / "site-packages" / "lib"
+    site.mkdir(parents=True)
+    (site / "widgets.py").write_text("class ListView:\n    pass\n")
+    (live / "pkg").mkdir()
+    (live / "pkg" / "only_live.py").write_text("x = 1\n")
+    cfg = tool_config_for(worktree)
+    cfg["configurable"]["dependency_root"] = str(live)
+    dep = ".venv/lib/python3.14/site-packages/lib"
+
+    out = invoke_tool("search_codebase", cfg, query="class ListView", path=dep)
+    assert "widgets.py:1:class ListView" in out
+    assert "class ListView" in invoke_tool(
+        "read_file", cfg, filepath=f"{dep}/widgets.py"
+    )
+    # Only dependency trees fall back; other live files stay invisible.
+    with pytest.raises(FileNotFoundError):
+        invoke_tool("read_file", cfg, filepath="pkg/only_live.py")
+    with pytest.raises(PathSecurityError):
+        invoke_tool("read_file", cfg, filepath=".venv/../../secret.txt")
+
+
 @pytest.mark.usefixtures("runtime_secrets")
 def test_dependency_search_still_hides_runtime_paths(
     worktree: Path, tool_config_for

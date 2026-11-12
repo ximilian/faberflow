@@ -23,6 +23,7 @@ WORKTREE_KEY = "worktree_path"
 LANGUAGE_KEY = "language"
 FORMATTER_KEY = "formatter"
 POLICY_KEY = "access_policy"
+DEPENDENCY_ROOT_KEY = "dependency_root"
 
 MAX_READ_BYTES = 256_000
 MAX_ECHO_CHARS = 20_000
@@ -135,20 +136,37 @@ class ToolRuntime:
     root: Path
     driver: LanguageDriver
     policy: AccessPolicy | None = None
+    # Read-only worktree that supplies installed dependencies a fresh
+    # recovery worktree does not have yet.
+    dependency_root: Path | None = None
 
     def resolve(self, filepath: str) -> Path:
-        return resolve_in_root(self.root, filepath)
+        path = resolve_in_root(self.root, filepath)
+        if self.dependency_root is None or path.exists():
+            return path
+        if not is_dependency_path(self.rel(path)):
+            return path
+        shared = resolve_in_root(self.dependency_root, filepath)
+        return shared if shared.exists() else path
+
+    def base_of(self, path: Path) -> Path:
+        """The root a resolved path lives under."""
+        if self.dependency_root is not None and not path.is_relative_to(
+            self.root
+        ):
+            return self.dependency_root
+        return self.root
 
     def writable(self, filepath: str) -> Path:
         """Resolve a write target the trusted policy allows, without aliases."""
-        rel = self.rel(self.resolve(filepath))
+        rel = self.rel(resolve_in_root(self.root, filepath))
         if self.policy is None or not self.policy.can_write(rel):
             role = self.policy.role if self.policy else "this agent"
             raise WriteRestrictedError(f"{role} may not modify {rel}")
         return resolve_in_root(self.root, filepath, write=True)
 
     def rel(self, path: Path) -> str:
-        return path.relative_to(self.root).as_posix()
+        return path.relative_to(self.base_of(path)).as_posix()
 
 
 def runtime_from_config(config: RunnableConfig | None) -> ToolRuntime:
@@ -166,7 +184,9 @@ def runtime_from_config(config: RunnableConfig | None) -> ToolRuntime:
     policy = configurable.get(POLICY_KEY)
     if policy is not None and not isinstance(policy, AccessPolicy):
         raise PathSecurityError("invalid access policy")
-    return ToolRuntime(root, driver, policy)
+    shared = configurable.get(DEPENDENCY_ROOT_KEY)
+    dependency_root = Path(shared).resolve(strict=True) if shared else None
+    return ToolRuntime(root, driver, policy, dependency_root)
 
 
 def _read(rt: ToolRuntime, filepath: str) -> tuple[Path, str]:
@@ -283,7 +303,7 @@ def search_codebase(query: str, config: RunnableConfig, path: str = ".") -> str:
     argv += ["-e", query, rel]
     proc = run_bounded(
         argv,
-        rt.root,
+        rt.base_of(target),
         timeout=60,
         max_output_bytes=MAX_SEARCH_BYTES,
     )

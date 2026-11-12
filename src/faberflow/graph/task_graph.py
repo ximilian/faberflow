@@ -1261,7 +1261,7 @@ def build_task_graph(
                     state.latest_test_result.output
                     if state.latest_test_result
                     else state.feedback,
-                    rt.tool_config(candidate_wt, policy),
+                    rt.tool_config(candidate_wt, policy, worktree),
                     hook(state, "repair_tests"),
                 ),
                 lambda r: {
@@ -1604,6 +1604,7 @@ def build_task_graph(
                 rt.tool_config(
                     candidate_wt,
                     AccessPolicy.for_paths("failure_review", ()),
+                    live_wt,
                 ),
                 hook(state, "review_test_repair"),
             )

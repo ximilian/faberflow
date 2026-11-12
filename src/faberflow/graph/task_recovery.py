@@ -301,6 +301,10 @@ def restore_baseline_modules(
             _atomic_write(target, baseline)
 
 
+def _read_text(path: Path) -> str | None:
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
 def validate_candidate_tests(
     rt: Runtime,
     live_worktree: Path,
@@ -310,9 +314,17 @@ def validate_candidate_tests(
 ) -> tuple[dict[str, str], list[str]]:
     """Verify candidate test edits respect scope, syntax and test inventory."""
     changed = git.changed_paths(candidate_worktree)
-    allowed = set(approved_files) & set(declared_test_files)
-    unexpected = sorted(set(changed) - set(declared_test_files))
-    unapproved = sorted((set(changed) & set(declared_test_files)) - allowed)
+    declared = set(declared_test_files)
+    allowed = set(approved_files) & declared
+    unexpected = sorted(set(changed) - declared)
+    # The candidate starts from the pre-Red commit with every declared test
+    # file copied in, so git status flags them all; compare content instead.
+    unapproved = sorted(
+        rel
+        for rel in declared - allowed
+        if _read_text(live_worktree / rel)
+        != _read_text(candidate_worktree / rel)
+    )
     violations: list[str] = []
     if unexpected:
         violations.append(

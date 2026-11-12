@@ -1040,3 +1040,15 @@ def test_blocked_task_actions(
 ) -> None:
     blocked = BlockedTask("t", "s:task:t", "n", interrupt, "", "", "", recovery)
     assert blocked.actions == actions
+
+
+def test_blocked_choice_title_is_single_line() -> None:
+    reason = "Automatic test repair was rejected.\n\nIndependent review:\n" + (
+        "x" * 200
+    )
+    blocked = BlockedTask("t", "s:task:t", "gate", True, reason, "", "")
+    (choice,) = cli._blocked_choices([blocked], [])
+    assert "\n" not in choice.title
+    assert choice.title.startswith(
+        "t · gate · Automatic test repair was rejected. Independent review:"
+    )

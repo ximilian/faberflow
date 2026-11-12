@@ -675,9 +675,14 @@ def _resume_one(
 def _blocked_choices(
     blocked: list[BlockedTask], environment: list[BlockedTask]
 ) -> list[questionary.Choice]:
+    # Reasons can be multi-line; a newline would break the one-line menu entry.
     choices = [
         questionary.Choice(
-            title=f"{b.task_id} · {b.node} · {b.reason[:90]}", value=b
+            title=(
+                f"{b.task_id} · {b.node} · "
+                f"{' '.join(b.reason.split())[:90]}"
+            ),
+            value=b,
         )
         for b in blocked
     ]
