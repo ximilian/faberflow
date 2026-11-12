@@ -249,3 +249,21 @@ def test_window_drops_older_multi_tool_turn_that_partially_fits() -> None:
     # but not all of `big_turn`: `big_turn` must be evicted rather than kept.
     windowed = window_messages(head, history, budget_tokens=50)
     assert windowed == [*head, *newest_turn]
+
+
+def test_working_set_names_what_it_evicted() -> None:
+    views = WorkingSet(budget_tokens=10)  # 40 characters
+    views.put("a.py", "a" * 25)
+    assert views.evicted() == ()
+    views.put("b.py", "b" * 25)
+    assert views.evicted() == ("a.py",)
+    rendered = views.render()
+    assert rendered is not None
+    assert (
+        "no longer shown" in rendered.content and "`a.py`" in rendered.content
+    )
+    # Reading it again brings it back and evicts the other.
+    views.put("a.py", "a" * 25)
+    assert views.evicted() == ("b.py",)
+    views.drop("b.py")
+    assert views.evicted() == ()

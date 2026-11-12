@@ -33,9 +33,13 @@ limits:
   max_investigation_calls: 12        # reads/searches allowed without a content-changing edit
   investigation_warn_at: 8           # warn the coding agent before hitting the investigation ceiling
   max_coding_active_seconds: 300     # wall-clock cap per coding agent run
+  max_planning_investigation_calls: 40  # reads/searches the architect may make before it must answer
+  planning_investigation_warn_at: 24    # warn the architect to stop reading and plan
+  max_planning_active_seconds: 900   # wall-clock cap per architect run
   traceback_token_budget: 1500
   history_tokens: 24000              # recent agent history kept per model call
   working_set_tokens: 16000          # latest copy of files the agent read or edited
+  planning_working_set_tokens: 48000 # same, for the architect, which reads most of the repository
   stale_worktree_hours: 24           # gc reports (never deletes) idle worktrees
 recovery:
   test_defects: diagnose_only        # diagnose_only (default) | automatic (opt-in bounded test repair)

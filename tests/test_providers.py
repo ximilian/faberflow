@@ -548,3 +548,37 @@ def test_copilot_engine_enforces_investigation_limit_and_defect_stop(
     assert run2.test_defect is not None
     assert defect_outcomes[0].result_type == "success"
     assert defect_outcomes[1].result_type == "failure"
+
+
+def test_copilot_engine_planning_budget_warns_to_answer(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "main.py").write_text("x = 1\n")
+    outcomes: list[Any] = []
+
+    async def script(session: FakeSession, _turn: int) -> Any:
+        for _ in range(3):
+            outcomes.append(await session.call("read_file", filepath="main.py"))
+        return _reply("")
+
+    spec = AgentSpec(
+        name="software_architect",
+        system_prompt="sys",
+        tools=tools_for(Role.ARCHITECT),
+        max_iterations=1,
+        budget=ExecutionBudget.for_planning(
+            max_iterations=1,
+            max_investigation_calls=2,
+            investigation_warn_at=1,
+            max_active_seconds=None,
+        ),
+    )
+    engine, _ = _engine(script)
+    run = engine.run(spec, "go", tool_config_for(tmp_path))
+
+    assert run.stop_cause is AgentStopCause.INVESTIGATION_LIMIT
+    assert run.execution.reread_calls == 1
+    assert "planning investigation limit" in run.summary
+    assert "Return the complete plan now" in outcomes[0].text_result_for_llm
+    for outcome in outcomes:
+        assert "content-changing edit" not in outcome.text_result_for_llm

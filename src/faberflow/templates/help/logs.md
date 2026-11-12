@@ -15,7 +15,8 @@ Every record has `ts`, `invocation` (one id per CLI process: a crash and its res
 | `node_start` / `node_end` / `node_error` | every graph node | `node`, `thread_id`, `step`, `head` (worktree HEAD), `retries` (attempt counters and ceilings, on `node_start`), `route`, full `update` (minus messages), `duration_s`, `traceback` |
 | `operation_started` / `_completed` / `_failed` / `_uncertain` / `_reused` | agent runs | `operation`, `attempt`, `result`, `traceback` |
 | `agent_start` / `llm_turn` / `llm_usage` / `tool_call` / `structured_output` / `agent_end` | agent loop | system prompt, instruction, reply content, tool calls with full arguments, full tool output, token and cost `usage` (USD `cost` on OpenRouter, `premium_requests` on Copilot), schema errors with the raw rejected input, structured `stop_cause` and `execution` summary on `agent_end` |
-| `investigation_limit` / `output_truncated` / `run_deadline` / `stalled_turns` / `degenerate_turn` / `max_iterations` | agent loop | specific stop-cause diagnostics when an agent stops before completing normally |
+| `investigation_limit` / `output_truncated` / `run_deadline` / `stalled_turns` / `degenerate_turn` / `max_iterations` | agent loop | specific stop-cause diagnostics when an agent stops before completing normally; `output_truncated` with `iteration: -1` is the final structured answer being cut off |
+| `plan_offline_retry` | architect node | `files` (read by the exhausted run), `reasons`: the free tool-less retry |
 | `test_run` | every verification | `command`, `outcome`, filtered `output`, `raw_output`, `tree_changes` |
 | `human_decision` | gate nodes | `gate`, `action`, `feedback`, `recovery` |
 | `task_dispatch` / `task_settled` / `task_error` | `run_task` | `thread_id`, `status`, `traceback` |

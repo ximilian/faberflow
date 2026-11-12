@@ -301,3 +301,25 @@ def test_contract_validation() -> None:
     one = ModuleContract(module_path="a.py", symbols=[stub])
     with pytest.raises(ValueError, match="one contract per module"):
         ArchitecturePlan(overview="o", contracts=[one, one], tasks=[task])
+
+
+def test_planning_limits_default_above_the_coding_ones() -> None:
+    limits = FaberflowConfig().limits
+    assert limits.planning_working_set_tokens > limits.working_set_tokens
+    assert (
+        limits.planning_investigation_warn_at
+        <= limits.max_planning_investigation_calls
+    )
+
+
+def test_planning_warning_must_not_exceed_the_planning_cap(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "limits:\n"
+        "  max_planning_investigation_calls: 5\n"
+        "  planning_investigation_warn_at: 6\n"
+    )
+    with pytest.raises(ConfigError, match="planning_investigation_warn_at"):
+        parse_config(path)

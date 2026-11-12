@@ -223,11 +223,18 @@ class LimitsConfig(_Strict):
     max_investigation_calls: int = Field(default=12, ge=1, le=200)
     investigation_warn_at: int = Field(default=8, ge=1, le=200)
     max_coding_active_seconds: float = Field(default=300.0, gt=0)
+    # The architect only reads, so its exploration is capped separately.
+    max_planning_investigation_calls: int = Field(default=40, ge=1, le=200)
+    planning_investigation_warn_at: int = Field(default=24, ge=1, le=200)
+    max_planning_active_seconds: float = Field(default=900.0, gt=0)
     traceback_token_budget: int = Field(default=1500, ge=100)
     # Agent context per model call (LangChain providers; Copilot's SDK manages
     # its own): recent history, and the latest copy of files read or edited.
     history_tokens: int = Field(default=DEFAULT_HISTORY_TOKENS, ge=1000)
     working_set_tokens: int = Field(default=DEFAULT_WORKING_SET_TOKENS, ge=1000)
+    # The architect reads most of the repository before planning; a view that
+    # evicts files makes it re-read them until its turns run out.
+    planning_working_set_tokens: int = Field(default=48_000, ge=1000)
     stale_worktree_hours: float = Field(default=24.0, gt=0)
 
     @model_validator(mode="after")
@@ -236,6 +243,14 @@ class LimitsConfig(_Strict):
             raise ValueError(
                 "limits.investigation_warn_at must not exceed "
                 "limits.max_investigation_calls"
+            )
+        if (
+            self.planning_investigation_warn_at
+            > self.max_planning_investigation_calls
+        ):
+            raise ValueError(
+                "limits.planning_investigation_warn_at must not exceed "
+                "limits.max_planning_investigation_calls"
             )
         return self
 

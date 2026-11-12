@@ -831,3 +831,123 @@ def test_doctor_cli_scope_defaults_to_the_latest_run(
 
     assert "old failure" not in latest.stdout
     assert "old failure" in everything.stdout
+
+
+def _read(
+    path: str, *, source: str, operation: str = "s:agent:1", **args: Any
+) -> tuple[str | None, dict[str, Any]]:
+    return (
+        None,
+        {
+            "event": "tool_call",
+            "tool": "read_file",
+            "args": {"filepath": path, **args},
+            "error": False,
+            "output": f"PRIVATE-SOURCE-OF-{path}",
+            "receipt": f"[Tool Output: read_file successfully read {path}]",
+            "source": source,
+            "operation": operation,
+        },
+    )
+
+
+def test_repeated_whole_file_reads_point_at_the_working_set(
+    tmp_path: Path,
+) -> None:
+    ev = _evidence(
+        tmp_path,
+        events=_events(
+            *([_read("ui/dashboard.py", source="software_architect")] * 4),
+            _read("ui/clock.py", source="software_architect"),
+            # Ranged reads and a file read only twice are not a loop.
+            *([_read("cli.py", source="software_architect", start_line=1)] * 5),
+            *([_read("store.py", source="software_architect")] * 2),
+        ),
+    )
+
+    (finding,) = [f for f in examine(ev) if f.rule == "repeated-reads"]
+
+    assert "ui/dashboard.py x4" in finding.title
+    assert "limits.planning_working_set_tokens" in finding.remedy
+    assert "will not help" in finding.remedy
+    bundle = export_bundle(ev, [finding])
+    assert "[Tool Output: read_file successfully read ui/dashboard.py]" in (
+        bundle
+    )
+    assert "PRIVATE-SOURCE-OF-" not in bundle
+
+
+def test_rereads_in_a_run_that_edited_are_not_reported(tmp_path: Path) -> None:
+    edit = (
+        None,
+        {
+            "event": "tool_call",
+            "tool": "write_whole_file",
+            "args": {"filepath": "a.py"},
+            "error": False,
+            "source": "phase_green",
+            "operation": "s:agent:1",
+        },
+    )
+    ev = _evidence(
+        tmp_path,
+        events=_events(*([_read("a.py", source="phase_green")] * 4), edit),
+    )
+
+    assert "repeated-reads" not in _rules(examine(ev))
+
+
+def test_architect_exhaustion_gets_its_own_finding(tmp_path: Path) -> None:
+    ev = _evidence(
+        tmp_path,
+        events=_events(
+            (
+                None,
+                {
+                    "event": "max_iterations",
+                    "limit": 60,
+                    "source": "software_architect",
+                },
+            ),
+            (
+                None,
+                {
+                    "event": "investigation_limit",
+                    "calls": 40,
+                    "limit": 40,
+                    "source": "software_architect",
+                },
+            ),
+        ),
+    )
+
+    findings = examine(ev)
+
+    # Reported once, by the planner rule, not again by the generic ones.
+    assert _rules(findings) == ["planning-exhausted"]
+    assert "limits.planning_working_set_tokens" in findings[0].remedy
+    assert "task approval gate" in findings[0].remedy
+
+
+def test_truncated_structured_answer_says_a_bigger_cap_may_not_help(
+    tmp_path: Path,
+) -> None:
+    ev = _evidence(
+        tmp_path,
+        events=_events(
+            (
+                None,
+                {
+                    "event": "output_truncated",
+                    "iteration": -1,
+                    "reasoning_tokens": 32768,
+                    "output_tokens": 32768,
+                },
+            )
+        ),
+    )
+
+    (finding,) = examine(ev)
+
+    assert finding.rule == "output-truncated"
+    assert "may not help" in finding.remedy

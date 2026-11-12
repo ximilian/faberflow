@@ -70,6 +70,34 @@ def context_brief(context: ProjectContext) -> str:
     )
 
 
+def _architect_instruction(
+    objective: str,
+    context: ProjectContext,
+    requirements: Requirements,
+    feedback: str,
+    previous_plan: ArchitecturePlan | None,
+) -> str:
+    instruction = (
+        f"# Objective\n{objective}\n\n"
+        f"# Requirements\n{requirements.model_dump_json(indent=2)}\n\n"
+        f"# Project context\n{context_brief(context)}\n\n"
+        f"{contract_rules(context.language)}"
+    )
+    if previous_plan is not None:
+        instruction += (
+            "\n\n# Previously approved plan\n"
+            "Revise this plan instead of starting over: keep every task the "
+            "feedback does not affect, and read only the files the fixes "
+            f"need.\n{previous_plan.model_dump_json(indent=2)}"
+        )
+    if feedback:
+        instruction += (
+            "\n\n# Reviewer feedback on the previous plan "
+            f"(address all points)\n{feedback}"
+        )
+    return instruction
+
+
 class AgentSuite(Protocol):
     def business_analyst(
         self,
@@ -86,6 +114,19 @@ class AgentSuite(Protocol):
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
+        previous_plan: ArchitecturePlan | None = None,
+    ) -> AgentRun[ArchitecturePlan]: ...
+
+    def software_architect_offline(
+        self,
+        objective: str,
+        context: ProjectContext,
+        requirements: Requirements,
+        feedback: str,
+        inspected: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+        previous_plan: ArchitecturePlan | None = None,
     ) -> AgentRun[ArchitecturePlan]: ...
 
     def phase_red(
@@ -225,6 +266,17 @@ class LLMAgentSuite:
                 investigation_warn_at=warn_at,
                 max_active_seconds=self.recovery.repair_max_active_seconds,
             )
+        if agent is AgentName.SOFTWARE_ARCHITECT:
+            return ExecutionBudget.for_planning(
+                max_iterations=self.llm_config.max_tool_iterations,
+                max_investigation_calls=(
+                    self.limits.max_planning_investigation_calls
+                ),
+                investigation_warn_at=(
+                    self.limits.planning_investigation_warn_at
+                ),
+                max_active_seconds=self.limits.max_planning_active_seconds,
+            )
         if agent in _CODING_AGENTS:
             return ExecutionBudget.for_coding(
                 max_iterations=self.llm_config.max_tool_iterations,
@@ -252,7 +304,11 @@ class LLMAgentSuite:
             tools=tools_for(role) if role else [],
             max_iterations=resolved.max_iterations,
             history_tokens=self.limits.history_tokens,
-            working_set_tokens=self.limits.working_set_tokens,
+            working_set_tokens=(
+                self.limits.planning_working_set_tokens
+                if agent is AgentName.SOFTWARE_ARCHITECT
+                else self.limits.working_set_tokens
+            ),
             audit=audit,
             activity=activity,
             budget=resolved,
@@ -320,21 +376,44 @@ class LLMAgentSuite:
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
+        previous_plan: ArchitecturePlan | None = None,
     ) -> AgentRun[ArchitecturePlan]:
-        instruction = (
-            f"# Objective\n{objective}\n\n"
-            f"# Requirements\n{requirements.model_dump_json(indent=2)}\n\n"
-            f"# Project context\n{context_brief(context)}\n\n"
-            f"{contract_rules(context.language)}"
-        )
-        if feedback:
-            instruction += (
-                "\n\n# Reviewer feedback on the previous plan "
-                f"(address all points)\n{feedback}"
-            )
         return self._ask(
             AgentName.SOFTWARE_ARCHITECT,
             Role.ARCHITECT,
+            audit,
+            _architect_instruction(
+                objective, context, requirements, feedback, previous_plan
+            ),
+            config,
+            ArchitecturePlan,
+            Activity("🏛️", "Designing architecture & task plan"),
+        )
+
+    def software_architect_offline(
+        self,
+        objective: str,
+        context: ProjectContext,
+        requirements: Requirements,
+        feedback: str,
+        inspected: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+        previous_plan: ArchitecturePlan | None = None,
+    ) -> AgentRun[ArchitecturePlan]:
+        """Plan without tools from files an exhausted run already read."""
+        instruction = (
+            _architect_instruction(
+                objective, context, requirements, feedback, previous_plan
+            )
+            + "\n\n# Files you inspected\n"
+            "Your tools are no longer available. Plan from these contents "
+            "alone and return the complete plan; placeholder text is "
+            "rejected.\n\n" + inspected
+        )
+        return self._ask(
+            AgentName.SOFTWARE_ARCHITECT,
+            None,
             audit,
             instruction,
             config,

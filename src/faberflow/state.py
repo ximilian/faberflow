@@ -292,6 +292,7 @@ class AgentExecutionSummary(_Model):
     read_calls: int = 0
     search_calls: int = 0
     suppressed_calls: int = 0
+    reread_calls: int = 0
     effective_writes: int = 0
     elapsed_seconds: float = 0.0
     max_iterations: int = 0
@@ -533,6 +534,11 @@ class MasterState(_Model):
     # Invalid attempts in the current planning cycle and why they failed.
     plan_attempts: int = 0
     plan_diagnostics: str = ""
+    # A run that spent its exploration budget and answered with stand-in text
+    # gets one tool-less retry per cycle without costing a plan attempt; it is
+    # fed the files that run read, which are recorded here until it runs.
+    plan_exhausted_retries: int = 0
+    plan_inspected: list[str] = Field(default_factory=list)
     # Plans rejected because their stubs broke the suite. Counted separately:
     # a plan can satisfy every static check and still be unsafe to stub, and a
     # successful re-plan resets `plan_attempts` but must not reset this.

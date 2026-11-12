@@ -61,6 +61,8 @@ from faberflow.state import (
     TestResult,
     utcnow,
 )
+from faberflow.tools import is_dependency_path, read_file
+from faberflow.traceback_filter import CHARS_PER_TOKEN
 
 GATE_TASK_APPROVAL = "gate_human_task_approval"
 GATE_BLOCKED_TASKS = "gate_blocked_tasks"
@@ -78,12 +80,17 @@ GATE_DECISION_FIELD = {
     GATE_INTEGRATION: "integration_decision",
 }
 _ACTIVE = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.BLOCKED)
-# A plan extracted after the tool budget ran out is often a placeholder; a
-# retry told only what was invalid would explore the same way and run out again.
+# A plan extracted after the exploration budget ran out is often a placeholder;
+# a retry told only what was invalid would explore the same way and run out
+# again.
 PLAN_EXHAUSTED_NOTE = (
-    "you used the whole tool-call budget (llm.max_tool_iterations) reading "
-    "files before answering; read only the files the plan depends on, then "
-    "return the complete plan"
+    "you used your whole exploration budget (tool turns, investigation calls "
+    "or time) reading files before answering; read only the files the plan "
+    "depends on, then return the complete plan"
+)
+PLAN_OFFLINE_NOTE = (
+    "the previous attempt ran out of exploration budget and answered with "
+    "stand-in text; the files it read are included below"
 )
 ENVIRONMENT_RECOVERIES = (RecoveryKind.INFRA, RecoveryKind.HALTED)
 
@@ -219,6 +226,31 @@ def unmerged_owners(
     return found
 
 
+def inspected_files(
+    paths: list[str], config: RunnableConfig, budget_tokens: int
+) -> str:
+    """Contents of files an exhausted planner read, within a token budget.
+
+    Read through the `read_file` tool so the path guards stay the agent's own.
+    """
+    budget = budget_tokens * CHARS_PER_TOKEN
+    parts: list[str] = []
+    used = 0
+    for path in paths:
+        if is_dependency_path(path):
+            continue
+        try:
+            content = str(read_file.invoke({"filepath": path}, config=config))
+        except Exception:  # unreadable now: the plan can do without it
+            continue
+        content = content[:budget]
+        if used + len(content) > budget:
+            continue
+        used += len(content)
+        parts.append(f"### `{path}`\n```\n{content}\n```")
+    return "\n\n".join(parts)
+
+
 def _read(path: Path, limit: int = 20_000) -> str:
     return path.read_text(encoding="utf-8")[:limit] if path.is_file() else ""
 
@@ -351,23 +383,44 @@ def build_master_graph(
             ).strip()
 
         def design() -> dict[str, Any]:
+            tool_config = rt.tool_config(
+                root,
+                # Planning never writes; the setup branch owns stubs.
+                AccessPolicy.read_only("architect"),
+            )
             try:
-                run = rt.suite.software_architect(
-                    state.objective,
-                    context,
-                    requirements,
-                    feedback,
-                    # Planning never writes; the setup branch owns stubs.
-                    rt.tool_config(root, AccessPolicy.read_only("architect")),
-                    audit,
-                )
+                if state.plan_inspected:
+                    run = rt.suite.software_architect_offline(
+                        state.objective,
+                        context,
+                        requirements,
+                        feedback,
+                        inspected_files(
+                            state.plan_inspected,
+                            tool_config,
+                            limits.planning_working_set_tokens,
+                        ),
+                        tool_config,
+                        audit,
+                        previous_plan=state.plan,
+                    )
+                else:
+                    run = rt.suite.software_architect(
+                        state.objective,
+                        context,
+                        requirements,
+                        feedback,
+                        tool_config,
+                        audit,
+                        previous_plan=state.plan,
+                    )
             except StructuredOutputError as exc:
                 return {"errors": exc.errors}
             assert run.output is not None
             return {
                 "plan": run.output.model_dump(mode="json"),
                 **(
-                    {"exhausted": True}
+                    {"exhausted": True, "files_read": run.files_read}
                     if run.outcome is RunOutcome.EXHAUSTED
                     else {}
                 ),
@@ -381,7 +434,10 @@ def build_master_graph(
             read_only=True,
             audit=audit,
         )
-        progress: dict[str, Any] = {"agent_runs": state.agent_runs + 1}
+        progress: dict[str, Any] = {
+            "agent_runs": state.agent_runs + 1,
+            "plan_inspected": [],
+        }
         plan = (
             ArchitecturePlan.model_validate(done["plan"])
             if "plan" in done
@@ -393,18 +449,36 @@ def build_master_graph(
             if plan is not None
             else done["errors"]
         )
-        if errors and done.get("exhausted"):
-            errors = [PLAN_EXHAUSTED_NOTE, *errors]
+        exhausted = bool(done.get("exhausted"))
         if plan is not None and not errors:
             return {
                 **progress,
                 "plan": plan,
                 "plan_attempts": 0,
+                "plan_exhausted_retries": 0,
                 "plan_diagnostics": "",
                 "task_approval": None,
                 "phase": MasterPhase.AWAITING_APPROVAL,
                 "route": GATE_TASK_APPROVAL,
             }
+        read = [
+            p for p in done.get("files_read", []) if not is_dependency_path(p)
+        ]
+        if exhausted and read and state.plan_exhausted_retries == 0:
+            rt.audit(state.session_id).master(
+                "plan_offline_retry", files=read, reasons=errors
+            )
+            return {
+                **progress,
+                "plan_exhausted_retries": 1,
+                "plan_inspected": read,
+                "plan_diagnostics": "\n".join(
+                    f"- {e}" for e in [PLAN_OFFLINE_NOTE, *errors]
+                ),
+                "route": "software_architect",
+            }
+        if exhausted:
+            errors = [PLAN_EXHAUSTED_NOTE, *errors]
         attempts = state.plan_attempts + 1
         update = {
             **progress,
@@ -504,16 +578,25 @@ def build_master_graph(
                 # reuses this branch and must not find stray edits.
                 git.restore_paths(wt, git.changed_paths(wt))
                 attempts = state.setup_attempts + 1
+                diag = baseline_diagnostics(baseline, new_failures)
                 update: dict[str, Any] = {
                     "setup_baseline": baseline,
-                    "plan_diagnostics": baseline_diagnostics(
-                        baseline, new_failures
-                    ),
+                    "plan_diagnostics": diag,
                     "setup_attempts": attempts,
                     "latest_test_result": after.result,
                 }
                 if attempts < MAX_PLAN_ATTEMPTS:
-                    return {**update, "route": "software_architect"}
+                    # Keep the setup regression in `plan_feedback` so a failed
+                    # revision attempt inside `software_architect` does not
+                    # overwrite the reason `state.plan` is being revised.
+                    return {
+                        **update,
+                        "plan_feedback": diag,
+                        "plan_attempts": 0,
+                        "plan_exhausted_retries": 0,
+                        "plan_diagnostics": "",
+                        "route": "software_architect",
+                    }
                 return {
                     **update,
                     "plan": None,
@@ -577,6 +660,7 @@ def build_master_graph(
             "plan": None,
             "plan_feedback": decision.feedback,
             "plan_attempts": 0,
+            "plan_exhausted_retries": 0,
             "plan_diagnostics": "",
             "task_approval": None,
             "route": "software_architect",

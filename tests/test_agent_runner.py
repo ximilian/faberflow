@@ -1223,3 +1223,180 @@ def test_agent_tracks_openrouter_cost_and_structured_raw_usage(
     assert produced["usage"]["cost"] == 0.0012
     (ended,) = [f for e, f in events if e == "agent_end"]
     assert ended["usage"] == run.usage
+
+
+def test_rereading_an_evicted_file_runs_and_is_counted(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "a.py").write_text("A = 1\n" * 30)
+    (tmp_path / "b.py").write_text("B = 1\n" * 30)
+    model = ScriptedChatModel(
+        responses=[
+            _call("read_file", "r1", filepath="a.py"),
+            _call("read_file", "r2", filepath="b.py"),
+            _call("read_file", "r3", filepath="a.py"),
+            AIMessage(content="done"),
+        ],
+        structured=AgentReport(summary="ok"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="software_architect",
+        system_prompt="s",
+        tools=tools_for(Role.ARCHITECT),
+        max_iterations=6,
+        working_set_tokens=50,  # one file fits, so a.py is evicted by b.py
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path), AgentReport)
+
+    # a.py left the view, so its content was not suppressed but re-read.
+    assert [f["call_id"] for e, f in events if e == "tool_call"] == [
+        "r1",
+        "r2",
+        "r3",
+    ]
+    assert run.execution.reread_calls == 1
+    assert run.files_read == ["a.py", "b.py"]
+    assert "Read earlier but no longer shown" in model.seen[2][2].content
+
+
+def test_planning_budget_warns_to_plan_then_forces_the_answer(
+    tmp_path: Path, tool_config_for
+) -> None:
+    (tmp_path / "a.py").write_text("\n".join(f"A{i} = {i}" for i in range(9)))
+    budget = ExecutionBudget.for_planning(
+        max_iterations=10,
+        max_investigation_calls=3,
+        investigation_warn_at=2,
+        max_active_seconds=None,
+    )
+    model = ScriptedChatModel(
+        responses=[
+            _call(
+                "read_file", f"r{i}", filepath="a.py", start_line=i, end_line=i
+            )
+            for i in range(1, 4)
+        ],
+        structured=AgentReport(summary="plan"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="software_architect",
+        system_prompt="s",
+        tools=tools_for(Role.ARCHITECT),
+        max_iterations=10,
+        budget=budget,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path), AgentReport)
+
+    assert run.outcome is RunOutcome.EXHAUSTED
+    assert run.stop_cause is AgentStopCause.INVESTIGATION_LIMIT
+    assert run.output == AgentReport(summary="plan")
+    assert "planning investigation limit" in run.summary
+    assert "Return the complete plan now" in model.seen[2][-1].content
+    forced = model.seen[-1][-1].content
+    assert "tool budget is spent" in forced and "placeholder" in forced
+    assert [e for e, _ in events if e == "investigation_limit"]
+
+
+def _truncated() -> dict:
+    return {
+        "raw": AIMessage(
+            content="", response_metadata={"finish_reason": "length"}
+        ),
+        "parsed": None,
+        "parsing_error": None,
+    }
+
+
+def test_truncated_structured_answer_is_retried_briefly(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(
+        responses=[], structured=[_truncated(), AgentReport(summary="ok")]
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="business_analyst",
+        system_prompt="s",
+        tools=[],
+        max_iterations=1,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path), AgentReport)
+
+    assert run.output == AgentReport(summary="ok")
+    assert "output token limit" in model.seen[1][-1].content
+    (cut,) = [f for e, f in events if e == "output_truncated"]
+    assert cut["iteration"] == -1
+
+
+def test_structured_answer_truncated_twice_is_reported_as_such(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(
+        responses=[], structured=[_truncated(), _truncated()]
+    )
+    agent = ToolCallingAgent(
+        model,
+        name="business_analyst",
+        system_prompt="s",
+        tools=[],
+        max_iterations=1,
+    )
+    with pytest.raises(StructuredOutputError) as caught:
+        agent.run("go", tool_config_for(tmp_path), AgentReport)
+
+    assert caught.value.truncated
+    assert any("token limit" in e for e in caught.value.errors)
+
+
+def test_architect_gets_planning_limits_and_the_plan_to_revise(
+    project: ProjectPaths,
+) -> None:
+    from faberflow.agents import AgentRun, LLMAgentSuite
+    from faberflow.config import LimitsConfig, LLMConfig
+    from faberflow.state import ArchitecturePlan, ProjectContext, Requirements
+
+    plan = ArchitecturePlan(
+        overview="o",
+        contracts=[contract("add")],
+        tasks=[add_task("t-add", "add")],
+    )
+    seen: list[tuple[Any, str]] = []
+
+    class Spy:
+        def run(self, spec, instruction, config, schema=None):
+            seen.append((spec, instruction))
+            return AgentRun(output=plan)
+
+    limits = LimitsConfig()
+    suite = LLMAgentSuite(
+        _Engines(Spy()), PromptLibrary(project), LLMConfig(), limits
+    )
+    context = ProjectContext(language="python", readme="R", file_tree=["a.py"])
+    requirements = Requirements(summary="s")
+
+    suite.software_architect("obj", context, requirements, "", {})
+    suite.software_architect(
+        "obj", context, requirements, "fix it", {}, previous_plan=plan
+    )
+    suite.software_architect_offline(
+        "obj", context, requirements, "", "### `a.py`\nA = 1", {}
+    )
+
+    spec, cold = seen[0]
+    assert spec.tools and spec.budget.planning
+    assert spec.working_set_tokens == limits.planning_working_set_tokens
+    assert spec.budget.max_investigation_calls == (
+        limits.max_planning_investigation_calls
+    )
+    assert "Previously approved plan" not in cold
+    _, revise = seen[1]
+    assert "Previously approved plan" in revise and "fix it" in revise
+    offline_spec, offline = seen[2]
+    assert not offline_spec.tools
+    assert "Your tools are no longer available" in offline
+    assert "A = 1" in offline

@@ -18,6 +18,9 @@ INVESTIGATION_NOTE = (
     "Stopped after reaching the investigation limit without a "
     "content-changing edit."
 )
+PLANNING_INVESTIGATION_NOTE = (
+    "Stopped after reaching the planning investigation limit."
+)
 OUTPUT_TRUNCATED_NOTE = (
     "Stopped after the model response hit the output token limit before "
     "calling a tool or completing."
@@ -41,6 +44,9 @@ class ExecutionBudget:
     investigation_warn_at: int | None = None
     max_active_seconds: float | None = None
     require_mutation_progress: bool = False
+    # Read-only planner: every tool call is investigation, and the warning
+    # tells it to answer rather than to edit.
+    planning: bool = False
 
     @classmethod
     def for_coding(
@@ -76,6 +82,24 @@ class ExecutionBudget:
             require_mutation_progress=False,
         )
 
+    @classmethod
+    def for_planning(
+        cls,
+        *,
+        max_iterations: int = 25,
+        max_investigation_calls: int = 40,
+        investigation_warn_at: int = 24,
+        max_active_seconds: float | None = 900.0,
+    ) -> ExecutionBudget:
+        return cls(
+            max_iterations=max_iterations,
+            max_investigation_calls=max_investigation_calls,
+            investigation_warn_at=investigation_warn_at,
+            max_active_seconds=max_active_seconds,
+            require_mutation_progress=True,
+            planning=True,
+        )
+
 
 @dataclass
 class BudgetTracker:
@@ -89,6 +113,7 @@ class BudgetTracker:
     read_calls: int = 0
     search_calls: int = 0
     suppressed_calls: int = 0
+    reread_calls: int = 0
     effective_writes: int = 0
     investigation_streak: int = 0
     warned_investigation: bool = False
@@ -99,6 +124,13 @@ class BudgetTracker:
 
     def __post_init__(self) -> None:
         self.started_at = self.clock()
+        self._full_reads: set[str] = set()
+
+    def record_full_read(self, path: str) -> None:
+        """Count a whole-file read of a path this run already read."""
+        if path in self._full_reads:
+            self.reread_calls += 1
+        self._full_reads.add(path)
 
     @property
     def elapsed_seconds(self) -> float:
@@ -202,13 +234,25 @@ class BudgetTracker:
             return True
         return False
 
+    def investigation_warning(self) -> str:
+        """Warning for a read-only planner nearing its investigation cap."""
+        return (
+            f"You have made {self.investigation_streak}/"
+            f"{self.budget.max_investigation_calls} investigative tool calls. "
+            "Stop reading: the files you need are in `## Current file "
+            "views`. Return the complete plan now."
+        )
+
     def check_investigation_limit(self) -> bool:
         if not self.budget.require_mutation_progress:
             return False
         limit = self.budget.max_investigation_calls
         if limit is not None and self.investigation_streak >= limit:
             self.mark_stopped(
-                AgentStopCause.INVESTIGATION_LIMIT, INVESTIGATION_NOTE
+                AgentStopCause.INVESTIGATION_LIMIT,
+                PLANNING_INVESTIGATION_NOTE
+                if self.budget.planning
+                else INVESTIGATION_NOTE,
             )
             return True
         return False

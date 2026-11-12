@@ -110,21 +110,30 @@ class WorkingSet:
     def __init__(self, budget_tokens: int) -> None:
         self.budget_chars = budget_tokens * CHARS_PER_TOKEN
         self._files: OrderedDict[str, str] = OrderedDict()
+        # Insertion-ordered set: dict keys keep oldest eviction first.
+        self._evicted: dict[str, None] = {}
 
     def put(self, path: str, content: str) -> None:
         self._files.pop(path, None)
+        self._evicted.pop(path, None)
         self._files[path] = content
         while (
             len(self._files) > 1
             and sum(map(len, self._files.values())) > self.budget_chars
         ):
-            self._files.popitem(last=False)
+            oldest, _ = self._files.popitem(last=False)
+            self._evicted[oldest] = None
 
     def drop(self, path: str) -> None:
         self._files.pop(path, None)
+        self._evicted.pop(path, None)
 
     def paths(self) -> frozenset[str]:
         return frozenset(self._files)
+
+    def evicted(self) -> tuple[str, ...]:
+        """Files read earlier whose content no longer fits the view."""
+        return tuple(self._evicted)
 
     def render(self) -> HumanMessage | None:
         if not self._files:
@@ -138,6 +147,12 @@ class WorkingSet:
             if len(content) > self.budget_chars:
                 content = content[: self.budget_chars] + "\n[truncated]"
             parts.append(f"### `{path}`\n```\n{content}\n```")
+        if self._evicted:
+            names = ", ".join(f"`{p}`" for p in self._evicted)
+            parts.append(
+                "Read earlier but no longer shown (re-reading one costs a "
+                f"turn; do it only if you need its exact text): {names}"
+            )
         return HumanMessage("\n\n".join(parts))
 
 

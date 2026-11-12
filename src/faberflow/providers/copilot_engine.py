@@ -7,7 +7,7 @@ import contextlib
 import os
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from langchain_core.messages import (
@@ -25,7 +25,6 @@ from pydantic import BaseModel, SecretStr
 from faberflow.agents.budget import (
     DEADLINE_NOTE,
     DEFECT_REPORTED_NOTE,
-    INVESTIGATION_NOTE,
     TOOL_LIMIT_NOTE,
     BudgetTracker,
     ExecutionBudget,
@@ -41,6 +40,7 @@ from faberflow.agents.runner import (
 from faberflow.audit import Activity, AuditHook, UsageTotals
 from faberflow.providers.base import AgentSpec
 from faberflow.providers.schema import strict_schema
+from faberflow.sanitize import file_tool_path
 from faberflow.state import (
     AgentExecutionSummary,
     AgentStopCause,
@@ -159,11 +159,12 @@ class _ToolGate:
         if effective.max_tool_calls is None:
             effective = ExecutionBudget(
                 max_iterations=effective.max_iterations,
-                max_tool_calls=limit,
+                max_tool_calls=effective.max_investigation_calls or limit,
                 max_investigation_calls=effective.max_investigation_calls,
                 investigation_warn_at=effective.investigation_warn_at,
                 max_active_seconds=effective.max_active_seconds,
                 require_mutation_progress=effective.require_mutation_progress,
+                planning=effective.planning,
             )
         self._limit = effective.max_tool_calls or limit
         self.tracker = BudgetTracker(effective)
@@ -209,9 +210,23 @@ class _ToolGate:
             self._calls += 1
             self._active += 1
 
-    def record(self, name: str, message: ToolMessage) -> str:
+    def record(
+        self,
+        name: str,
+        message: ToolMessage,
+        args: Mapping[str, Any] | None = None,
+    ) -> str:
         with self._cond:
             is_error = message.status == "error"
+            if (
+                not is_error
+                and name == "read_file"
+                and isinstance(args, Mapping)
+                and args.get("start_line") is None
+                and args.get("end_line") is None
+                and (read_path := file_tool_path(name, args)) is not None
+            ):
+                self.tracker.record_full_read(read_path)
             mutated = bool(message.additional_kwargs.get("mutated", False))
             is_defect = name == "report_test_defect" and not is_error
             self.tracker.record_tool(
@@ -228,8 +243,13 @@ class _ToolGate:
             if self.tracker.check_investigation_limit():
                 self.exhausted = True
                 self._halted_reason = (
-                    "investigation limit reached without a content-changing "
-                    "edit; give your final answer now"
+                    "planning investigation limit reached; "
+                    "return the complete plan now"
+                    if self.tracker.budget.planning
+                    else (
+                        "investigation limit reached without a "
+                        "content-changing edit; give your final answer now"
+                    )
                 )
                 self._audit(
                     "investigation_limit",
@@ -238,8 +258,12 @@ class _ToolGate:
                         "limit": self.tracker.budget.max_investigation_calls,
                     },
                 )
-                return f"\n\n[NOTICE: {INVESTIGATION_NOTE}]"
+                return f"\n\n[NOTICE: {self.tracker.stop_note}]"
             if self.tracker.should_warn_investigation():
+                if self.tracker.budget.planning:
+                    return (
+                        f"\n\n[NOTICE: {self.tracker.investigation_warning()}]"
+                    )
                 limit = self.tracker.budget.max_investigation_calls
                 return (
                     f"\n\n[NOTICE: {self.tracker.investigation_streak}/{limit} "
@@ -371,8 +395,6 @@ class CopilotEngine:
             note = TOOL_LIMIT_NOTE
         elif stop_cause is AgentStopCause.TEST_DEFECT_REPORTED:
             note = DEFECT_REPORTED_NOTE
-        elif stop_cause is AgentStopCause.INVESTIGATION_LIMIT:
-            note = INVESTIGATION_NOTE
         elif stop_cause is AgentStopCause.RUN_DEADLINE:
             note = DEADLINE_NOTE
         execution = AgentExecutionSummary(
@@ -382,6 +404,7 @@ class CopilotEngine:
             read_calls=tracker.read_calls,
             search_calls=tracker.search_calls,
             suppressed_calls=tracker.suppressed_calls,
+            reread_calls=tracker.reread_calls,
             effective_writes=tracker.effective_writes,
             elapsed_seconds=round(tracker.elapsed_seconds, 3),
             max_iterations=spec.max_iterations,
@@ -594,7 +617,7 @@ class CopilotEngine:
                 message = execute_tool_call(
                     tools, tool_call, config, audit, agent
                 )
-                notice = gate.record(tool.name, message)
+                notice = gate.record(tool.name, message, args)
             finally:
                 gate.leave()
             transcript.add_call(tool_call, message)

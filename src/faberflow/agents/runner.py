@@ -31,7 +31,6 @@ from pydantic import BaseModel, ValidationError
 from faberflow.agents.budget import (
     DEADLINE_NOTE,
     DEFECT_REPORTED_NOTE,
-    INVESTIGATION_NOTE,
     OUTPUT_TRUNCATED_NOTE,
     TOOL_LIMIT_NOTE,
     BudgetTracker,
@@ -101,10 +100,14 @@ MUTATING_TOOLS = frozenset(
 class StructuredOutputError(ValueError):
     """The model's final answer did not match the requested schema."""
 
-    def __init__(self, schema: str, errors: list[str]) -> None:
+    def __init__(
+        self, schema: str, errors: list[str], *, truncated: bool = False
+    ) -> None:
         super().__init__(f"{schema} output was rejected: {'; '.join(errors)}")
         self.schema = schema
         self.errors = errors
+        # The model spent its output budget (often reasoning) without an answer.
+        self.truncated = truncated
 
 
 class LLMDeadlineError(TimeoutError):
@@ -226,6 +229,8 @@ class AgentRun[T: BaseModel = BaseModel]:
     )
     summary: str = ""
     files_edited: list[str] = field(default_factory=list)
+    # Files the agent read, most-read first: what an exhausted run learned.
+    files_read: list[str] = field(default_factory=list)
     # Set when the agent called `report_test_defect`: a test it cannot satisfy
     # without contradicting the task's acceptance criteria.
     test_defect: TestDefect | None = None
@@ -254,6 +259,27 @@ def edited_files(messages: Sequence[AnyMessage]) -> list[str]:
             ):
                 files.append(path)
     return files
+
+
+def files_read(messages: Sequence[AnyMessage]) -> list[str]:
+    """Files read by successful `read_file` calls, most-read first."""
+    succeeded = {
+        m.tool_call_id
+        for m in messages
+        if isinstance(m, ToolMessage) and m.status != "error"
+    }
+    counts: dict[str, int] = {}
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        for call in message.tool_calls:
+            if call["name"] != "read_file" or call["id"] not in succeeded:
+                continue
+            path = file_tool_path(call["name"], call.get("args"))
+            if path is not None:
+                counts[path] = counts.get(path, 0) + 1
+    # sorted() is stable, so ties keep first-read order.
+    return sorted(counts, key=lambda p: -counts[p])
 
 
 def reported_test_defect(
@@ -356,6 +382,7 @@ def finish_run[T: BaseModel](
         execution=execution,
         summary=run_summary(messages, files, outcome, note),
         files_edited=files,
+        files_read=files_read(messages),
         test_defect=defect,
     )
 
@@ -921,6 +948,8 @@ class ToolCallingAgent:
                         result = self._execute(call, config)
                         self._track(call, result, views, config)
                         is_error = result.status == "error"
+                        if read_path is not None and not is_error:
+                            tracker.record_full_read(read_path)
                         mutated = bool(
                             result.additional_kwargs.get("mutated", False)
                         )
@@ -951,7 +980,7 @@ class ToolCallingAgent:
                             break
                         if tracker.check_investigation_limit():
                             outcome = RunOutcome.EXHAUSTED
-                            note = INVESTIGATION_NOTE
+                            note = tracker.stop_note
                             self.audit(
                                 "investigation_limit",
                                 {
@@ -1019,13 +1048,18 @@ class ToolCallingAgent:
                     limit = self.budget.max_investigation_calls
                     messages.append(
                         HumanMessage(
-                            "You have made "
-                            f"{tracker.investigation_streak}/{limit} "
-                            "investigative tool calls without a "
-                            "content-changing edit. Make the required edit "
-                            "to an owned file, call `report_test_defect` if "
-                            "a test contradicts the acceptance criteria, or "
-                            "finish your turn."
+                            tracker.investigation_warning()
+                            if self.budget.planning
+                            else (
+                                "You have made "
+                                f"{tracker.investigation_streak}/{limit} "
+                                "investigative tool calls without a "
+                                "content-changing edit. Make the required "
+                                "edit to an owned file, call "
+                                "`report_test_defect` if a test contradicts "
+                                "the acceptance criteria, or finish your "
+                                "turn."
+                            )
                         )
                     )
             else:
@@ -1060,7 +1094,12 @@ class ToolCallingAgent:
             )
         elif output_schema is not None:
             output, struct_usage = self._invoke_structured(
-                output_schema, messages, views, config, tracker
+                output_schema,
+                messages,
+                views,
+                config,
+                tracker,
+                exhausted=outcome is RunOutcome.EXHAUSTED and bool(self.tools),
             )
             run_usage = run_usage + struct_usage
         execution = AgentExecutionSummary(
@@ -1070,6 +1109,7 @@ class ToolCallingAgent:
             read_calls=tracker.read_calls,
             search_calls=tracker.search_calls,
             suppressed_calls=tracker.suppressed_calls,
+            reread_calls=tracker.reread_calls,
             effective_writes=tracker.effective_writes,
             elapsed_seconds=round(tracker.elapsed_seconds, 3),
             max_iterations=self.max_iterations,
@@ -1110,6 +1150,8 @@ class ToolCallingAgent:
         views: WorkingSet,
         config: RunnableConfig,
         tracker: BudgetTracker | None = None,
+        *,
+        exhausted: bool = False,
     ) -> tuple[T, UsageTotals]:
         structured = (
             self.llm.with_structured_output(
@@ -1124,10 +1166,19 @@ class ToolCallingAgent:
             f"Produce the final `{output_schema.__name__}` result "
             "for this work as structured output."
         )
+        if exhausted:
+            # Without this the model fills the schema with stand-in text.
+            base_prompt += (
+                " Your tool budget is spent and no more files can be read: "
+                "use what you already learned (files still in view are under "
+                "`## Current file views`) and put real content in every "
+                "field; placeholder text is rejected."
+            )
         last_exc: Exception | None = None
         last_sent = 0
         total_usage = UsageTotals()
         last_usage: dict[str, Any] | None = None
+        truncated = False
         for attempt in range(STRUCTURED_OUTPUT_ATTEMPTS):
             if tracker is not None and tracker.check_deadline():
                 raise LLMDeadlineError(
@@ -1139,18 +1190,25 @@ class ToolCallingAgent:
                 if last_exc
                 else "empty response"
             )
-            prompt = (
-                base_prompt
-                if attempt == 0
-                else (
+            if attempt == 0:
+                prompt = base_prompt
+            elif truncated:
+                prompt = (
+                    f"{base_prompt} Your previous response hit the output "
+                    "token limit before the result was written. Reply with "
+                    f"the `{output_schema.__name__}` object directly and keep "
+                    "any reasoning brief."
+                )
+            else:
+                prompt = (
                     f"{base_prompt} Your previous response could not be "
                     f"validated ({reason}). "
                     f"Respond with a valid `{output_schema.__name__}` object."
                 )
-            )
             context = self._context([*messages, HumanMessage(prompt)], views)
             last_sent = len(context)
             last_usage = None
+            finish_reason: str | None = None
             call_deadline = (
                 tracker.clamp_deadline(self.deadline_seconds)
                 if tracker is not None
@@ -1170,7 +1228,9 @@ class ToolCallingAgent:
                 ):
                     raw_msg = result.get("raw")
                     if isinstance(raw_msg, BaseMessage):
-                        last_usage = _reply_metadata(raw_msg).get("usage")
+                        meta = _reply_metadata(raw_msg)
+                        last_usage = meta.get("usage")
+                        finish_reason = meta.get("finish_reason")
                         total_usage = total_usage + UsageTotals.from_usage(
                             last_usage
                         )
@@ -1189,6 +1249,17 @@ class ToolCallingAgent:
                 )
             except (ValidationError, OutputParserException) as exc:
                 last_exc = exc
+                truncated = finish_reason == "length"
+                if truncated:
+                    usage = UsageTotals.from_usage(last_usage)
+                    self.audit(
+                        "output_truncated",
+                        {
+                            "iteration": -1,
+                            "reasoning_tokens": usage.reasoning_tokens,
+                            "output_tokens": usage.output_tokens,
+                        },
+                    )
                 if attempt + 1 < STRUCTURED_OUTPUT_ATTEMPTS and last_usage:
                     self.audit(
                         "llm_usage",
@@ -1219,7 +1290,19 @@ class ToolCallingAgent:
             },
         )
         raise StructuredOutputError(
-            output_schema.__name__, schema_errors(last_exc)
+            output_schema.__name__,
+            [
+                *schema_errors(last_exc),
+                *(
+                    [
+                        "the model hit its output token limit (reasoning) "
+                        "before writing the result"
+                    ]
+                    if truncated
+                    else []
+                ),
+            ],
+            truncated=truncated,
         ) from last_exc
 
 

@@ -158,6 +158,8 @@ class FakeSuite:
         self.ops = ops
         self.disjoint = disjoint
         self.calls: list[tuple[str, str]] = []
+        self.previous_plans: list[ArchitecturePlan | None] = []
+        self.offline_inspected: list[str] = []
         self.red_mode: dict[str, str] = {}  # task_id -> "passing" | "valid"
         self.green_failures: dict[str, int] = {}
         self.break_syntax: dict[str, int] = {}
@@ -171,9 +173,17 @@ class FakeSuite:
         return Requirements(summary=objective, acceptance_criteria=["ops work"])
 
     def software_architect(
-        self, objective, context, requirements, feedback, config, audit=None
+        self,
+        objective,
+        context,
+        requirements,
+        feedback,
+        config,
+        audit=None,
+        previous_plan=None,
     ) -> AgentRun[ArchitecturePlan]:
         self.calls.append(("software_architect", feedback))
+        self.previous_plans.append(previous_plan)
         return AgentRun(
             output=ArchitecturePlan(
                 overview="Split into one task per operation.",
@@ -183,6 +193,31 @@ class FakeSuite:
                     for op in self.ops
                 ],
             )
+        )
+
+    def software_architect_offline(
+        self,
+        objective,
+        context,
+        requirements,
+        feedback,
+        inspected,
+        config,
+        audit=None,
+        previous_plan=None,
+    ) -> AgentRun[ArchitecturePlan]:
+        self.calls.append(("software_architect_offline", feedback))
+        self.offline_inspected.append(inspected)
+        # The class method: scripted architects replace the instance attribute.
+        return FakeSuite.software_architect(
+            self,
+            objective,
+            context,
+            requirements,
+            feedback,
+            config,
+            audit,
+            previous_plan=previous_plan,
         )
 
     def phase_red(self, task, contracts, feedback, config, audit=None):
@@ -337,10 +372,22 @@ def script_architect(fake_suite: FakeSuite, modes: list[str]) -> None:
     original = fake_suite.software_architect
 
     def architect(
-        objective, context, requirements, feedback, config, audit=None
+        objective,
+        context,
+        requirements,
+        feedback,
+        config,
+        audit=None,
+        previous_plan=None,
     ):
         run = original(
-            objective, context, requirements, feedback, config, audit
+            objective,
+            context,
+            requirements,
+            feedback,
+            config,
+            audit,
+            previous_plan,
         )
         plan = run.output
         assert plan is not None

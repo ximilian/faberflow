@@ -21,6 +21,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from faberflow import __version__
+from faberflow.agents.runner import MUTATING_TOOLS
 from faberflow.config import FaberflowConfig
 from faberflow.graph import GATE_DECISION_FIELD, Graphs, Runtime, thread_config
 from faberflow.paths import (
@@ -58,6 +59,7 @@ MAX_BUNDLE_CHARS = 40_000
 MAX_EXCERPTS = 30
 REPEATED_FAILURES = 3
 WRITE_DENIALS = 3
+REPEATED_READS = 3
 MIN_SECRET_LENGTH = 4
 
 _PROVIDER_FAILURE = re.compile(
@@ -538,8 +540,119 @@ def _resumable(ev: Evidence, task_id: str | None) -> bool:
     return state is not None and state.status is not TaskStatus.COMPLETED
 
 
+def _is_planner(event: LogEvent) -> bool:
+    return event.record.get("source") == "software_architect"
+
+
+def _agent_events(ev: Evidence, *names: str) -> list[LogEvent]:
+    """Stop events of every agent but the architect, which has its own rule."""
+    return [e for e in _by(ev, *names) if not _is_planner(e)]
+
+
+def _full_read_counts(
+    ev: Evidence,
+) -> dict[tuple[str | None, str, str], list[LogEvent]]:
+    """Whole-file reads per (task, operation, path), skipping edit runs.
+
+    An agent that edited in the same operation re-reads legitimately.
+    """
+    calls = [
+        e
+        for e in _by(ev, "tool_call")
+        if not e.record.get("error") and isinstance(e.record.get("args"), dict)
+    ]
+    editing = {
+        (e.task_id, str(e.record.get("operation", "")))
+        for e in calls
+        if e.record.get("tool") in MUTATING_TOOLS
+    }
+    reads: dict[tuple[str | None, str, str], list[LogEvent]] = {}
+    for e in calls:
+        args = e.record["args"]
+        operation = str(e.record.get("operation", ""))
+        path = args.get("filepath")
+        if (
+            e.record.get("tool") != "read_file"
+            or not isinstance(path, str)
+            or args.get("start_line") is not None
+            or args.get("end_line") is not None
+            or (e.task_id, operation) in editing
+        ):
+            continue
+        reads.setdefault((e.task_id, operation, path), []).append(e)
+    return {k: v for k, v in reads.items() if len(v) >= REPEATED_READS}
+
+
+def rule_repeated_reads(ev: Evidence) -> Iterator[Finding]:
+    """An agent kept re-reading whole files: its context cannot hold them."""
+    by_task: dict[str | None, list[tuple[str, list[LogEvent]]]] = {}
+    for (task_id, _operation, path), group in _full_read_counts(ev).items():
+        by_task.setdefault(task_id, []).append((path, group))
+    for task_id, files in by_task.items():
+        files.sort(key=lambda item: -len(item[1]))
+        top_path, top = files[0]
+        planner = _is_planner(top[0])
+        knob = (
+            "limits.planning_working_set_tokens"
+            if planner
+            else "limits.working_set_tokens"
+        )
+        yield Finding(
+            rule="repeated-reads",
+            severity="warning",
+            task_id=task_id,
+            title=(
+                f"An agent re-read {len(files)} file(s) {REPEATED_READS}+ "
+                f"times (most: {top_path} x{len(top)})"
+            ),
+            evidence=_refs(top[-1:]),
+            remedy=(
+                "The files do not fit the agent's working set, so it reads "
+                f"them again instead of progressing. Raise {knob}, or use a "
+                "model with a larger context "
+                "(llm.agents.<agent>.model). Raising "
+                "llm.max_tool_iterations will not help."
+            ),
+            command=(
+                "faberflow run --resume" if _resumable(ev, task_id) else None
+            ),
+            worktree=_worktree(ev, task_id),
+        )
+
+
+def rule_planning_exhausted(ev: Evidence) -> Iterator[Finding]:
+    """The architect ran out of exploration budget before it could plan."""
+    events = [
+        e
+        for e in _by(
+            ev, "max_iterations", "investigation_limit", "run_deadline"
+        )
+        if _is_planner(e)
+    ]
+    if not events:
+        return
+    yield Finding(
+        rule="planning-exhausted",
+        severity="warning",
+        title=f"The architect ran out of exploration budget ({len(events)}x)",
+        evidence=_refs(events[-1:]),
+        remedy=(
+            "It explored without finishing a plan, so an answer extracted "
+            "afterwards is often a placeholder. Retry at the task approval "
+            "gate with guidance naming the files and tasks it needs; raise "
+            "limits.planning_working_set_tokens if it re-reads files, or set "
+            "llm.agents.software_architect.model to a stronger model. "
+            "limits.max_planning_investigation_calls and "
+            "limits.max_planning_active_seconds bound the exploration."
+        ),
+        command="faberflow run",
+    )
+
+
 def rule_max_iterations(ev: Evidence) -> Iterator[Finding]:
-    for task_id, group in _group_by_task(_by(ev, "max_iterations")).items():
+    for task_id, group in _group_by_task(
+        _agent_events(ev, "max_iterations")
+    ).items():
         yield Finding(
             rule="max-iterations",
             severity="warning",
@@ -617,7 +730,7 @@ def rule_degenerate_turn(ev: Evidence) -> Iterator[Finding]:
 def rule_investigation_limit(ev: Evidence) -> Iterator[Finding]:
     """The agent hit the investigation call limit without making an edit."""
     for task_id, group in _group_by_task(
-        _by(ev, "investigation_limit")
+        _agent_events(ev, "investigation_limit")
     ).items():
         calls = max((int(e.record.get("calls") or 0) for e in group), default=0)
         yield Finding(
@@ -644,7 +757,9 @@ def rule_investigation_limit(ev: Evidence) -> Iterator[Finding]:
 
 def rule_run_deadline(ev: Evidence) -> Iterator[Finding]:
     """An agent run hit its active wall-clock time limit."""
-    for task_id, group in _group_by_task(_by(ev, "run_deadline")).items():
+    for task_id, group in _group_by_task(
+        _agent_events(ev, "run_deadline")
+    ).items():
         yield Finding(
             rule="run-deadline",
             severity="warning",
@@ -713,6 +828,7 @@ def rule_output_truncated(ev: Evidence) -> Iterator[Finding]:
         or e.record.get("finish_reason") == "length"
     ]
     for task_id, group in _group_by_task(truncated).items():
+        structured = any(e.record.get("iteration") == -1 for e in group)
         yield Finding(
             rule="output-truncated",
             severity="warning",
@@ -724,6 +840,14 @@ def rule_output_truncated(ev: Evidence) -> Iterator[Finding]:
                 "its turn (often in reasoning tokens). Raise "
                 "llm.default.max_tokens (or the agent's max_tokens) or retry "
                 "with narrower guidance."
+                + (
+                    " The final structured answer itself was cut off: if "
+                    "reasoning used the whole budget, a larger max_tokens "
+                    "may not help; use a model with lower reasoning effort "
+                    "(llm.agents.<agent>.model)."
+                    if structured
+                    else ""
+                )
             ),
         )
 
@@ -982,6 +1106,8 @@ RULES: tuple[Rule, ...] = (
     rule_degenerate_turn,
     rule_investigation_limit,
     rule_run_deadline,
+    rule_repeated_reads,
+    rule_planning_exhausted,
     rule_failure_diagnosis,
     rule_output_truncated,
     rule_contract_violation,
@@ -1069,7 +1195,15 @@ def _excerpt(event: LogEvent) -> str:
                 f"{record.get('output', '')}"
             )
         case "tool_call":
-            return f"{record.get('tool')}: {record.get('output', '')}"
+            tool = record.get("tool")
+            # Successful read_file outputs hold raw repository files; export
+            # only the receipt unless the call failed or reported a defect.
+            body = (
+                record.get("output", "")
+                if record.get("error") or tool == "report_test_defect"
+                else record.get("receipt", "")
+            )
+            return f"{tool}: {body}" if body else ""
         case "max_iterations":
             return f"limit: {record.get('limit')}"
         case "stalled_turns":

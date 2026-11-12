@@ -24,8 +24,12 @@ otherwise returns one schema-shaped task that no agent can execute. A facade tas
 `__init__.py`) that does not depend on every task writing a module in its package is sent back
 too: its tests reach those implementations, so run in parallel it could only block on their
 stubs. A missing Go
-toolchain or `go.mod` stops planning with an error instead; fix it and resume. After
-three invalid plans the gate offers `retry` (with guidance) or `abort`.
+toolchain or `go.mod` stops planning with an error instead; fix it and resume. An architect run
+that spends its exploration budget (see `limits.max_planning_*` in `faberflow help config`) and
+answers with stand-in text gets one tool-less retry, fed the files it read, without using up a
+plan attempt. After three invalid plans the gate offers `retry` (with guidance) or `abort`; the
+plan is then empty, so name the files and tasks you want in the guidance. A plan whose stubs break
+the existing suite is sent back with the approved plan attached, to be revised rather than redone.
 
 ## 2. Blocked tasks (TDD runs unattended until then)
 

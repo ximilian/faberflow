@@ -43,6 +43,7 @@ from faberflow.state import (
     MasterState,
     ModuleContract,
     RecoveryKind,
+    RunOutcome,
     SymbolStub,
     TaskStatus,
     TestOutcome,
@@ -579,10 +580,22 @@ def test_setup_runs_the_suite_before_committing_a_stub(
     original = fake_suite.software_architect
 
     def architect(
-        objective, context, requirements, feedback, config, audit=None
+        objective,
+        context,
+        requirements,
+        feedback,
+        config,
+        audit=None,
+        previous_plan=None,
     ):
         plan = original(
-            objective, context, requirements, feedback, config, audit
+            objective,
+            context,
+            requirements,
+            feedback,
+            config,
+            audit,
+            previous_plan,
         ).output
         # Every attempt stubs a new public declaration into a module whose
         # public surface a pre-existing test pins.
@@ -619,6 +632,10 @@ def test_setup_runs_the_suite_before_committing_a_stub(
     assert paused.setup_baseline.outcome is TestOutcome.PASSED
     assert "test_registry_api.py" in paused.plan_diagnostics
     assert "Already failing before the stubs" not in paused.plan_diagnostics
+    # The first plan is cold; each re-plan revises the plan that was refused.
+    assert fake_suite.previous_plans[0] is None
+    assert all(p is not None for p in fake_suite.previous_plans[1:])
+    assert len(fake_suite.previous_plans) == MAX_PLAN_ATTEMPTS
     # Nothing was committed, and nothing was left behind for the next attempt.
     setup = runtime.paths.setup_worktree(SESSION)
     assert git(setup, "log", "-1", "--format=%s").strip() == (
@@ -662,10 +679,22 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
     original_red = fake_suite.phase_red
 
     def architect(
-        objective, context, requirements, feedback, config, audit=None
+        objective,
+        context,
+        requirements,
+        feedback,
+        config,
+        audit=None,
+        previous_plan=None,
     ):
         plan = original_architect(
-            objective, context, requirements, feedback, config, audit
+            objective,
+            context,
+            requirements,
+            feedback,
+            config,
+            audit,
+            previous_plan,
         ).output
         # t-mul owns the pre-existing test, the way ui-facade-exports owned
         # test_ui_public_api.py without depending on the tasks it pinned.
@@ -958,10 +987,10 @@ def test_exhausted_architect_is_told_to_stop_exploring(
     start_master(graphs, SESSION, "objective")
     feedback = _architect_feedback(fake_suite)
     assert len(feedback) == 3
-    assert "llm.max_tool_iterations" in feedback[1]
+    assert "exploration budget" in feedback[1]
     assert "human-owned" in feedback[1]
     # Only the run that actually ran out is told so.
-    assert "llm.max_tool_iterations" not in feedback[2]
+    assert "exploration budget" not in feedback[2]
 
 
 def test_valid_plan_after_exhaustion_is_accepted(
@@ -1013,6 +1042,8 @@ def test_exhausted_planning_pauses_without_an_approvable_plan(
     assert tuple(continue_master(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
     feedback = _architect_feedback(fake_suite)
     assert len(feedback) == 5 and "one task per op" in feedback[-1]
+    # A human retry starts a fresh plan instead of revising the dead one.
+    assert fake_suite.previous_plans[-1] is None
     assert _state(graphs).plan is not None
     _approve_plan(graphs)
     assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_INTEGRATION,)
@@ -1234,3 +1265,155 @@ def test_structural_merge_succeeds_without_git_identity_and_surfaces_stderr(
     assert _resume_conflict(graphs) == (GATE_INTEGRATION,)
     final = _state(graphs)
     assert final.merged == ["t-add", "t-mul"]
+
+
+def _exhausted_architect(fake_suite: FakeSuite, files: list[str]) -> None:
+    """Every tool run ends exhausted with an invalid, stand-in-like plan."""
+    original = fake_suite.software_architect
+
+    def architect(*args, **kwargs):
+        plan = original(*args, **kwargs).output
+        bad = plan.tasks[0].model_copy(
+            update={"mutates_modules": ["pyproject.toml"]}
+        )
+        return AgentRun(
+            output=plan.model_copy(update={"tasks": [bad, *plan.tasks[1:]]}),
+            outcome=RunOutcome.EXHAUSTED,
+            files_read=files,
+        )
+
+    fake_suite.software_architect = architect  # type: ignore[method-assign]
+
+
+def test_exhausted_plan_gets_one_free_toolless_retry_with_the_files_it_read(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    (runtime.paths.root / "notes.txt").write_text("the dashboard lives here\n")
+    _exhausted_architect(fake_suite, ["notes.txt", ".venv/lib/x.py"])
+    start_master(graphs, SESSION, "objective")
+
+    # The retry is tool-less, fed the project file, and not the dependency.
+    (inspected,) = fake_suite.offline_inspected
+    assert "the dashboard lives here" in inspected
+    assert ".venv" not in inspected
+    feedback = _architect_feedback(fake_suite)
+    assert "ran out of exploration budget" in feedback[1]
+    state = _state(graphs)
+    assert state.plan is not None and state.plan_attempts == 0
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+
+
+def test_free_retry_is_bounded_and_later_exhaustion_counts(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    (runtime.paths.root / "notes.txt").write_text("x\n")
+    _exhausted_architect(fake_suite, ["notes.txt"])
+    # The tool-less retry is invalid too (ownership), so it costs an attempt.
+    original_offline = fake_suite.software_architect_offline
+
+    def bad_offline(*args, **kwargs):
+        plan = original_offline(*args, **kwargs).output
+        bad = plan.tasks[0].model_copy(
+            update={"mutates_modules": ["pyproject.toml"]}
+        )
+        return AgentRun(
+            output=plan.model_copy(update={"tasks": [bad, *plan.tasks[1:]]})
+        )
+
+    fake_suite.software_architect_offline = bad_offline  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+
+    state = _state(graphs)
+    assert state.plan is None and state.plan_attempts == MAX_PLAN_ATTEMPTS
+    assert len(fake_suite.offline_inspected) == 1
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+
+
+def test_setup_regression_feedback_survives_an_invalid_replan_attempt(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    root = runtime.paths.root
+    fake_suite.ops = ("add",)
+    (root / "tests" / "test_registry_api.py").write_text(
+        "from calc import registry\n"
+        "\n"
+        "\n"
+        "def test_exports() -> None:\n"
+        "    declared = sorted(\n"
+        '        d for d in vars(registry) if not d.startswith("_")\n'
+        "    )\n"
+        "    assert declared == []\n"
+    )
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "pin the registry API")
+    original = fake_suite.software_architect
+    step = 0
+
+    def architect(
+        objective,
+        context,
+        requirements,
+        feedback,
+        config,
+        audit=None,
+        previous_plan=None,
+    ):
+        nonlocal step
+        step += 1
+        plan = original(
+            objective,
+            context,
+            requirements,
+            feedback,
+            config,
+            audit,
+            previous_plan,
+        ).output
+        if step == 1:
+            # First plan passes static checks, fails setup (breaks test_exports).
+            plan.contracts.append(
+                ModuleContract(
+                    module_path="calc/registry.py",
+                    symbols=[
+                        SymbolStub(
+                            symbol="register_add",
+                            code=(
+                                "def register_add() -> str:\n"
+                                "    raise NotImplementedError\n"
+                            ),
+                        )
+                    ],
+                    exports=["register_add"],
+                )
+            )
+            return AgentRun(output=plan)
+        if step == 2:
+            # First revision attempt is exhausted and statically invalid.
+            bad = plan.tasks[0].model_copy(
+                update={"mutates_modules": ["pyproject.toml"]}
+            )
+            return AgentRun(
+                output=plan.model_copy(
+                    update={"tasks": [bad, *plan.tasks[1:]]}
+                ),
+                outcome=RunOutcome.EXHAUSTED,
+                files_read=["calc/registry.py"],
+            )
+        # Offline retry fixes the plan.
+        return AgentRun(output=plan)
+
+    fake_suite.software_architect = architect  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    feedback = _architect_feedback(fake_suite)
+    assert len(feedback) == 3
+    # The offline retry still sees both the setup regression and the attempt's
+    # own validation errors alongside the previously approved plan.
+    assert "test_registry_api.py" in feedback[2]
+    assert "ran out of exploration budget" in feedback[2]
+    assert "human-owned" in feedback[2]
+    assert fake_suite.previous_plans[-1] is not None
