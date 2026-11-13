@@ -73,7 +73,10 @@ class BlockedTask:
             RecoveryKind.DEPENDENCY_MERGE,
         ):
             return ["resume", "abort"]
-        if self.recovery is RecoveryKind.UNCERTAIN_OPERATION:
+        if self.recovery in (
+            RecoveryKind.UNCERTAIN_OPERATION,
+            RecoveryKind.PROVIDER_REJECTED,
+        ):
             return ["retry", "abort"]
         return ["resume", "retry", "abort"]
 

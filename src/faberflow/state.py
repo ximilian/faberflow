@@ -378,6 +378,8 @@ class RecoveryKind(StrEnum):
     TEST_MUTATION = "test_mutation"
     # An agent run started but never completed; it may have left edits.
     UNCERTAIN_OPERATION = "uncertain_operation"
+    # A provider rejected the request before any tool ran; nothing was edited.
+    PROVIDER_REJECTED = "provider_rejected"
     # Dependency branches could not be integrated into a task worktree.
     DEPENDENCY_MERGE = "dependency_merge"
     # Stopped before an agent call because a sibling task hit an INFRA error.

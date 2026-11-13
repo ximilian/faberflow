@@ -22,6 +22,7 @@ from faberflow.persistence import (
     open_checkpointer,
     project_lock,
 )
+from faberflow.provider_errors import ProviderRequestError
 from faberflow.state import ENUM_TYPES, STATE_TYPES, SyntaxIssue, TestDefect
 
 MOUNTINFO = """\
@@ -207,6 +208,27 @@ class EditingAgent:
         if self.calls <= self.failures:
             raise TimeoutError("provider timed out")
         return "done"
+
+
+def test_pre_effect_rejection_retries_without_authorization(
+    git_repo: Path,
+) -> None:
+    calls: list[str] = []
+
+    def invoke() -> str:
+        calls.append("call")
+        if len(calls) == 1:
+            raise ProviderRequestError(400, "bad request", effects=False)
+        return "done"
+
+    with pytest.raises(ProviderRequestError):
+        operations.run_once(git_repo, OP, invoke, _summary)
+    entry = operations.entry_of(git_repo, OP)
+    assert entry is not None and entry.state == "failed"
+
+    result, _ = operations.run_once(git_repo, OP, invoke, _summary)
+    assert result == "done"
+    assert len(calls) == 2
 
 
 def test_interrupted_agent_needs_explicit_retry(git_repo: Path) -> None:

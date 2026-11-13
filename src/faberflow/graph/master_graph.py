@@ -37,6 +37,7 @@ from faberflow.paths import (
     task_thread_id,
 )
 from faberflow.policy import AccessPolicy, plan_errors
+from faberflow.provider_errors import ProviderRequestError
 from faberflow.scheduler import select_wave, stranded_tasks
 from faberflow.state import (
     ArchitecturePlan,
@@ -139,6 +140,24 @@ def uncertain_pause(
             resume_node=node,
             operation=exc.operation,
             attempt=exc.attempt,
+        ),
+        "route": GATE_MERGE_CONFLICT,
+    }
+
+
+def provider_pause(
+    state: MasterState,
+    node: MasterAgentNode,
+    exc: ProviderRequestError,
+) -> dict[str, Any]:
+    """A rejection before any tool ran: the gate offers only a retry."""
+    return {
+        "merge_conflict": MergeConflict(
+            task_id=state.current_merge,
+            details=f"{exc}. The agent made no edits; retry runs it again.",
+        ),
+        "recovery": MasterRecovery(
+            kind=RecoveryKind.PROVIDER_REJECTED, resume_node=node
         ),
         "route": GATE_MERGE_CONFLICT,
     }
@@ -983,6 +1002,8 @@ def build_master_graph(
             )
         except operations.UncertainOperation as exc:
             return uncertain_pause(state, "reconciliation_agent", exc)
+        except ProviderRequestError as exc:
+            return provider_pause(state, "reconciliation_agent", exc)
         progress = {"agent_runs": state.agent_runs + 1}
         changed = git.changed_paths(wt)
         unexpected = policy.unexpected(changed)
@@ -1154,6 +1175,8 @@ def build_master_graph(
             )
         except operations.UncertainOperation as exc:
             return uncertain_pause(state, "technical_writer", exc)
+        except ProviderRequestError as exc:
+            return provider_pause(state, "technical_writer", exc)
         progress = {"agent_runs": state.agent_runs + 1}
         changed = git.changed_paths(wt)
         unexpected = policy.unexpected(changed)

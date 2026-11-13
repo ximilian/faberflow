@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from faberflow import git
 from faberflow.audit import Activity, AuditHook
+from faberflow.provider_errors import ProviderRequestError, http_failure
 
 JOURNAL_NAME = "faberflow-ops.json"
 
@@ -43,7 +44,7 @@ class UncertainOperation(RuntimeError):
 class Entry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    state: Literal["started", "completed", "retry_authorized"]
+    state: Literal["started", "completed", "retry_authorized", "failed"]
     attempt: int = Field(ge=1)
     result: dict[str, Any] | None = None
     error: str = ""
@@ -213,20 +214,35 @@ def run_once[T](
         summary = summarize(result)
     except Exception as exc:
         cause = f"{type(exc).__name__}: {exc}"
-        emit(
-            "operation_failed",
-            {
-                "operation": operation,
-                "attempt": started.attempt,
-                "error": cause,
-                "traceback": traceback.format_exc(),
-            },
+        fields: dict[str, Any] = {
+            "operation": operation,
+            "attempt": started.attempt,
+            "error": cause,
+            "traceback": traceback.format_exc(),
+        }
+        failure = http_failure(exc)
+        if failure is not None:
+            status, body = failure
+            fields["status_code"] = status
+            fields["error_body"] = body
+            if f"HTTP {status}" not in cause:
+                # The gate shows only this string; the status is what tells a
+                # rejected request from a timeout.
+                cause += f" [HTTP {status}: {body}]"
+                fields["error"] = cause
+        emit("operation_failed", fields)
+        # Rejected before any tool ran: nothing to inspect, so no uncertainty.
+        pre_effect = isinstance(exc, ProviderRequestError) and not exc.effects
+        state: Literal["started", "failed"] = (
+            "failed" if pre_effect else "started"
         )
         with contextlib.suppress(OSError, JournalError):
             _put(
-                worktree, operation, started.model_copy(update={"error": cause})
+                worktree,
+                operation,
+                started.model_copy(update={"state": state, "error": cause}),
             )
-        if read_only:
+        if read_only or pre_effect:
             raise
         raise UncertainOperation(operation, started.attempt, cause) from exc
     _put(

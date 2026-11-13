@@ -38,6 +38,7 @@ from faberflow.agents.budget import (
     ExecutionBudget,
 )
 from faberflow.audit import Activity, AuditHook, UsageTotals
+from faberflow.provider_errors import ProviderRequestError, http_failure
 from faberflow.sanitize import (
     DEFAULT_HISTORY_TOKENS,
     DEFAULT_WORKING_SET_TOKENS,
@@ -745,6 +746,17 @@ class ToolCallingAgent:
                         )
                         break
                     raise
+                except Exception as exc:
+                    failure = http_failure(exc)
+                    if failure is None:
+                        raise
+                    # No tool ran, so the worktree is unchanged.
+                    status, body = failure
+                    raise ProviderRequestError(
+                        status,
+                        body,
+                        effects=tracker.executed_tool_calls > 0,
+                    ) from exc
                 calls = reply.tool_calls if isinstance(reply, AIMessage) else []
                 meta = _reply_metadata(reply)
                 tracker.record_turn(

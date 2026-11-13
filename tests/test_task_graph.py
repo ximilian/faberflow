@@ -30,6 +30,7 @@ from faberflow.graph.task_recovery import (
 )
 from faberflow.paths import ProjectPaths, task_branch, task_thread_id
 from faberflow.persistence import open_checkpointer
+from faberflow.provider_errors import ProviderRequestError
 from faberflow.state import (
     AgentStopCause,
     CandidateReviewVerdict,
@@ -914,6 +915,36 @@ def test_interrupted_agent_requires_explicit_retry(
     worktree = Path(state.worktree_path)
     assert "return a + b" in (worktree / "calc/add.py").read_text()
     _assert_uncertain_green(graph, config, fake_suite)
+
+
+def test_provider_rejection_before_edits_offers_only_retry(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    original = fake_suite.phase_green
+    attempts: list[str] = []
+
+    def rejected_green(*args, **kwargs):
+        attempts.append("call")
+        if len(attempts) == 1:
+            raise ProviderRequestError(400, "bad request", effects=False)
+        return original(*args, **kwargs)
+
+    fake_suite.phase_green = rejected_green  # type: ignore[method-assign]
+    _run(graph, state, config)
+    recovery = _state_of(graph, config).recovery
+    assert recovery is not None
+    assert recovery.kind is RecoveryKind.PROVIDER_REJECTED
+    assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+
+    _decide(graph, config, "resume")
+    assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
+    assert len(attempts) == 1
+
+    _decide(graph, config, "retry")
+    assert _state_of(graph, config).status is TaskStatus.COMPLETED
+    assert len(attempts) == 2
 
 
 def test_lost_completion_record_pauses_instead_of_rerunning(
