@@ -768,6 +768,52 @@ def test_merge_branch_auto_resolves_conflicts_outside_owned_paths(
     assert registry.read_text(encoding="utf-8") == "DEP = 1\n"
 
 
+def test_merge_branch_aborts_instead_of_committing_a_mis_resolved_conflict(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If auto-resolution lands on content other than `branch`'s, abort.
+
+    Regression test: a prior bug let `checkout --theirs` resolution be
+    committed even when, for any reason (a bad git state, a hook, an
+    interrupted checkout), the staged content ended up not matching the
+    dependency branch's own blob -- silently regressing an unowned file back
+    to stale/stub content instead of genuinely taking `branch`'s side.
+    """
+    registry = git_repo / "calc/registry.py"
+    git.run_git(git_repo, "checkout", "-q", "-b", "dep")
+    registry.write_text("DEP = 1\n", encoding="utf-8")
+    git.run_git(git_repo, "commit", "-qam", "dep")
+    git.run_git(git_repo, "checkout", "-q", "main")
+    registry.write_text("MAIN = 1\n", encoding="utf-8")
+    git.run_git(git_repo, "commit", "-qam", "main")
+    head = git.run_git(git_repo, "rev-parse", "HEAD")
+
+    real_checkout_theirs_done = False
+
+    real_run_git = git.run_git
+
+    def fake_run_git(cwd: Path, *args: str, **kwargs: object) -> str:
+        nonlocal real_checkout_theirs_done
+        if args[:2] == ("checkout", "--theirs") and not real_checkout_theirs_done:
+            real_checkout_theirs_done = True
+            # Simulate a resolution that lands on neither side cleanly.
+            registry.write_text("WRONG = 1\n", encoding="utf-8")
+            return ""
+        return real_run_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(git, "run_git", fake_run_git)
+
+    with pytest.raises(git.GitError, match="did not match"):
+        git.merge_branch(
+            git_repo, "dep", "merge dep", owned_paths=["calc/other.py"]
+        )
+
+    monkeypatch.undo()
+    assert not git.merge_in_progress(git_repo)
+    assert git.run_git(git_repo, "rev-parse", "HEAD") == head
+    assert git.changed_paths(git_repo) == []
+
+
 def test_merge_branch_still_aborts_conflicts_inside_owned_paths(
     git_repo: Path,
 ) -> None:

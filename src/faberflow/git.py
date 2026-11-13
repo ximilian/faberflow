@@ -264,6 +264,14 @@ def merge_branch(
 
     When `owned_paths` is omitted (the default), any conflict aborts the
     merge before the error propagates, as before.
+
+    Before committing an auto-resolved conflict, every resolved path is
+    verified byte-for-byte against `branch`'s own blob. This guards against
+    a resolution that silently lands on the wrong side (for example `--ours`
+    being applied, or an interrupted/partial `checkout --theirs`), which
+    would otherwise commit `branch`'s dependency as a quiet regression back
+    to stale or stubbed content instead of the dependency's real, completed
+    work.
     """
     if is_ancestor(cwd, branch):
         return False
@@ -290,6 +298,21 @@ def merge_branch(
         for path in sorted(conflicted):
             run_git(cwd, "checkout", "--theirs", "--", path)
             run_git(cwd, "add", "--", path)
+        mismatched = [
+            path
+            for path in sorted(conflicted)
+            if run_git(cwd, "show", f":{path}", check=False)
+            != (file_at(cwd, branch, path) or "")
+        ]
+        if mismatched:
+            run_git(cwd, "merge", "--abort")
+            raise GitError(
+                ["merge", "--no-ff", branch],
+                1,
+                "Auto-resolution of unowned conflict(s) "
+                f"{', '.join(mismatched)} did not match {branch}'s content; "
+                "aborted instead of committing a silent regression.",
+            )
         run_git(
             cwd,
             *_NO_HOOKS,
