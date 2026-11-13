@@ -151,6 +151,36 @@ def test_dependencies_fall_back_to_the_reference_worktree(
         invoke_tool("read_file", cfg, filepath=".venv/../../secret.txt")
 
 
+def test_runtime_tool_config_defaults_dependency_root_for_task_worktrees(
+    project, fake_suite, tmp_path: Path
+) -> None:
+    """Task worktrees without `.venv` inherit the project root's `.venv`."""
+    from faberflow.config import FaberflowConfig
+    from faberflow.graph.runtime import Runtime
+    from faberflow.policy import AccessPolicy
+
+    runtime = Runtime(project, FaberflowConfig(), fake_suite)
+    root = runtime.paths.root
+    site = root / ".venv" / "lib" / "python3.14" / "site-packages" / "textual"
+    site.mkdir(parents=True)
+    (site / "app.py").write_text("class App:\n    _notifications = ()\n")
+    task_wt = tmp_path / "task-wt"
+    task_wt.mkdir()
+    policy = AccessPolicy.for_paths("phase_red", ("tests/test_ui.py",))
+
+    root_cfg = runtime.tool_config(root, policy)
+    assert root_cfg["configurable"]["dependency_root"] is None
+
+    task_cfg = runtime.tool_config(task_wt, policy)
+    assert task_cfg["configurable"]["dependency_root"] == str(root)
+    dep = ".venv/lib/python3.14/site-packages/textual/app.py"
+    out = invoke_tool(
+        "search_codebase", task_cfg, query="_notifications", path=dep
+    )
+    assert "2:    _notifications = ()" in out
+    assert "class App:" in invoke_tool("read_file", task_cfg, filepath=dep)
+
+
 @pytest.mark.usefixtures("runtime_secrets")
 def test_dependency_search_still_hides_runtime_paths(
     worktree: Path, tool_config_for

@@ -19,7 +19,12 @@ Hard rules (invalid plans are sent back to you):
   call—whether shared between tasks or belonging to a single task—MUST appear as a symbol of a
   module contract, in a module that some task owns. `PhaseRed` can only write `test_files` and runs
   against the pre-stubbed tree, so every new module in `mutates_modules` that does not yet exist in
-  the repository (and is not created by an earlier `depends_on` task) MUST have a module contract.
+  the repository (and is not created by an earlier `depends_on` task) MUST have a module contract,
+  and any new method or property added to an existing class (`Type.method`) MUST also be stubbed in
+  that module's contract so `PhaseRed` tests fail on assertions or `NotImplementedError` rather than
+  `AttributeError`. Conversely, if an existing test pins a package facade's `__all__`
+  (`__init__.py`), do not pre-stub new `exports` on that `__init__.py` in `contracts`; let the
+  facade task update both `__init__.py` and its public-API test after its dependencies complete.
 - Write exactly one contract per module. Faberflow builds the module from its fields; the
   language-specific meaning of each field is in the *Contract rules* section of your task:
   - `doc`: the module documentation, used only for new files.

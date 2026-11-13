@@ -549,6 +549,40 @@ def test_copilot_engine_enforces_investigation_limit_and_defect_stop(
     assert defect_outcomes[0].result_type == "success"
     assert defect_outcomes[1].result_type == "failure"
 
+    # Reaching the investigation cap still allows a mutating tool call to
+    # complete the task and reset the streak.
+    write_outcomes: list[Any] = []
+
+    async def write_script(session: FakeSession, _turn: int) -> Any:
+        write_outcomes.append(
+            await session.call("read_file", filepath="missing.py")
+        )
+        write_outcomes.append(
+            await session.call("read_file", filepath="main.py")
+        )
+        write_outcomes.append(
+            await session.call("inspect_ast_exports", filepath="main.py")
+        )
+        write_outcomes.append(
+            await session.call(
+                "write_whole_file", filepath="main.py", content="x = 2\n"
+            )
+        )
+        return _reply("updated")
+
+    engine3, _ = _engine(write_script)
+    run3 = engine3.run(
+        spec, "go", tool_config_for(tmp_path, writable=("main.py",))
+    )
+    assert run3.outcome is RunOutcome.COMPLETED
+    assert run3.stop_cause is AgentStopCause.COMPLETED
+    assert run3.files_edited == ["main.py"]
+    assert write_outcomes[0].result_type == "failure"
+    assert "Investigative tools are now disabled" in (
+        write_outcomes[2].text_result_for_llm
+    )
+    assert write_outcomes[3].result_type == "success"
+
 
 def test_copilot_engine_planning_budget_warns_to_answer(
     tmp_path: Path, tool_config_for

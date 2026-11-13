@@ -173,7 +173,9 @@ def regression_since(
 
 
 def baseline_diagnostics(
-    baseline: SuiteBaseline, new_failures: list[str]
+    baseline: SuiteBaseline,
+    new_failures: list[str],
+    touched: list[str] | tuple[str, ...] = (),
 ) -> str:
     """Explain a setup regression in the terms a planner can act on."""
     lines = [
@@ -183,6 +185,10 @@ def baseline_diagnostics(
         "",
         f"Base commit {baseline.commit[:12]} outcome: {baseline.outcome}.",
     ]
+    if touched:
+        lines.append(
+            "Stubbed contract modules: " + ", ".join(f"`{m}`" for m in touched)
+        )
     if baseline.failing:
         lines.append(
             "Already failing before the stubs (not counted): "
@@ -193,9 +199,14 @@ def baseline_diagnostics(
         + ", ".join(f"`{t}`" for t in new_failures)
     )
     lines.append(
-        "If a contract extends a module's public API, the task that owns that "
-        "module must also own the test asserting it, and that task must merge "
-        "before any other change to the module."
+        "Remove or adjust only the contract on the module that the failing "
+        "tests pin (for example, drop a package facade `__init__.py` contract "
+        "when an existing public-API test pins its `__all__`, and let the "
+        "facade task update both `__init__.py` and that test). Keep contracts "
+        "on other existing modules whose new methods, properties or types "
+        "`PhaseRed` tests will call. If a contract extends a module's public "
+        "API, the task that owns that module must also own the test asserting "
+        "it, and that task must merge before any other change to the module."
     )
     return "\n".join(lines)
 
@@ -578,7 +589,7 @@ def build_master_graph(
                 # reuses this branch and must not find stray edits.
                 git.restore_paths(wt, git.changed_paths(wt))
                 attempts = state.setup_attempts + 1
-                diag = baseline_diagnostics(baseline, new_failures)
+                diag = baseline_diagnostics(baseline, new_failures, touched)
                 update: dict[str, Any] = {
                     "setup_baseline": baseline,
                     "plan_diagnostics": diag,

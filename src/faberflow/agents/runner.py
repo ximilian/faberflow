@@ -31,6 +31,7 @@ from pydantic import BaseModel, ValidationError
 from faberflow.agents.budget import (
     DEADLINE_NOTE,
     DEFECT_REPORTED_NOTE,
+    INVESTIGATIVE_TOOLS,
     OUTPUT_TRUNCATED_NOTE,
     TOOL_LIMIT_NOTE,
     BudgetTracker,
@@ -836,8 +837,23 @@ class ToolCallingAgent:
                             },
                         )
                         break
+                    if tracker.check_investigation_limit():
+                        outcome = RunOutcome.EXHAUSTED
+                        note = tracker.stop_note
+                        self.audit(
+                            "investigation_limit",
+                            {
+                                "calls": tracker.investigation_streak,
+                                "limit": self.budget.max_investigation_calls,
+                            },
+                        )
+                        break
                     messages.append(reply)
                     break
+                write_only_turn = (
+                    not self.budget.planning
+                    and tracker.investigation_exhausted()
+                )
                 seen_in_turn: set[tuple[str, str]] = set()
                 executed_in_turn = 0
                 # Calls answered with "you already have this" instead of being
@@ -860,7 +876,46 @@ class ToolCallingAgent:
                         if full_read
                         else None
                     )
-                    if key in seen_in_turn:
+                    if (
+                        not self.budget.planning
+                        and tracker.investigation_exhausted()
+                        and call["name"] in INVESTIGATIVE_TOOLS
+                    ):
+                        limit = self.budget.max_investigation_calls
+                        if write_only_turn:
+                            tracker.check_investigation_limit()
+                            outcome = RunOutcome.EXHAUSTED
+                            note = tracker.stop_note
+                            self.audit(
+                                "investigation_limit",
+                                {
+                                    "calls": tracker.investigation_streak,
+                                    "limit": limit,
+                                },
+                            )
+                            kept_calls.append(call)
+                            result = _synthetic_tool_message(
+                                call,
+                                f"ERROR: investigation call limit ({limit}) "
+                                "reached without a content-changing edit; "
+                                "investigative tools are disabled",
+                                is_error=True,
+                            )
+                            turn_results.append(result)
+                            tool_errors.append(str(result.content))
+                            stop_loop = True
+                            break
+                        kept_calls.append(call)
+                        result = _synthetic_tool_message(
+                            call,
+                            f"[Investigation call limit ({limit}) reached in "
+                            "this turn; investigative tools are now disabled. "
+                            "Use the outputs above and make the required edit "
+                            "in the next turn.]",
+                            is_error=False,
+                        )
+                        turn_results.append(result)
+                    elif key in seen_in_turn:
                         suppressed_in_turn += 1
                         tracker.record_suppressed()
                         kept_calls.append(call)
@@ -978,7 +1033,9 @@ class ToolCallingAgent:
                             note = DEFECT_REPORTED_NOTE
                             stop_loop = True
                             break
-                        if tracker.check_investigation_limit():
+                        if (
+                            self.budget.planning or write_only_turn
+                        ) and tracker.check_investigation_limit():
                             outcome = RunOutcome.EXHAUSTED
                             note = tracker.stop_note
                             self.audit(
@@ -1044,7 +1101,22 @@ class ToolCallingAgent:
                         {"turns": stalled_turns, "limit": MAX_STALLED_TURNS},
                     )
                     break
-                if tracker.should_warn_investigation():
+                if (
+                    not self.budget.planning
+                    and tracker.investigation_exhausted()
+                ):
+                    limit = self.budget.max_investigation_calls
+                    messages.append(
+                        HumanMessage(
+                            "You have reached the investigation call limit "
+                            f"({limit}/{limit}) without a content-changing "
+                            "edit. Investigative tools (read_file, "
+                            "search_codebase, inspect_ast_exports) are now "
+                            "disabled. Call a mutating tool to edit an owned "
+                            "file or call `report_test_defect` now."
+                        )
+                    )
+                elif tracker.should_warn_investigation():
                     limit = self.budget.max_investigation_calls
                     messages.append(
                         HumanMessage(
@@ -1064,10 +1136,20 @@ class ToolCallingAgent:
                     )
             else:
                 outcome = RunOutcome.EXHAUSTED
-                tracker.mark_stopped(
-                    AgentStopCause.MAX_ITERATIONS, TOOL_LIMIT_NOTE
-                )
-                self.audit("max_iterations", {"limit": self.max_iterations})
+                if tracker.check_investigation_limit():
+                    note = tracker.stop_note
+                    self.audit(
+                        "investigation_limit",
+                        {
+                            "calls": tracker.investigation_streak,
+                            "limit": self.budget.max_investigation_calls,
+                        },
+                    )
+                else:
+                    tracker.mark_stopped(
+                        AgentStopCause.MAX_ITERATIONS, TOOL_LIMIT_NOTE
+                    )
+                    self.audit("max_iterations", {"limit": self.max_iterations})
 
         output: T | None = None
         if output_schema is not None:

@@ -631,6 +631,11 @@ def test_setup_runs_the_suite_before_committing_a_stub(
     assert paused.setup_baseline is not None
     assert paused.setup_baseline.outcome is TestOutcome.PASSED
     assert "test_registry_api.py" in paused.plan_diagnostics
+    assert (
+        "Stubbed contract modules: `calc/add.py`, `calc/registry.py`"
+        in paused.plan_diagnostics
+    )
+    assert "Keep contracts on other existing modules" in paused.plan_diagnostics
     assert "Already failing before the stubs" not in paused.plan_diagnostics
     # The first plan is cold; each re-plan revises the plan that was refused.
     assert fake_suite.previous_plans[0] is None

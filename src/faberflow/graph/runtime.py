@@ -113,15 +113,19 @@ class Runtime:
         policy: AccessPolicy,
         dependency_root: Path | str | None = None,
     ) -> RunnableConfig:
+        shared = dependency_root
+        if (
+            shared is None
+            and Path(worktree).resolve() != self.paths.root.resolve()
+        ):
+            shared = self.paths.root
         return {
             "configurable": {
                 WORKTREE_KEY: str(worktree),
                 LANGUAGE_KEY: self.config.language.name,
                 FORMATTER_KEY: self.config.language.formatter,
                 POLICY_KEY: policy,
-                DEPENDENCY_ROOT_KEY: (
-                    str(dependency_root) if dependency_root else None
-                ),
+                DEPENDENCY_ROOT_KEY: str(shared) if shared else None,
             }
         }
 

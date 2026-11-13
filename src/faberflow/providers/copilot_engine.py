@@ -25,6 +25,7 @@ from pydantic import BaseModel, SecretStr
 from faberflow.agents.budget import (
     DEADLINE_NOTE,
     DEFECT_REPORTED_NOTE,
+    INVESTIGATIVE_TOOLS,
     TOOL_LIMIT_NOTE,
     BudgetTracker,
     ExecutionBudget,
@@ -173,14 +174,37 @@ class _ToolGate:
         self._active = 0
         self._closed = False
         self._halted_reason: str = ""
+        self._write_only_reason: str = ""
         self.exhausted = False
         self._cond = threading.Condition()
 
-    def enter(self) -> None:
+    def _halt_investigation(self) -> None:
+        self.tracker.check_investigation_limit()
+        self.exhausted = True
+        self._halted_reason = (
+            "planning investigation limit reached; return the complete plan now"
+            if self.tracker.budget.planning
+            else (
+                "investigation limit reached without a "
+                "content-changing edit; give your final answer now"
+            )
+        )
+        self._audit(
+            "investigation_limit",
+            {
+                "calls": self.tracker.investigation_streak,
+                "limit": self.tracker.budget.max_investigation_calls,
+            },
+        )
+
+    def enter(self, name: str = "") -> None:
         with self._cond:
             if self._closed:
                 raise _GateRefused("this agent run has ended")
             if self._halted_reason:
+                raise _GateRefused(self._halted_reason)
+            if self._write_only_reason and name in INVESTIGATIVE_TOOLS:
+                self._halt_investigation()
                 raise _GateRefused(self._halted_reason)
             if self.tracker.check_deadline():
                 self.exhausted = True
@@ -235,30 +259,28 @@ class _ToolGate:
                 mutated=mutated,
                 reported_defect=is_defect,
             )
+            if mutated and not is_error:
+                self._write_only_reason = ""
             if is_defect:
                 self._halted_reason = (
                     "test defect reported; give your final answer now"
                 )
                 return ""
-            if self.tracker.check_investigation_limit():
-                self.exhausted = True
-                self._halted_reason = (
-                    "planning investigation limit reached; "
-                    "return the complete plan now"
-                    if self.tracker.budget.planning
-                    else (
-                        "investigation limit reached without a "
-                        "content-changing edit; give your final answer now"
-                    )
+            if self.tracker.investigation_exhausted():
+                if self.tracker.budget.planning or self._write_only_reason:
+                    self._halt_investigation()
+                    return f"\n\n[NOTICE: {self.tracker.stop_note}]"
+                self._write_only_reason = (
+                    "investigation limit reached without a "
+                    "content-changing edit; give your final answer now"
                 )
-                self._audit(
-                    "investigation_limit",
-                    {
-                        "calls": self.tracker.investigation_streak,
-                        "limit": self.tracker.budget.max_investigation_calls,
-                    },
+                limit = self.tracker.budget.max_investigation_calls
+                return (
+                    f"\n\n[NOTICE: {self.tracker.investigation_streak}/{limit} "
+                    "investigative calls reached without a content-changing "
+                    "edit. Investigative tools are now disabled; make the "
+                    "required edit, call report_test_defect, or finish.]"
                 )
-                return f"\n\n[NOTICE: {self.tracker.stop_note}]"
             if self.tracker.should_warn_investigation():
                 if self.tracker.budget.planning:
                     return (
@@ -282,6 +304,11 @@ class _ToolGate:
         with self._cond:
             self._closed = True
             self._cond.wait_for(lambda: self._active == 0)
+            if (
+                not self._halted_reason
+                and self.tracker.investigation_exhausted()
+            ):
+                self._halt_investigation()
 
 
 class _Transcript:
@@ -606,7 +633,7 @@ class CopilotEngine:
                 type="tool_call",
             )
             try:
-                gate.enter()
+                gate.enter(tool.name)
             except _GateRefused as exc:
                 return ToolResult(
                     text_result_for_llm=f"ERROR: {exc}",

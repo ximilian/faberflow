@@ -213,9 +213,20 @@ class BudgetTracker:
             return
 
         if self.budget.require_mutation_progress:
+            if name in INVESTIGATIVE_TOOLS and is_error:
+                # A failed read/search (e.g. a guessed path that does not
+                # exist) returned no content; total tool calls still cap the
+                # run, so do not burn the investigation budget on it.
+                return
             # Investigative calls and failed/no-op writes do not constitute
             # mutation progress, so they advance the streak toward the ceiling.
             self.investigation_streak += 1
+
+    def investigation_exhausted(self) -> bool:
+        if not self.budget.require_mutation_progress:
+            return False
+        limit = self.budget.max_investigation_calls
+        return limit is not None and self.investigation_streak >= limit
 
     def should_warn_investigation(self) -> bool:
         if (
@@ -224,10 +235,7 @@ class BudgetTracker:
             or self.budget.investigation_warn_at is None
         ):
             return False
-        if (
-            self.budget.max_investigation_calls is not None
-            and self.investigation_streak >= self.budget.max_investigation_calls
-        ):
+        if self.investigation_exhausted():
             return False
         if self.investigation_streak >= self.budget.investigation_warn_at:
             self.warned_investigation = True
@@ -244,10 +252,7 @@ class BudgetTracker:
         )
 
     def check_investigation_limit(self) -> bool:
-        if not self.budget.require_mutation_progress:
-            return False
-        limit = self.budget.max_investigation_calls
-        if limit is not None and self.investigation_streak >= limit:
+        if self.investigation_exhausted():
             self.mark_stopped(
                 AgentStopCause.INVESTIGATION_LIMIT,
                 PLANNING_INVESTIGATION_NOTE

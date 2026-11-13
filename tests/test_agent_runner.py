@@ -522,6 +522,112 @@ def test_investigation_limit_warns_then_stops_and_noop_write_does_not_reset(
     ]
 
 
+def test_investigation_limit_ignores_failed_reads_and_grants_write_only_turn(
+    tmp_path: Path, tool_config_for
+) -> None:
+    """Failed investigative calls do not count, and hitting the cap still
+    allows one write-only turn to call `write_whole_file`.
+    """
+    (tmp_path / "owned.py").write_text("X = 1\n")
+    budget = ExecutionBudget.for_coding(
+        max_iterations=10,
+        max_tool_calls=20,
+        max_investigation_calls=2,
+        investigation_warn_at=1,
+        max_active_seconds=300.0,
+    )
+    model = ScriptedChatModel(
+        responses=[
+            # Failed search on a missing `.venv` path does not advance streak.
+            _call(
+                "search_codebase",
+                "s_missing",
+                query="notify",
+                path=".venv/lib/python3.14/site-packages/textual/app.py",
+            ),
+            _call(
+                "read_file", "r1", filepath="owned.py", start_line=1, end_line=1
+            ),
+            # Second successful read reaches 2/2; excess read in the same turn
+            # is skipped without aborting before the write-only turn.
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "inspect_ast_exports",
+                        "args": {"filepath": "owned.py"},
+                        "id": "r2",
+                    },
+                    {
+                        "name": "search_codebase",
+                        "args": {"query": "X"},
+                        "id": "s_excess",
+                    },
+                ],
+            ),
+            # Write-only turn: mutating tool succeeds and resets the streak.
+            _call(
+                "write_whole_file",
+                "w1",
+                filepath="tests/test_owned.py",
+                content="def test_x() -> None:\n    assert False\n",
+            ),
+            AIMessage(content="wrote tests"),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    events: list[tuple[str, dict]] = []
+    run = ToolCallingAgent(
+        model,
+        name="phase_red",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_RED),
+        max_iterations=10,
+        budget=budget,
+        audit=lambda e, f: events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path, writable=("tests/test_owned.py",)))
+
+    assert run.outcome is RunOutcome.COMPLETED
+    assert run.stop_cause is AgentStopCause.COMPLETED
+    assert run.files_edited == ["tests/test_owned.py"]
+    assert run.execution.effective_writes == 1
+    assert "Investigative tools" in model.seen[3][-1].content
+    assert not [e for e, _ in events if e == "investigation_limit"]
+
+    # Calling another investigative tool on the write-only turn terminates
+    # immediately with AgentStopCause.INVESTIGATION_LIMIT.
+    model_refused = ScriptedChatModel(
+        responses=[
+            _call(
+                "read_file", "r1", filepath="owned.py", start_line=1, end_line=1
+            ),
+            _call("inspect_ast_exports", "r2", filepath="owned.py"),
+            _call("search_codebase", "s_blocked", query="X"),
+            AIMessage(content="should not be reached"),
+        ],
+        structured=RuntimeError("no structured call expected"),
+    )
+    refused_events: list[tuple[str, dict]] = []
+    refused = ToolCallingAgent(
+        model_refused,
+        name="phase_red",
+        system_prompt="s",
+        tools=tools_for(Role.PHASE_RED),
+        max_iterations=10,
+        budget=budget,
+        audit=lambda e, f: refused_events.append((e, f)),
+    ).run("go", tool_config_for(tmp_path, writable=("tests/test_owned.py",)))
+
+    assert refused.outcome is RunOutcome.EXHAUSTED
+    assert refused.stop_cause is AgentStopCause.INVESTIGATION_LIMIT
+    assert any(
+        "investigative tools are disabled" in e for e in refused.tool_errors
+    )
+    assert [e for e, _ in refused_events if e == "investigation_limit"] == [
+        "investigation_limit"
+    ]
+
+
 def test_report_test_defect_is_terminal_in_runner(
     tmp_path: Path, tool_config_for
 ) -> None:
