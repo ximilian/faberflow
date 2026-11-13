@@ -6,7 +6,7 @@ import hashlib
 import os
 import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -239,13 +239,35 @@ def is_ancestor(cwd: Path, ancestor: str, descendant: str = "HEAD") -> bool:
     return proc.returncode == 0
 
 
-def merge_branch(cwd: Path, branch: str, message: str) -> bool:
+def conflicted_paths(cwd: Path) -> set[str]:
+    """Paths with unresolved merge conflicts in the working tree."""
+    out = run_git(cwd, "diff", "--name-only", "--diff-filter=U")
+    return {line for line in out.splitlines() if line}
+
+
+def merge_branch(
+    cwd: Path,
+    branch: str,
+    message: str,
+    *,
+    owned_paths: Iterable[str] | None = None,
+) -> bool:
     """Merge `branch` with a merge commit unless HEAD already contains it.
 
-    A failed merge is aborted before the error propagates.
+    When `owned_paths` is given, a conflict confined entirely to paths
+    outside it is resolved by taking `branch`'s side: the merging task does
+    not own those files, so its own side can only be stale or placeholder
+    content (for example a pre-stub left over from an earlier, superseded
+    setup commit) while `branch` is the authoritative source for them. A
+    conflict that touches any `owned_paths` entry is a genuine collision and
+    is left for a human: the merge is aborted before the error propagates.
+
+    When `owned_paths` is omitted (the default), any conflict aborts the
+    merge before the error propagates, as before.
     """
     if is_ancestor(cwd, branch):
         return False
+    owned = None if owned_paths is None else set(owned_paths)
     try:
         run_git(
             cwd,
@@ -259,9 +281,22 @@ def merge_branch(cwd: Path, branch: str, message: str) -> bool:
             env=_identity_env(cwd),
         )
     except GitError:
-        if merge_in_progress(cwd):
+        if not merge_in_progress(cwd):
+            raise
+        conflicted = conflicted_paths(cwd)
+        if owned is None or not conflicted or conflicted & owned:
             run_git(cwd, "merge", "--abort")
-        raise
+            raise
+        for path in sorted(conflicted):
+            run_git(cwd, "checkout", "--theirs", "--", path)
+            run_git(cwd, "add", "--", path)
+        run_git(
+            cwd,
+            *_NO_HOOKS,
+            "commit",
+            "--no-edit",
+            env=_identity_env(cwd),
+        )
     return True
 
 

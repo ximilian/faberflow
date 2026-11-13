@@ -319,6 +319,7 @@ def build_task_graph(
                     worktree,
                     merging,
                     f"merge({merging}): dependency of {state.task.task_id}",
+                    owned_paths=state.task.mutates_modules,
                 )
         except git.GitError as exc:
             # merge_branch aborted, so the user has to redo the merge.

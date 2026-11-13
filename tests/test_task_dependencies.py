@@ -746,6 +746,51 @@ def test_merge_branch_aborts_a_conflicting_merge(git_repo: Path) -> None:
     assert git.changed_paths(git_repo) == []
 
 
+def test_merge_branch_auto_resolves_conflicts_outside_owned_paths(
+    git_repo: Path,
+) -> None:
+    """A conflict in a file the merging task does not own takes `branch`."""
+    registry = git_repo / "calc/registry.py"
+    git.run_git(git_repo, "checkout", "-q", "-b", "dep")
+    registry.write_text("DEP = 1\n", encoding="utf-8")
+    git.run_git(git_repo, "commit", "-qam", "dep")
+    git.run_git(git_repo, "checkout", "-q", "main")
+    registry.write_text("MAIN = 1\n", encoding="utf-8")
+    git.run_git(git_repo, "commit", "-qam", "main")
+
+    merged = git.merge_branch(
+        git_repo, "dep", "merge dep", owned_paths=["calc/other.py"]
+    )
+
+    assert merged is True
+    assert not git.merge_in_progress(git_repo)
+    assert git.changed_paths(git_repo) == []
+    assert registry.read_text(encoding="utf-8") == "DEP = 1\n"
+
+
+def test_merge_branch_still_aborts_conflicts_inside_owned_paths(
+    git_repo: Path,
+) -> None:
+    """A conflict in a file the merging task owns is still left for a human."""
+    registry = git_repo / "calc/registry.py"
+    git.run_git(git_repo, "checkout", "-q", "-b", "dep")
+    registry.write_text("DEP = 1\n", encoding="utf-8")
+    git.run_git(git_repo, "commit", "-qam", "dep")
+    git.run_git(git_repo, "checkout", "-q", "main")
+    registry.write_text("MAIN = 1\n", encoding="utf-8")
+    git.run_git(git_repo, "commit", "-qam", "main")
+    head = git.run_git(git_repo, "rev-parse", "HEAD")
+
+    with pytest.raises(git.GitError):
+        git.merge_branch(
+            git_repo, "dep", "merge dep", owned_paths=["calc/registry.py"]
+        )
+
+    assert not git.merge_in_progress(git_repo)
+    assert git.run_git(git_repo, "rev-parse", "HEAD") == head
+    assert git.changed_paths(git_repo) == []
+
+
 # --------------------------------------------------- environment failures
 
 
