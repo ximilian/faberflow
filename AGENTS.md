@@ -68,7 +68,8 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Never write to the base branch: stubs go on the session setup branch after approval.
 - Agent runs and phase commits go through `operations.py` / operation trailers so a replayed node
   reuses completed operations. Interrupted mutating agents require explicit retry authorization;
-  provider-side effects are not exactly-once.
+  provider-side effects are not exactly-once. A provider rejection before any tool ran is journaled
+  `failed` and offers retry only, with no authorization needed.
 - Infrastructure failures pause the exact verification step without consuming coding retries.
   Failing refactors return to the verified green commit; `NO_TESTS` never counts as success.
 - Escalate ambiguous structural merges to a human gate rather than guessing.

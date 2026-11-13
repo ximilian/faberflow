@@ -212,6 +212,8 @@ class AgentSuite(Protocol):
     ) -> AgentRun[CandidateReviewVerdict]: ...
 
 
+# Keeps the final structured call alive after the tool loop spent its budget.
+REVIEW_STRUCTURED_MIN_SECONDS = 90.0
 _CODING_AGENTS = frozenset(
     {
         AgentName.PHASE_RED,
@@ -251,6 +253,7 @@ class LLMAgentSuite:
                 ),
                 max_tool_calls=self.recovery.review_max_tool_calls,
                 max_active_seconds=self.recovery.review_max_active_seconds,
+                structured_min_seconds=REVIEW_STRUCTURED_MIN_SECONDS,
             )
         if agent is AgentName.TEST_REPAIR:
             warn_at = max(1, min(6, self.recovery.repair_max_tool_calls - 2))

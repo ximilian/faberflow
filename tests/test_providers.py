@@ -78,6 +78,38 @@ def test_openrouter_without_options_sends_no_routing(
     assert engine.llm.extra_body == {"usage": {"include": True}}  # type: ignore[attr-defined]
 
 
+def test_openrouter_passes_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    config = LLMConfig.model_validate(
+        {
+            "default": {"provider": "openrouter", "model": "a/b"},
+            "agents": {"phase_green": {"reasoning_effort": "low"}},
+        }
+    )
+    with EngineRegistry(config) as registry:
+        engine = registry.for_agent(AgentName.PHASE_GREEN)
+    assert isinstance(engine, LangChainEngine)
+    assert engine.llm.extra_body == {  # type: ignore[attr-defined]
+        "usage": {"include": True},
+        "reasoning": {"effort": "low"},
+    }
+
+
+def test_reasoning_effort_is_rejected_by_other_providers() -> None:
+    with pytest.raises(ValueError, match="does not support reasoning_effort"):
+        LLMConfig.model_validate(
+            {
+                "default": {
+                    "provider": "openai",
+                    "model": "gpt-4.1",
+                    "reasoning_effort": "low",
+                }
+            }
+        )
+
+
 # ------------------------------------------------------------- Copilot
 
 

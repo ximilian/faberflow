@@ -1274,7 +1274,8 @@ class ToolCallingAgent:
         last_usage: dict[str, Any] | None = None
         truncated = False
         for attempt in range(STRUCTURED_OUTPUT_ATTEMPTS):
-            if tracker is not None and tracker.check_deadline():
+            floor = self.budget.structured_min_seconds
+            if tracker is not None and tracker.check_deadline(floor=floor):
                 raise LLMDeadlineError(
                     "agent run exceeded its "
                     f"{self.budget.max_active_seconds:g}s deadline"
@@ -1304,7 +1305,7 @@ class ToolCallingAgent:
             last_usage = None
             finish_reason: str | None = None
             call_deadline = (
-                tracker.clamp_deadline(self.deadline_seconds)
+                tracker.clamp_deadline(self.deadline_seconds, floor=floor)
                 if tracker is not None
                 else self.deadline_seconds
             )

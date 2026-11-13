@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from faberflow.providers.openai_compatible import OpenAICompatibleProvider
+
+if TYPE_CHECKING:
+    from faberflow.config import ModelChoice
 
 BASE_URL = "https://openrouter.ai/api/v1"
 _HEADERS = {"X-OpenRouter-Title": "Faberflow"}
@@ -39,6 +42,9 @@ class OpenRouterProvider(OpenAICompatibleProvider):
     name: ClassVar[str] = "openrouter"
     credential_env: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
     options_model: ClassVar[type[BaseModel]] = OpenRouterOptions
+    supported_params: ClassVar[frozenset[str]] = (
+        OpenAICompatibleProvider.supported_params | {"reasoning_effort"}
+    )
 
     def _options(self) -> OpenRouterOptions:
         assert isinstance(self.options, OpenRouterOptions)
@@ -50,11 +56,15 @@ class OpenRouterProvider(OpenAICompatibleProvider):
     def headers(self) -> dict[str, str]:
         return _HEADERS
 
-    def extra_body(self) -> dict[str, Any] | None:
+    def extra_body(
+        self, choice: ModelChoice | None = None
+    ) -> dict[str, Any] | None:
         body: dict[str, Any] = {"usage": {"include": True}}
         routing = self._options().routing()
         if routing:
             body["provider"] = routing
+        if choice is not None and choice.reasoning_effort is not None:
+            body["reasoning"] = {"effort": choice.reasoning_effort}
         return body
 
     def structured_method(self) -> str:

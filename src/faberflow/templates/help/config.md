@@ -17,6 +17,7 @@ llm:
     temperature: 0.0                 # omit for the provider default (not supported by copilot)
     seed: 7                          # omit for the provider default (not supported by copilot)
     max_tokens: null                 # optional output token cap per call (not supported by copilot)
+    # per-agent overrides also accept reasoning_effort (openrouter only), e.g. phase_green: {reasoning_effort: low}
   agents: {}                         # per-agent overrides, see `faberflow help providers`
   options: {}                        # non-secret per-provider options, see `faberflow help providers`
   show_usage: true                   # show LLM token and cost totals in live progress, gates and status

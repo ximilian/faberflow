@@ -120,6 +120,9 @@ class RecoveryConfig(_Strict):
     repair_max_turns: int = Field(default=12, ge=1, le=50)
 
 
+ReasoningEffort = Literal["minimal", "low", "medium", "high"]
+
+
 class ModelChoice(BaseModel):
     """Provider and model for one agent; the model name is provider-native."""
 
@@ -131,11 +134,12 @@ class ModelChoice(BaseModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     seed: int | None = None
     max_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: ReasoningEffort | None = None
 
     @model_validator(mode="after")
     def _params_supported(self) -> ModelChoice:
         supported = provider_class(self.provider).supported_params
-        for param in ("temperature", "seed", "max_tokens"):
+        for param in ("temperature", "seed", "max_tokens", "reasoning_effort"):
             if getattr(self, param) is not None and param not in supported:
                 raise ValueError(
                     f"provider {self.provider!r} does not support {param}"
@@ -149,6 +153,7 @@ class AgentOverride(_Strict):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     seed: int | None = None
     max_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: ReasoningEffort | None = None
 
 
 def _default_choice() -> ModelChoice:

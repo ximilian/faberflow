@@ -52,6 +52,7 @@ from faberflow.harness import (
     run_guarded,
 )
 from faberflow.policy import AccessPolicy
+from faberflow.provider_errors import ProviderRequestError
 from faberflow.state import (
     AgentExecutionSummary,
     AgentStopCause,
@@ -402,6 +403,12 @@ def build_task_graph(
                 attempt=exc.attempt,
             )
             return {"recovery": recovery, **_blocked(str(exc))}
+        except ProviderRequestError as exc:
+            recovery = TaskRecovery(
+                kind=RecoveryKind.PROVIDER_REJECTED, resume_node=node
+            )
+            reason = f"{exc}. The agent made no edits; retry runs it again."
+            return {"recovery": recovery, **_blocked(reason)}
         defect = done.get("test_defect")
         raw_exec = done.get("execution")
         raw_cause = done.get("stop_cause")
@@ -848,6 +855,15 @@ def build_task_graph(
                     "feedback": guidance,
                     "route": recovery.resume_node,
                 }
+            if recovery.kind is RecoveryKind.PROVIDER_REJECTED:
+                # Nothing was edited, so only a fresh agent call can help.
+                if decision.action != "retry":
+                    return stay
+                return {
+                    **cleared,
+                    "feedback": guidance,
+                    "route": recovery.resume_node,
+                }
             if decision.action == "resume":
                 # Re-verify the same candidate; retry budgets are untouched.
                 return {**cleared, "route": recovery.resume_node}
@@ -1287,6 +1303,12 @@ def build_task_graph(
                 attempt=exc.attempt,
             )
             return {"recovery": recovery, **_blocked(str(exc))}
+        except ProviderRequestError as exc:
+            recovery = TaskRecovery(
+                kind=RecoveryKind.PROVIDER_REJECTED, resume_node="repair_tests"
+            )
+            reason = f"{exc}. The agent made no edits; retry runs it again."
+            return {"recovery": recovery, **_blocked(reason)}
         raw_exec = done.get("execution")
         exec_summary = (
             AgentExecutionSummary.model_validate(raw_exec) if raw_exec else None

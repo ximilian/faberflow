@@ -21,7 +21,7 @@ the provider exactly as written (there are no aliases).
 | Provider | Credential (environment, first one set wins) | `temperature` / `seed` / `max_tokens` | `llm.options.<provider>` |
 | --- | --- | --- | --- |
 | `openai` | `OPENAI_API_KEY` | yes | `base_url` (any OpenAI-compatible endpoint) |
-| `openrouter` | `OPENROUTER_API_KEY` | yes | `require_parameters`, `data_collection` (`allow`/`deny`), `zdr`, `structured_method` |
+| `openrouter` | `OPENROUTER_API_KEY` | yes | `require_parameters`, `data_collection` (`allow`/`deny`), `zdr`, `structured_method`; per-agent `reasoning_effort` |
 | `copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` | no | none |
 
 ## Rules
@@ -40,6 +40,11 @@ tool calling (`structured_method: function_calling`) because it is routable on m
 combine it with `seed` only for models that accept it. OpenRouter requests include usage accounting
 (`usage: {include: true}`), reporting exact per-call USD cost and token counts when `llm.show_usage`
 is enabled.
+
+`reasoning_effort` (`minimal`, `low`, `medium`, `high`) is set per agent, for example
+`agents: {phase_green: {reasoning_effort: low}}`. It is sent as `reasoning: {effort: ...}`; other
+providers reject it when the config loads. Reasoning tokens count against `max_tokens`, so a low
+effort setting helps when the output is truncated.
 
 ## Copilot
 

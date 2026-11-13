@@ -20,6 +20,7 @@ from faberflow.agents import (
     StructuredOutputError,
     ToolCallingAgent,
 )
+from faberflow.agents.budget import BudgetTracker
 from faberflow.agents.runner import (
     DEGENERATE_TOOL_CALLS_PER_TURN,
     MAX_STALLED_TURNS,
@@ -1202,6 +1203,21 @@ def test_answers_without_matching_json_fall_back_to_structured_call(
     agent, model = _agent_with_answer(answer, structured=Plan(overview="s"))
     run = agent.run("plan", tool_config_for(tmp_path), Plan)
     assert run.output == Plan(overview="s") and len(model.seen) == 2
+
+
+def test_structured_floor_keeps_final_call_alive_after_budget_is_spent() -> (
+    None
+):
+    now = [0.0]
+    budget = ExecutionBudget.for_readonly(
+        max_active_seconds=10.0, structured_min_seconds=90.0
+    )
+    tracker = BudgetTracker(budget, clock=lambda: now[0])
+    now[0] = 100.0
+    assert tracker.check_deadline()
+    assert tracker.clamp_deadline(900.0) == 0.0
+    assert not tracker.check_deadline(floor=90.0)
+    assert tracker.clamp_deadline(900.0, floor=90.0) == 90.0
 
 
 def test_hanging_model_call_hits_the_deadline() -> None:

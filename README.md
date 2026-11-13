@@ -105,6 +105,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | The test run changed the repository it was verifying | re-runs the same verification once the tree is restored | runs the phase's agent again |
 | Dependency branches cannot merge | merge the dependency branch in the task worktree, resolve and commit it, then re-runs setup | refused: dependency setup never calls an agent |
 | An agent run started but never completed | refused | authorizes one new attempt on the current worktree |
+| Provider rejected the request before any tool ran (HTTP 4xx) | refused | runs the agent again; no authorization needed because the worktree is unchanged |
 
 ### Key modules
 
@@ -203,6 +204,8 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   implementation, review the diff with `failure_review`, and adopt the test-only patch without
   losing dirty production edits.
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
+- **Reasoning effort** is set per agent with `reasoning_effort` (OpenRouter only). Reasoning tokens
+  count against `max_tokens`; a low effort avoids truncated, empty answers from reasoning models.
 - **LLM usage & cost tracking.** Every model call records token counts (input, output, cached,
   reasoning) and provider-native cost metrics (USD on OpenRouter via `usage.include: true`, premium
   request multipliers on Copilot via `assistant.usage` events) in the JSONL audit trail. When

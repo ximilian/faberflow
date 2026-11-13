@@ -43,6 +43,8 @@ class ExecutionBudget:
     max_investigation_calls: int | None = None
     investigation_warn_at: int | None = None
     max_active_seconds: float | None = None
+    # Final structured call floor; the tool loop may have spent the budget.
+    structured_min_seconds: float | None = None
     require_mutation_progress: bool = False
     # Read-only planner: every tool call is investigation, and the warning
     # tells it to answer rather than to edit.
@@ -74,11 +76,13 @@ class ExecutionBudget:
         max_iterations: int = 25,
         max_tool_calls: int | None = None,
         max_active_seconds: float | None = None,
+        structured_min_seconds: float | None = None,
     ) -> ExecutionBudget:
         return cls(
             max_iterations=max_iterations,
             max_tool_calls=max_tool_calls,
             max_active_seconds=max_active_seconds,
+            structured_min_seconds=structured_min_seconds,
             require_mutation_progress=False,
         )
 
@@ -136,21 +140,26 @@ class BudgetTracker:
     def elapsed_seconds(self) -> float:
         return max(0.0, self.clock() - self.started_at)
 
-    def remaining_seconds(self) -> float | None:
+    def remaining_seconds(self, *, floor: float | None = None) -> float | None:
         if self.budget.max_active_seconds is None:
             return None
-        return max(0.0, self.budget.max_active_seconds - self.elapsed_seconds)
+        rem = self.budget.max_active_seconds - self.elapsed_seconds
+        if floor is not None:
+            rem = max(rem, floor)
+        return max(0.0, rem)
 
-    def clamp_deadline(self, call_deadline: float | None) -> float | None:
-        rem = self.remaining_seconds()
+    def clamp_deadline(
+        self, call_deadline: float | None, *, floor: float | None = None
+    ) -> float | None:
+        rem = self.remaining_seconds(floor=floor)
         if rem is None:
             return call_deadline
         if call_deadline is None:
             return rem
         return min(call_deadline, rem)
 
-    def check_deadline(self) -> bool:
-        rem = self.remaining_seconds()
+    def check_deadline(self, *, floor: float | None = None) -> bool:
+        rem = self.remaining_seconds(floor=floor)
         if rem is not None and rem <= 0.0:
             self.mark_stopped(AgentStopCause.RUN_DEADLINE, DEADLINE_NOTE)
             return True

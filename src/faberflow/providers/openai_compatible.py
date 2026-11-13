@@ -21,7 +21,9 @@ class OpenAICompatibleProvider(Provider):
     def headers(self) -> dict[str, str] | None:
         return None
 
-    def extra_body(self) -> dict[str, Any] | None:
+    def extra_body(
+        self, choice: ModelChoice | None = None
+    ) -> dict[str, Any] | None:
         return None
 
     def structured_method(self) -> str | None:
@@ -38,7 +40,7 @@ class OpenAICompatibleProvider(Provider):
             base_url=self.base_url(),
             api_key=self.credential(),
             default_headers=self.headers(),
-            extra_body=self.extra_body(),
+            extra_body=self.extra_body(choice),
             temperature=choice.temperature,
             seed=choice.seed,
             max_completion_tokens=choice.max_tokens,
