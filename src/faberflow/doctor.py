@@ -979,16 +979,24 @@ def rule_merge_conflict(ev: Evidence) -> Iterator[Finding]:
     master = ev.master
     if master is not None and master.merge_conflict and master.recovery is None:
         conflict = master.merge_conflict
+        task_record = master.tasks.get(conflict.task_id)
+        if task_record and task_record.branch:
+            remedy = (
+                f"Run `git merge {task_record.branch}` in the integration "
+                "worktree, resolve the conflict, commit, then choose resume."
+            )
+        else:
+            remedy = (
+                "Merge the task branch into the integration worktree, "
+                "resolve the conflict and commit, then choose resume."
+            )
         yield Finding(
             rule="merge-conflict",
             severity="error",
             task_id=conflict.task_id or None,
             title=f"Merge conflict in {_conflict_files(conflict.files)}",
             evidence=[],
-            remedy=(
-                "Merge the task branch into the integration worktree, "
-                "resolve the conflict and commit, then choose resume."
-            ),
+            remedy=remedy,
             command="faberflow run",
             worktree=_worktree(ev, None),
         )

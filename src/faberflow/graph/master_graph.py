@@ -700,7 +700,19 @@ def build_master_graph(
 
     def dispatch_or_route(state: MasterState) -> list[Send] | str:
         assert state.plan is not None
-        if environment_blocked(state.tasks):
+        # `state.tasks` accumulates across every plan version a session has
+        # gone through (rejected/retried plans are never purged, so their
+        # records stay around for `faberflow status`/history). Routing
+        # decisions must only look at tasks that belong to the plan actually
+        # in force, or an orphaned record stuck at a non-terminal status from
+        # an earlier, superseded plan would block this session forever.
+        current_task_ids = {t.task_id for t in state.plan.tasks}
+        current_tasks = {
+            task_id: record
+            for task_id, record in state.tasks.items()
+            if task_id in current_task_ids
+        }
+        if environment_blocked(current_tasks):
             # Tests cannot run: starting more work would only burn LLM calls.
             return GATE_BLOCKED_TASKS
         wave = select_wave(state.plan.tasks, state.tasks, limits.max_fan_out)
@@ -723,7 +735,7 @@ def build_master_graph(
         stranded = stranded_tasks(state.plan.tasks, state.tasks)
         if any(
             r.status in _ACTIVE and task_id not in stranded
-            for task_id, r in state.tasks.items()
+            for task_id, r in current_tasks.items()
         ):
             return GATE_BLOCKED_TASKS
         return "prepare_reconciliation"
@@ -818,8 +830,14 @@ def build_master_graph(
 
     def prepare_reconciliation(state: MasterState) -> dict[str, Any]:
         assert state.plan is not None
+        # Same scoping as dispatch_or_route: only the plan in force can fail
+        # this session. A FAILED record orphaned by an earlier, superseded
+        # plan must not abort a session whose current plan succeeded.
+        current_task_ids = {t.task_id for t in state.plan.tasks}
         failed = sorted(
-            t for t, r in state.tasks.items() if r.status is TaskStatus.FAILED
+            t
+            for t, r in state.tasks.items()
+            if t in current_task_ids and r.status is TaskStatus.FAILED
         )
         if failed:
             return {

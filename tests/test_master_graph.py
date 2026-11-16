@@ -1422,3 +1422,112 @@ def test_setup_regression_feedback_survives_an_invalid_replan_attempt(
     assert "ran out of exploration budget" in feedback[2]
     assert "human-owned" in feedback[2]
     assert fake_suite.previous_plans[-1] is not None
+
+
+def test_orphaned_tasks_from_a_superseded_plan_do_not_block_reconciliation(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A plan version abandoned mid-flight must not wedge the session.
+
+    Approving a plan immediately creates a PENDING TaskRecord for each of its
+    tasks (`gate_human_task_approval`), before anything is dispatched. If
+    `phase_setup` then detects that plan's stubs regress the suite, it reruns
+    the architect with feedback and comes back with a *different* plan
+    (different task ids) without ever clearing the first plan's task
+    records. Those orphaned records stick around forever at PENDING (for
+    `faberflow status`'s benefit) and must not be mistaken for outstanding
+    work by `dispatch_or_route`/`prepare_reconciliation` once the new plan's
+    own tasks are all done.
+    """
+    graphs = build_graphs(runtime, saver)
+    root = runtime.paths.root
+    (root / "tests" / "test_registry_api.py").write_text(
+        "from calc import registry\n"
+        "\n"
+        "\n"
+        "def test_no_add_registration() -> None:\n"
+        '    assert not hasattr(registry, "register_add")\n'
+    )
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "pin the registry API")
+    original = fake_suite.software_architect
+    step = 0
+
+    def architect(
+        objective,
+        context,
+        requirements,
+        feedback,
+        config,
+        audit=None,
+        previous_plan=None,
+    ):
+        nonlocal step
+        step += 1
+        if step == 1:
+            fake_suite.ops = ("add",)
+            plan = original(
+                objective,
+                context,
+                requirements,
+                feedback,
+                config,
+                audit,
+                previous_plan,
+            ).output
+            # Breaks test_registry_api.py: phase_setup will detect this as a
+            # regression and send the plan back, with t-add's TaskRecord
+            # already created and sitting at PENDING.
+            plan.contracts.append(
+                ModuleContract(
+                    module_path="calc/registry.py",
+                    symbols=[
+                        SymbolStub(
+                            symbol="register_add",
+                            code=(
+                                "def register_add() -> str:\n"
+                                "    raise NotImplementedError\n"
+                            ),
+                        )
+                    ],
+                    exports=["register_add"],
+                )
+            )
+            return AgentRun(output=plan)
+        # The revised plan targets a wholly unrelated operation: none of its
+        # task ids overlap with the abandoned t-add task.
+        fake_suite.ops = ("mul",)
+        plan = original(
+            objective,
+            context,
+            requirements,
+            feedback,
+            config,
+            audit,
+            previous_plan,
+        ).output
+        return AgentRun(output=plan)
+
+    fake_suite.software_architect = architect  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    # The regression silently reran the architect and is now waiting on a
+    # fresh approval for the unrelated, revised plan.
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+    mid_state = _state(graphs)
+    assert [t.task_id for t in mid_state.plan.tasks] == ["t-mul"]
+    assert mid_state.tasks["t-add"].status is TaskStatus.PENDING
+
+    _approve_plan(graphs)
+
+    # t-mul is the only task in force; it must run to completion and reach
+    # the integration gate instead of looping forever on gate_blocked_tasks
+    # because of the orphaned, never-dispatched t-add record.
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_INTEGRATION,)
+    final = _state(graphs)
+    assert final.tasks["t-mul"].status is TaskStatus.COMPLETED
+    assert final.merged == ["t-mul"]
+    # The abandoned plan's task is still visible for history/audit (`faberflow
+    # status` shows it), just no longer able to block progress.
+    assert final.tasks["t-add"].status is TaskStatus.PENDING

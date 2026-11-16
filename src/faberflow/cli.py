@@ -438,12 +438,30 @@ def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
             "resume",
             "abort",
         ]
+    task_id = conflict.task_id if conflict else state.current_merge
+    task_record = state.tasks.get(task_id) if task_id else None
+    worktree = state.integration_path
+    if task_record and task_record.branch:
+        howto = (
+            f"cd {worktree}\n"
+            f"git merge {task_record.branch}\n"
+            "# resolve conflicts in the files above, then:\n"
+            "git add <file>...\n"
+            "git commit"
+        )
+    else:
+        howto = (
+            f"cd {worktree}\n"
+            "# merge the branch that owns the task named above, then:\n"
+            "git add <file>...\n"
+            "git commit"
+        )
     body = (
-        f"Task: {conflict.task_id if conflict else state.current_merge}"
-        f"\nFiles: {files}\n"
+        f"Task: {task_id}\n"
+        f"Files: {files}\n"
         f"{conflict.details if conflict else ''}\n\n"
-        f"Resolve manually in {state.integration_path} "
-        "(merge the task branch and commit), then resume."
+        f"Resolve manually, then resume:\n"
+        f"{howto}"
     )
     return Panel(
         body, title="Merge / integration conflict", border_style="red"
