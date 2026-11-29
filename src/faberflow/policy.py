@@ -13,7 +13,12 @@ from pathlib import Path, PurePosixPath
 
 from faberflow.contracts import contract_errors
 from faberflow.drivers import LanguageDriver
-from faberflow.state import ArchitecturePlan, TechnicalTask
+from faberflow.state import (
+    ArchitecturePlan,
+    TechnicalTask,
+    TestPlan,
+    criterion_id,
+)
 
 # Build, dependency and test-runner configuration stays human-owned.
 PROTECTED_NAMES = frozenset(
@@ -130,6 +135,18 @@ class AccessPolicy:
     role: str
     writable: frozenset[str] = frozenset()
     docs: bool = False
+    # Test files only `amend_test` may change, and the planned case ids it may
+    # change them for. Ordinary write tools still refuse these paths, so a test
+    # edit always names the case it alters and is verified as an amendment.
+    amendable: frozenset[str] = frozenset()
+    case_ids: frozenset[str] = frozenset()
+
+    def can_amend(self, rel: str, case_id: str) -> bool:
+        return (
+            not is_protected(rel)
+            and rel in self.amendable
+            and case_id in self.case_ids
+        )
 
     def can_write(self, rel: str) -> bool:
         if is_protected(rel):
@@ -141,7 +158,11 @@ class AccessPolicy:
         return self.docs and in_docs and path.suffix in DOC_SUFFIXES
 
     def unexpected(self, changed: Iterable[str]) -> list[str]:
-        return sorted(rel for rel in changed if not self.can_write(rel))
+        return sorted(
+            rel
+            for rel in changed
+            if not self.can_write(rel) and rel not in self.amendable
+        )
 
     @classmethod
     def read_only(cls, role: str) -> AccessPolicy:
@@ -154,6 +175,20 @@ class AccessPolicy:
     @classmethod
     def for_docs(cls, role: str) -> AccessPolicy:
         return cls(role, docs=True)
+
+    @classmethod
+    def for_builder(
+        cls, role: str, task: TechnicalTask, plan: TestPlan | None
+    ) -> AccessPolicy:
+        """Green: owned modules, plus planned-case test amendments."""
+        if plan is None:
+            return cls.for_paths(role, task.mutates_modules)
+        return cls(
+            role,
+            frozenset(task.mutates_modules),
+            amendable=frozenset(task.test_files),
+            case_ids=plan.case_ids,
+        )
 
 
 def _transitive_dependencies(
@@ -303,4 +338,43 @@ def plan_errors(
             root,
         )
     )
+    return errors
+
+
+def case_plan_errors(
+    plan: ArchitecturePlan, test_plans: Iterable[TestPlan]
+) -> list[str]:
+    """Coverage problems that make a test plan unusable as a reference."""
+    errors: list[str] = []
+    by_task: dict[str, TestPlan] = {}
+    for test_plan in test_plans:
+        if test_plan.task_id in by_task:
+            errors.append(f"{test_plan.task_id}: more than one test plan")
+        by_task[test_plan.task_id] = test_plan
+    known = {t.task_id for t in plan.tasks}
+    for task_id in sorted(set(by_task) - known):
+        errors.append(f"{task_id}: test plan for an unknown task")
+    for task in plan.tasks:
+        test_plan = by_task.get(task.task_id)
+        if test_plan is None:
+            errors.append(f"{task.task_id}: no test plan")
+            continue
+        criteria = {
+            criterion_id(i) for i in range(len(task.acceptance_criteria))
+        }
+        covered = {c.criterion for c in test_plan.cases}
+        for ref in sorted(covered - criteria):
+            errors.append(
+                f"{task.task_id}: cases reference unknown criterion {ref} "
+                f"(the task has {', '.join(sorted(criteria)) or 'none'})"
+            )
+        for ref in sorted(criteria - covered, key=lambda r: int(r[2:])):
+            errors.append(f"{task.task_id}: criterion {ref} has no test case")
+        for case in test_plan.cases:
+            for name in ("given", "when", "then"):
+                if is_placeholder(getattr(case, name)):
+                    errors.append(
+                        f"{task.task_id}: {case.case_id}.{name} is a "
+                        "placeholder"
+                    )
     return errors

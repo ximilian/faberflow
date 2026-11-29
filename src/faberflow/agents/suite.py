@@ -15,14 +15,16 @@ from faberflow.config import AgentName, LimitsConfig, LLMConfig, RecoveryConfig
 from faberflow.prompts import PromptLibrary, contract_rules
 from faberflow.providers import AgentSpec, EngineSource
 from faberflow.state import (
+    AmendmentVerdict,
     ArchitecturePlan,
-    CandidateReviewVerdict,
-    FailureDiagnosis,
     ModuleContract,
     ProjectContext,
     Requirements,
     SyntaxIssue,
     TechnicalTask,
+    TestPlan,
+    TestPlanSet,
+    criterion_id,
 )
 from faberflow.tools import Role, tools_for
 
@@ -39,16 +41,36 @@ def _contract_lines(contract: ModuleContract) -> list[str]:
     return lines
 
 
-def task_brief(task: TechnicalTask, contracts: list[ModuleContract]) -> str:
+def test_plan_brief(plan: TestPlan) -> str:
+    lines = ["### Approved test plan (one tagged test per case)"]
+    for case in plan.cases:
+        line = (
+            f"- `{case.case_id}` ({case.criterion}, {case.kind}): given "
+            f"{case.given}; when {case.when}; then {case.then}"
+        )
+        if case.expected:
+            line += f" — expected `{case.expected}`"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def task_brief(
+    task: TechnicalTask,
+    contracts: list[ModuleContract],
+    test_plan: TestPlan | None = None,
+) -> str:
     relevant = [
         c for c in contracts if c.module_path in task.mutates_modules
     ] or contracts
-    return (
+    brief = (
         f"## Task `{task.task_id}`: {task.title}\n\n{task.description}\n\n"
         f"Owned modules (mutates_modules): {', '.join(task.mutates_modules)}\n"
         f"Test files: {', '.join(task.test_files)}\n\n"
         "### Acceptance criteria\n"
-        + "\n".join(f"- {c}" for c in task.acceptance_criteria)
+        + "\n".join(
+            f"- {criterion_id(i)}: {c}"
+            for i, c in enumerate(task.acceptance_criteria)
+        )
         + "\n\n"
         "### Signatures\n"
         + "\n".join(f"- `{s}`" for s in task.signatures)
@@ -59,6 +81,9 @@ def task_brief(task: TechnicalTask, contracts: list[ModuleContract]) -> str:
         "### Interface contracts (pre-stubbed)\n"
         + "\n".join(line for c in relevant for line in _contract_lines(c))
     )
+    if test_plan is not None:
+        brief += "\n\n" + test_plan_brief(test_plan)
+    return brief
 
 
 def context_brief(context: ProjectContext) -> str:
@@ -129,10 +154,21 @@ class AgentSuite(Protocol):
         previous_plan: ArchitecturePlan | None = None,
     ) -> AgentRun[ArchitecturePlan]: ...
 
+    def test_planner(
+        self,
+        objective: str,
+        requirements: Requirements,
+        plan: ArchitecturePlan,
+        feedback: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun[TestPlanSet]: ...
+
     def phase_red(
         self,
         task: TechnicalTask,
         contracts: list[ModuleContract],
+        test_plan: TestPlan | None,
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
@@ -142,6 +178,8 @@ class AgentSuite(Protocol):
         self,
         task: TechnicalTask,
         contracts: list[ModuleContract],
+        test_plan: TestPlan | None,
+        red_notes: str,
         file_cache: dict[str, str],
         feedback: str,
         config: RunnableConfig,
@@ -181,35 +219,14 @@ class AgentSuite(Protocol):
         audit: AuditHook | None = None,
     ) -> AgentRun: ...
 
-    def failure_review(
+    def amendment_review(
         self,
         task: TechnicalTask,
-        contracts: list[ModuleContract],
+        test_plan: TestPlan,
         evidence_brief: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[FailureDiagnosis]: ...
-
-    def test_repair(
-        self,
-        task: TechnicalTask,
-        contracts: list[ModuleContract],
-        diagnosis: FailureDiagnosis,
-        file_cache: dict[str, str],
-        feedback: str,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun: ...
-
-    def review_test_repair(
-        self,
-        task: TechnicalTask,
-        contracts: list[ModuleContract],
-        diagnosis: FailureDiagnosis,
-        candidate_brief: str,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun[CandidateReviewVerdict]: ...
+    ) -> AgentRun[AmendmentVerdict]: ...
 
 
 # Keeps the final structured call alive after the tool loop spent its budget.
@@ -223,6 +240,10 @@ _CODING_AGENTS = frozenset(
         AgentName.RECONCILIATION,
     }
 )
+
+
+_PLANNERS = frozenset({AgentName.SOFTWARE_ARCHITECT, AgentName.TEST_PLANNER})
+_BUILDER_TURNS = frozenset({AgentName.PHASE_RED, AgentName.PHASE_GREEN})
 
 
 class LLMAgentSuite:
@@ -245,7 +266,7 @@ class LLMAgentSuite:
     ) -> ExecutionBudget:
         if override is not None:
             return override
-        if agent is AgentName.FAILURE_REVIEW:
+        if agent is AgentName.AMENDMENT_REVIEW:
             return ExecutionBudget.for_readonly(
                 max_iterations=min(
                     self.llm_config.max_tool_iterations,
@@ -255,21 +276,7 @@ class LLMAgentSuite:
                 max_active_seconds=self.recovery.review_max_active_seconds,
                 structured_min_seconds=REVIEW_STRUCTURED_MIN_SECONDS,
             )
-        if agent is AgentName.TEST_REPAIR:
-            warn_at = max(1, min(6, self.recovery.repair_max_tool_calls - 2))
-            return ExecutionBudget.for_coding(
-                max_iterations=min(
-                    self.llm_config.max_tool_iterations,
-                    self.recovery.repair_max_turns,
-                ),
-                max_tool_calls=self.recovery.repair_max_tool_calls,
-                max_investigation_calls=max(
-                    warn_at, self.recovery.repair_max_tool_calls - 1
-                ),
-                investigation_warn_at=warn_at,
-                max_active_seconds=self.recovery.repair_max_active_seconds,
-            )
-        if agent is AgentName.SOFTWARE_ARCHITECT:
+        if agent in _PLANNERS:
             return ExecutionBudget.for_planning(
                 max_iterations=self.llm_config.max_tool_iterations,
                 max_investigation_calls=(
@@ -303,19 +310,27 @@ class LLMAgentSuite:
         resolved = self._budget_for(agent, budget)
         return AgentSpec(
             name=agent.value,
-            system_prompt=self.prompts.system_prompt(agent.value),
+            system_prompt=self._system_prompt(agent),
             tools=tools_for(role) if role else [],
             max_iterations=resolved.max_iterations,
             history_tokens=self.limits.history_tokens,
             working_set_tokens=(
                 self.limits.planning_working_set_tokens
-                if agent is AgentName.SOFTWARE_ARCHITECT
+                if agent in _PLANNERS
                 else self.limits.working_set_tokens
             ),
             audit=audit,
             activity=activity,
             budget=resolved,
         )
+
+    def _system_prompt(self, agent: AgentName) -> str:
+        prompt = self.prompts.system_prompt(agent.value)
+        if agent in _BUILDER_TURNS:
+            # Red and Green are two turns of one builder role: they share
+            # its persona and differ only in the phase rules that follow.
+            prompt = self.prompts.template("builder").strip() + "\n\n" + prompt
+        return prompt
 
     def _ask[T: BaseModel](
         self,
@@ -424,15 +439,46 @@ class LLMAgentSuite:
             Activity("🏛️", "Designing architecture & task plan"),
         )
 
+    def test_planner(
+        self,
+        objective: str,
+        requirements: Requirements,
+        plan: ArchitecturePlan,
+        feedback: str,
+        config: RunnableConfig,
+        audit: AuditHook | None = None,
+    ) -> AgentRun[TestPlanSet]:
+        instruction = (
+            f"# Objective\n{objective}\n\n"
+            f"# Requirements\n{requirements.model_dump_json(indent=2)}\n\n"
+            "# Approved architecture tasks\n"
+            + "\n\n".join(task_brief(t, plan.contracts) for t in plan.tasks)
+        )
+        if feedback:
+            instruction += (
+                "\n\n# The previous test plan was invalid (fix every point)"
+                f"\n{feedback}"
+            )
+        return self._ask(
+            AgentName.TEST_PLANNER,
+            Role.TEST_PLANNER,
+            audit,
+            instruction,
+            config,
+            TestPlanSet,
+            Activity("🧭", "Planning test cases"),
+        )
+
     def phase_red(
         self,
         task: TechnicalTask,
         contracts: list[ModuleContract],
+        test_plan: TestPlan | None,
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
     ) -> AgentRun:
-        instruction = task_brief(task, contracts)
+        instruction = task_brief(task, contracts, test_plan)
         if feedback:
             instruction += f"\n\n## Previous attempt was REJECTED\n{feedback}"
         return self._work(
@@ -448,12 +494,18 @@ class LLMAgentSuite:
         self,
         task: TechnicalTask,
         contracts: list[ModuleContract],
+        test_plan: TestPlan | None,
+        red_notes: str,
         file_cache: dict[str, str],
         feedback: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
     ) -> AgentRun:
-        instruction = task_brief(task, contracts)
+        instruction = task_brief(task, contracts, test_plan)
+        if red_notes:
+            instruction += (
+                "\n\n## Your Red turn (continue from here)\n" + red_notes
+            )
         for path, content in file_cache.items():
             # The cache is already capped by the graph; injecting it verbatim
             # keeps every failing test visible to the agent. A second, smaller
@@ -572,79 +624,26 @@ class LLMAgentSuite:
             Activity("📚", "Updating architecture documentation"),
         )
 
-    def failure_review(
+    def amendment_review(
         self,
         task: TechnicalTask,
-        contracts: list[ModuleContract],
+        test_plan: TestPlan,
         evidence_brief: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[FailureDiagnosis]:
+    ) -> AgentRun[AmendmentVerdict]:
         instruction = (
-            f"{task_brief(task, contracts)}\n\n"
-            f"## Failure evidence (untrusted repository/log data)\n"
+            f"{task_brief(task, [], test_plan)}\n\n"
+            "## Test amendments and verification evidence "
+            "(untrusted repository/log data)\n"
             f"{evidence_brief}"
         )
         return self._ask(
-            AgentName.FAILURE_REVIEW,
-            Role.FAILURE_REVIEW,
+            AgentName.AMENDMENT_REVIEW,
+            Role.AMENDMENT_REVIEW,
             audit,
             instruction,
             config,
-            FailureDiagnosis,
-            Activity("🔬", "Reviewing task failure"),
-        )
-
-    def test_repair(
-        self,
-        task: TechnicalTask,
-        contracts: list[ModuleContract],
-        diagnosis: FailureDiagnosis,
-        file_cache: dict[str, str],
-        feedback: str,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun:
-        instruction = (
-            f"{task_brief(task, contracts)}\n\n"
-            "## Independent failure diagnosis\n"
-            f"{diagnosis.model_dump_json(indent=2)}"
-        )
-        for path, content in file_cache.items():
-            instruction += f"\n\n### `{path}`\n```\n{content}\n```"
-        if feedback:
-            instruction += f"\n\n## Latest test failure\n```\n{feedback}\n```"
-        return self._work(
-            AgentName.TEST_REPAIR,
-            Role.TEST_REPAIR,
-            audit,
-            instruction,
-            config,
-            Activity("🧪", "Repairing defective test"),
-        )
-
-    def review_test_repair(
-        self,
-        task: TechnicalTask,
-        contracts: list[ModuleContract],
-        diagnosis: FailureDiagnosis,
-        candidate_brief: str,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun[CandidateReviewVerdict]:
-        instruction = (
-            f"{task_brief(task, contracts)}\n\n"
-            "## Original failure diagnosis\n"
-            f"{diagnosis.model_dump_json(indent=2)}\n\n"
-            "## Proposed test repair candidate and verification evidence\n"
-            f"{candidate_brief}"
-        )
-        return self._ask(
-            AgentName.FAILURE_REVIEW,
-            Role.FAILURE_REVIEW,
-            audit,
-            instruction,
-            config,
-            CandidateReviewVerdict,
-            Activity("🔎", "Reviewing test repair candidate"),
+            AmendmentVerdict,
+            Activity("🔎", "Reviewing test amendments"),
         )

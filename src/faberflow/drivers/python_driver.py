@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import hashlib
+import re
 import textwrap
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
@@ -16,6 +17,7 @@ from faberflow.drivers.base import (
     DuplicateSymbolError,
     LanguageDriver,
     SymbolNotFoundError,
+    TestUnit,
     Unit,
     mark_repeated,
     parse_position,
@@ -451,6 +453,7 @@ def _collect_signatures(
 
 
 class PythonDriver(LanguageDriver):
+    case_marker_files = ("conftest.py",)
     name = "python"
     extensions = (".py", ".pyi")
     default_test_target: tuple[str, ...] = ()
@@ -1005,6 +1008,123 @@ class PythonDriver(LanguageDriver):
                     f"{filepath}: {name} removed all assertions/checks"
                 )
         return violations
+
+    def test_units(self, source: str, filepath: str) -> dict[str, TestUnit]:
+        self.check_syntax(source, filepath)
+        tree = ast.parse(source, filename=filepath)
+        lines = source.splitlines(keepends=True)
+        units: dict[str, TestUnit] = {}
+
+        def segment(node: ast.AST) -> str:
+            decorators = getattr(node, "decorator_list", [])
+            first = min([node.lineno, *(d.lineno for d in decorators)])  # type: ignore[attr-defined]
+            return "".join(lines[first - 1 : node.end_lineno])  # type: ignore[attr-defined]
+
+        def add(
+            node: ast.FunctionDef | ast.AsyncFunctionDef,
+            prefix: str = "",
+            inherited: frozenset[str] = frozenset(),
+        ) -> None:
+            if node.name.startswith("test"):
+                units[f"{prefix}{node.name}"] = TestUnit(
+                    segment(node),
+                    inherited | _case_markers(node.decorator_list),
+                )
+
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                add(stmt)
+            elif isinstance(stmt, ast.ClassDef) and _is_test_class(stmt):
+                class_cases = _case_markers(stmt.decorator_list)
+                for item in stmt.body:
+                    if isinstance(
+                        item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                    ):
+                        add(item, f"{stmt.name}.", class_cases)
+        return units
+
+    def case_marker_setup(self, root: Path) -> dict[str, str]:
+        # pytest's `--strict-markers` rejects an unregistered `case` marker.
+        # A root conftest registers it for every test under the project
+        # without editing the human-owned pytest configuration files.
+        for name in CASE_MARKER_CONFIGS:
+            path = root / name
+            if path.is_file() and CASE_MARKER_TEXT_RE.search(
+                path.read_text(encoding="utf-8")
+            ):
+                return {}
+        conftest = root / "conftest.py"
+        if not conftest.is_file():
+            return {"conftest.py": CASE_MARKER_CONFTEST}
+        source = conftest.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename="conftest.py")
+        hook = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "pytest_configure"
+            ),
+            None,
+        )
+        if hook is None:
+            sep = "" if source.endswith("\n") or not source else "\n"
+            return {"conftest.py": f"{source}{sep}\n\n{CASE_MARKER_CONFTEST}"}
+        if not hook.args.args:
+            raise ValueError(
+                "conftest.py defines pytest_configure() without a config "
+                "argument; register the `case` marker by hand"
+            )
+        param = hook.args.args[0].arg
+        first = hook.body[0]
+        lines = source.splitlines(keepends=True)
+        indent = lines[first.lineno - 1][: first.col_offset]
+        call = (
+            f"{indent}{param}.addinivalue_line(\n"
+            f'{indent}    "markers", {CASE_MARKER_LINE!r}\n{indent})\n'
+        )
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            at = first.end_lineno or first.lineno
+        else:
+            at = first.lineno - 1
+        return {"conftest.py": "".join([*lines[:at], call, *lines[at:]])}
+
+
+CASE_MARKER_LINE = "case(case_id): planned test case this test implements"
+CASE_MARKER_CONFIGS = (
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
+    "tox.ini",
+    "conftest.py",
+)
+CASE_MARKER_TEXT_RE = re.compile(r"""["']case(?:\(|:)""")
+CASE_MARKER_CONFTEST = (
+    "def pytest_configure(config):\n"
+    "    config.addinivalue_line(\n"
+    f'        "markers", {CASE_MARKER_LINE!r}\n'
+    "    )\n"
+)
+
+
+def _case_markers(decorators: Sequence[ast.expr]) -> frozenset[str]:
+    """Case ids from `@pytest.mark.case("T1-...")`, including `pytest.param`."""
+    found: set[str] = set()
+    for dec in decorators:
+        for node in ast.walk(dec):
+            if (
+                isinstance(node, ast.Call)
+                and ast.unparse(node.func).endswith("mark.case")
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                found.add(node.args[0].value)
+    return frozenset(found)
 
 
 def _decorator_skips(decorators: Sequence[ast.expr]) -> set[str]:

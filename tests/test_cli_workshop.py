@@ -65,7 +65,7 @@ def test_init_scaffolds_everything(
     assert config.project_name == "demo" and config.language.name == "python"
     assert paths.style_file.is_file() and paths.architecture_doc.is_file()
     assert "# demo" in paths.readme.read_text()
-    assert len(list(paths.prompts_dir.glob("*.md"))) == 10
+    assert len(list(paths.prompts_dir.glob("*.md"))) == 11
     gitignore = (git_repo / ".gitignore").read_text()
     assert (
         ".faberflow/state.db*" in gitignore
@@ -887,11 +887,11 @@ def test_resume_all_continues_every_environment_blocked_task(
     monkeypatch.setattr(HaltRegistry, "halt", signalling_halt)
     original_red = fake_suite.phase_red
 
-    def red(task, contracts, feedback, config, audit=None):
+    def red(task, contracts, plan, feedback, config, audit=None):
         if task.task_id == "t-mul":
             # Let t-add fail first so t-mul stops at its next agent call.
             assert halted.wait(30)
-        return original_red(task, contracts, feedback, config, audit)
+        return original_red(task, contracts, plan, feedback, config, audit)
 
     fake_suite.phase_red = red
     asked_choices: list[str] = []
@@ -1052,3 +1052,27 @@ def test_blocked_choice_title_is_single_line() -> None:
     assert choice.title.startswith(
         "t · gate · Automatic test repair was rejected. Independent review:"
     )
+
+
+def test_sessions_from_an_earlier_version_get_a_reset_hint(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from faberflow.state import TDDTaskState
+
+    with pytest.raises(typer.Exit), cli._cli_errors():
+        TDDTaskState.model_validate(
+            {
+                "session_id": "s",
+                "task": {
+                    "task_id": "t",
+                    "title": "t",
+                    "description": "d",
+                    "mutates_modules": ["a.py"],
+                    "test_files": ["tests/test_a.py"],
+                },
+                "worktree_path": "/w",
+                "branch": "b",
+                "recovery_budget": {},
+            }
+        )
+    assert "faberflow reset -s" in capsys.readouterr().out

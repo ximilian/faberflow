@@ -28,8 +28,7 @@ from faberflow.paths import ProjectPaths
 from faberflow.persistence import open_checkpointer
 from faberflow.session import SessionError, start_master
 from faberflow.state import (
-    FailureCategory,
-    FailureDiagnosis,
+    AmendmentVerdict,
     MasterPhase,
     MasterRecovery,
     MasterState,
@@ -39,7 +38,6 @@ from faberflow.state import (
     TaskStatus,
     TDDTaskState,
     TechnicalTask,
-    TestDefect,
 )
 from tests.conftest import FakeSuite
 
@@ -315,44 +313,38 @@ def test_write_denials_need_a_threshold(tmp_path: Path) -> None:
     assert _rules(examine(many)) == ["write-restricted"]
 
 
-def test_reported_test_defect_is_an_error_with_the_diagnosis(
+REJECTED = AmendmentVerdict(
+    approved=False,
+    summary="The amendment copies the implementation's output",
+    reasons=["expected value no longer derived from AC1"],
+)
+
+
+def test_rejected_amendment_is_reported_with_the_reasons(
     tmp_path: Path,
 ) -> None:
-    defect = TestDefect(
-        test_id="tests/test_mod.py::test_capacity",
-        expected="1.0",
-        actual="0.5",
-        why="3600 / 7200 is 0.5",
-    )
-    task = _task().model_copy(update={"test_defect": defect})
+    task = _task().model_copy(update={"amendment_review": REJECTED})
     ev = _evidence(
         tmp_path,
+        master=_master(t1=TaskRecord(task_id="t1", status=TaskStatus.BLOCKED)),
         tasks={"t1": task},
-        events=_events(
-            (
-                "t1",
-                {
-                    "event": "tool_call",
-                    "tool": "report_test_defect",
-                    "error": False,
-                    "output": "Reported test defect",
-                },
-            )
-        ),
     )
 
     (finding,) = examine(ev)
 
-    assert finding.rule == "test-defect"
-    assert finding.severity == "error"
-    assert "tests/test_mod.py::test_capacity" in finding.title
-    assert "3600 / 7200 is 0.5" in finding.remedy
-    assert finding.command == "faberflow run --resume"
+    assert finding.rule == "amendment-rejected"
+    assert finding.severity == "warning"
+    assert "copies the implementation" in finding.title
+    assert "derived from AC1" in finding.remedy
+    bundle = export_bundle(ev, [finding])
+    assert "amendment_review=rejected:" in bundle
 
 
-def test_no_test_defect_finding_without_a_report(tmp_path: Path) -> None:
-    ev = _evidence(tmp_path, tasks={"t1": _task()})
-    assert "test-defect" not in _rules(examine(ev))
+def test_no_amendment_finding_when_the_review_approved(tmp_path: Path) -> None:
+    approved = REJECTED.model_copy(update={"approved": True})
+    task = _task().model_copy(update={"amendment_review": approved})
+    ev = _evidence(tmp_path, tasks={"t1": task})
+    assert "amendment-rejected" not in _rules(examine(ev))
 
 
 def _worktree_dir(tmp_path: Path, name: str = "t1") -> Path:
@@ -362,14 +354,13 @@ def _worktree_dir(tmp_path: Path, name: str = "t1") -> Path:
 
 
 def _defect_evidence(tmp_path: Path, worktree_path: str) -> Evidence:
-    defect = TestDefect(test_id="tests/test_mod.py::test_capacity")
     task = _task().model_copy(
-        update={"test_defect": defect, "worktree_path": worktree_path}
+        update={"amendment_review": REJECTED, "worktree_path": worktree_path}
     )
     return _evidence(tmp_path, tasks={"t1": task})
 
 
-def test_test_defect_names_the_worktree_to_fix(tmp_path: Path) -> None:
+def test_finding_names_the_worktree_to_fix(tmp_path: Path) -> None:
     worktree = _worktree_dir(tmp_path)
 
     (finding,) = examine(_defect_evidence(tmp_path, str(worktree)))
@@ -504,18 +495,12 @@ def test_stalled_turns_and_degenerate_turn_are_reported(
     assert "max_tokens" in degenerate.remedy
 
 
-def test_investigation_limit_and_failure_diagnosis_are_reported(
+def test_investigation_limit_and_run_deadline_are_reported(
     tmp_path: Path,
 ) -> None:
     task_state = _task("t1").model_copy(
         update={
             "status": TaskStatus.BLOCKED,
-            "failure_diagnosis": FailureDiagnosis(
-                category=FailureCategory.SUSPECTED_TEST_DEFECT,
-                summary="Test compares unstable memory addresses in object repr",
-                affected_files=["tests/test_mod.py"],
-                proposed_action="Compare rendered text without object address.",
-            ),
         }
     )
     ev = _evidence(
@@ -537,17 +522,8 @@ def test_investigation_limit_and_failure_diagnosis_are_reported(
 
     findings = {f.rule: f for f in examine(ev)}
 
-    assert sorted(findings) == [
-        "failure-diagnosis",
-        "investigation-limit",
-        "run-deadline",
-    ]
-    diag = findings["failure-diagnosis"]
-    assert diag.severity == "error"
-    assert "suspected_test_defect" in diag.title
-    assert "Compare rendered text" in diag.remedy
+    assert sorted(findings) == ["investigation-limit", "run-deadline"]
     bundle = export_bundle(ev, list(findings.values()))
-    assert "diagnosis=suspected_test_defect:" in bundle
     assert "calls: 12 limit: 12" in bundle
 
 

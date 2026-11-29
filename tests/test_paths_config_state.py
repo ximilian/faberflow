@@ -27,7 +27,6 @@ from faberflow.state import (
     ArchitecturePlan,
     ModuleContract,
     SymbolStub,
-    TaskRecoveryBudget,
     TechnicalTask,
 )
 
@@ -74,7 +73,6 @@ def test_project_paths_layout(tmp_path: Path) -> None:
         == tmp_path / ".faberflow" / "worktrees" / "s" / "_repair_t"
     )
     assert paths.session_logs("s") == tmp_path / ".faberflow" / "logs" / "s"
-    assert "candidate_branch" not in TaskRecoveryBudget.model_fields
     with pytest.raises(InvalidIdentifierError):
         paths.task_worktree("s", "../../etc")
     with pytest.raises(InvalidIdentifierError):

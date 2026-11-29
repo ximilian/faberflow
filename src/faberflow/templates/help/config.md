@@ -43,11 +43,10 @@ limits:
   planning_working_set_tokens: 48000 # same, for the architect, which reads most of the repository
   stale_worktree_hours: 24           # gc reports (never deletes) idle worktrees
 recovery:
-  test_defects: diagnose_only        # diagnose_only (default) | automatic (opt-in bounded test repair)
-  max_review_calls: 2                # max failure_review calls per task (diagnosis + candidate review)
-  max_repair_attempts: 1             # max test_repair attempts per task
-  max_directed_green_retries: 1      # max directed PhaseGreen retries when review blames implementation
-  max_active_seconds: 600            # total active time cap across automatic recovery stages
+  max_amendment_reviews: 2           # amendment_review calls per task before a human decides
+  review_max_active_seconds: 90      # wall-clock cap per amendment_review run
+  review_max_tool_calls: 8           # read-only tool calls per amendment_review run
+  review_max_turns: 8                # model turns per amendment_review run
 git: {base_branch: main, branch_prefix: faberflow}
 sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}
 ```

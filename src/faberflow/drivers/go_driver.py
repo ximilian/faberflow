@@ -20,6 +20,7 @@ from faberflow.drivers.base import (
     DuplicateSymbolError,
     LanguageDriver,
     SymbolNotFoundError,
+    TestUnit,
     Unit,
     mark_repeated,
     parse_position,
@@ -720,3 +721,25 @@ class GoDriver(LanguageDriver):
             if prev_body.strip() and not inner:
                 violations.append(f"{filepath}: {name} has an empty body")
         return violations
+
+    def test_units(self, source: str, filepath: str) -> dict[str, TestUnit]:
+        gf = self._parse(source, filepath)
+        units: dict[str, TestUnit] = {}
+        for decl in gf.decls:
+            if decl.kind != "func" or decl.recv:
+                continue
+            if not decl.name.startswith("Test"):
+                continue
+            code = gf.text(decl.start, decl.end)
+            units[decl.name] = TestUnit(
+                code, frozenset(m.group(1) for m in GO_CASE_RE.finditer(code))
+            )
+        return units
+
+
+# A planned case is a subtest: `t.Run("T1-...", ...)`, or a table entry whose
+# `name` field is the literal case id. Non-literal names cannot be resolved
+# statically and leave the case untagged.
+GO_CASE_RE = re.compile(
+    r"""(?:\.Run\(\s*|\b[Nn]ame\s*:\s*)["`](T\d+-[a-z0-9]+(?:-[a-z0-9]+)*)["`]"""
+)

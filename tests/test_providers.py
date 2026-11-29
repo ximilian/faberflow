@@ -557,30 +557,6 @@ def test_copilot_engine_enforces_investigation_limit_and_defect_stop(
     assert outcomes[2].result_type == "failure"
     assert "investigation limit reached" in outcomes[2].text_result_for_llm
 
-    # Reporting a test defect halts further tool execution in the same session.
-    defect_outcomes: list[Any] = []
-
-    async def defect_script(session: FakeSession, _turn: int) -> Any:
-        defect_outcomes.append(
-            await session.call(
-                "report_test_defect",
-                test_id="tests/test_a.py::test_x",
-                why="unstable repr assertion",
-            )
-        )
-        defect_outcomes.append(
-            await session.call("read_file", filepath="main.py")
-        )
-        return _reply("")
-
-    engine2, _ = _engine(defect_script)
-    run2 = engine2.run(spec, "go", tool_config_for(tmp_path))
-    assert run2.outcome is RunOutcome.COMPLETED
-    assert run2.stop_cause is AgentStopCause.TEST_DEFECT_REPORTED
-    assert run2.test_defect is not None
-    assert defect_outcomes[0].result_type == "success"
-    assert defect_outcomes[1].result_type == "failure"
-
     # Reaching the investigation cap still allows a mutating tool call to
     # complete the task and reset the streak.
     write_outcomes: list[Any] = []

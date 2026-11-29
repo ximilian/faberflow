@@ -30,7 +30,6 @@ from pydantic import BaseModel, ValidationError
 
 from faberflow.agents.budget import (
     DEADLINE_NOTE,
-    DEFECT_REPORTED_NOTE,
     INVESTIGATIVE_TOOLS,
     OUTPUT_TRUNCATED_NOTE,
     TOOL_LIMIT_NOTE,
@@ -53,7 +52,7 @@ from faberflow.state import (
     AgentExecutionSummary,
     AgentStopCause,
     RunOutcome,
-    TestDefect,
+    TestAmendment,
 )
 from faberflow.tools import WORKTREE_KEY, describe_tool_call, read_file
 
@@ -95,6 +94,7 @@ MUTATING_TOOLS = frozenset(
         "upsert_module_statement",
         "add_import",
         "write_whole_file",
+        "amend_test",
     }
 )
 
@@ -233,9 +233,8 @@ class AgentRun[T: BaseModel = BaseModel]:
     files_edited: list[str] = field(default_factory=list)
     # Files the agent read, most-read first: what an exhausted run learned.
     files_read: list[str] = field(default_factory=list)
-    # Set when the agent called `report_test_defect`: a test it cannot satisfy
-    # without contradicting the task's acceptance criteria.
-    test_defect: TestDefect | None = None
+    # Successful `amend_test` calls: test changes the graph must verify.
+    amendments: list[TestAmendment] = field(default_factory=list)
 
 
 def edited_files(messages: Sequence[AnyMessage]) -> list[str]:
@@ -284,29 +283,33 @@ def files_read(messages: Sequence[AnyMessage]) -> list[str]:
     return sorted(counts, key=lambda p: -counts[p])
 
 
-def reported_test_defect(
+def reported_amendments(
     messages: Sequence[AnyMessage],
-) -> TestDefect | None:
-    """The last successful `report_test_defect` call, if the agent made one."""
+) -> list[TestAmendment]:
+    """Successful `amend_test` calls, in the order the agent made them."""
     succeeded = {
         m.tool_call_id
         for m in messages
         if isinstance(m, ToolMessage) and m.status != "error"
     }
-    found: TestDefect | None = None
+    found: list[TestAmendment] = []
     for message in messages:
         if not isinstance(message, AIMessage):
             continue
         for call in message.tool_calls:
-            if call["name"] != "report_test_defect":
-                continue
-            if call["id"] not in succeeded:
+            if call["name"] != "amend_test" or call["id"] not in succeeded:
                 continue
             args = call.get("args")
             if not isinstance(args, Mapping):
                 continue
             try:
-                found = TestDefect.model_validate(args)
+                found.append(
+                    TestAmendment(
+                        case_id=str(args.get("case_id", "")),
+                        filepath=str(args.get("filepath", "")),
+                        reason=str(args.get("reason", "")),
+                    )
+                )
             except ValidationError:
                 continue
     return found
@@ -348,11 +351,8 @@ def finish_run[T: BaseModel](
     execution: AgentExecutionSummary | None = None,
 ) -> AgentRun[T]:
     files = edited_files(messages)
-    defect = reported_test_defect(messages)
     if stop_cause is None:
-        if defect is not None and outcome is RunOutcome.COMPLETED:
-            stop_cause = AgentStopCause.TEST_DEFECT_REPORTED
-        elif outcome is RunOutcome.EXHAUSTED:
+        if outcome is RunOutcome.EXHAUSTED:
             stop_cause = AgentStopCause.MAX_ITERATIONS
         else:
             stop_cause = AgentStopCause.COMPLETED
@@ -385,7 +385,7 @@ def finish_run[T: BaseModel](
         summary=run_summary(messages, files, outcome, note),
         files_edited=files,
         files_read=files_read(messages),
-        test_defect=defect,
+        amendments=reported_amendments(messages),
     )
 
 
@@ -1020,15 +1020,10 @@ class ToolCallingAgent:
                         mutated = bool(
                             result.additional_kwargs.get("mutated", False)
                         )
-                        is_defect = (
-                            call["name"] == "report_test_defect"
-                            and not is_error
-                        )
                         tracker.record_tool(
                             call["name"],
                             is_error=is_error,
                             mutated=mutated,
-                            reported_defect=is_defect,
                         )
                         if not is_error:
                             if mutated:
@@ -1041,10 +1036,6 @@ class ToolCallingAgent:
                         if is_error:
                             tool_errors.append(str(result.content))
                         turn_results.append(result)
-                        if is_defect:
-                            note = DEFECT_REPORTED_NOTE
-                            stop_loop = True
-                            break
                         if (
                             self.budget.planning or write_only_turn
                         ) and tracker.check_investigation_limit():
@@ -1125,7 +1116,7 @@ class ToolCallingAgent:
                             "edit. Investigative tools (read_file, "
                             "search_codebase, inspect_ast_exports) are now "
                             "disabled. Call a mutating tool to edit an owned "
-                            "file or call `report_test_defect` now."
+                            "file now."
                         )
                     )
                 elif tracker.should_warn_investigation():
@@ -1139,10 +1130,9 @@ class ToolCallingAgent:
                                 f"{tracker.investigation_streak}/{limit} "
                                 "investigative tool calls without a "
                                 "content-changing edit. Make the required "
-                                "edit to an owned file, call "
-                                "`report_test_defect` if a test contradicts "
-                                "the acceptance criteria, or finish your "
-                                "turn."
+                                "edit to an owned file, call `amend_test` if "
+                                "a test contradicts the acceptance criteria, "
+                                "or finish your turn."
                             )
                         )
                     )

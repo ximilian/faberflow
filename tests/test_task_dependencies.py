@@ -643,10 +643,10 @@ def test_dependent_task_starts_from_its_dependencys_merged_code(
     seen: dict[str, str] = {}
     original_red = fake_suite.phase_red
 
-    def spying_red(task, contracts, feedback, config, audit=None):
+    def spying_red(task, contracts, plan, feedback, config, audit=None):
         worktree = Path(config["configurable"]["worktree_path"])
         seen[task.task_id] = (worktree / "calc/add.py").read_text()
-        return original_red(task, contracts, feedback, config, audit)
+        return original_red(task, contracts, plan, feedback, config, audit)
 
     fake_suite.phase_red = spying_red  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
@@ -794,7 +794,10 @@ def test_merge_branch_aborts_instead_of_committing_a_mis_resolved_conflict(
 
     def fake_run_git(cwd: Path, *args: str, **kwargs: object) -> str:
         nonlocal real_checkout_theirs_done
-        if args[:2] == ("checkout", "--theirs") and not real_checkout_theirs_done:
+        if (
+            args[:2] == ("checkout", "--theirs")
+            and not real_checkout_theirs_done
+        ):
             real_checkout_theirs_done = True
             # Simulate a resolution that lands on neither side cleanly.
             registry.write_text("WRONG = 1\n", encoding="utf-8")
@@ -912,10 +915,10 @@ def test_halted_task_stays_paused_after_runtime_restart(
     monkeypatch.setattr(HaltRegistry, "halt", signal_halt)
     original_red = fake_suite.phase_red
 
-    def red(task, contracts, feedback, config, audit=None):
+    def red(task, contracts, plan, feedback, config, audit=None):
         if task.task_id == "t-mul":
             assert halted.wait(30)
-        return original_red(task, contracts, feedback, config, audit)
+        return original_red(task, contracts, plan, feedback, config, audit)
 
     fake_suite.phase_red = red
     start_master(graphs, SESSION, "objective")

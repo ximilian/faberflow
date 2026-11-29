@@ -13,7 +13,16 @@ Nothing is written to the repository before this gate. Check that:
 - every symbol shared between tasks appears under *Interface contracts* (one contract per module,
   with its documentation, imports and exports; Faberflow builds the stub modules on the
   `<prefix>/<session>/setup` branch after approval);
-- no build, dependency or CI file is touched (those are human-owned).
+- no build, dependency or CI file is touched (those are human-owned);
+- the *Test plan* lists, for every task, the cases its tests must implement: each case (`T1-…`)
+  covers an acceptance criterion (`AC1` is the task's first) and, where the outcome has one, the
+  exact `expected` literal. Check the expected values: tests are written to them, and only you can
+  change them later.
+
+The test plan is produced by `test_planner` after the architect and checked automatically (every
+criterion covered, no unknown criterion, no placeholder text); invalid plans are retried up to
+three times. If none is valid, the gate shows the plan without test cases and only offers `reject`
+(re-plan with guidance) or `abort`.
 
 `reject` asks the architect again with your feedback; `abort` ends the session. Plans with missing
 contracts, stubs that are not a single not-implemented declaration, or modules that fail the
@@ -43,8 +52,10 @@ lists them:
 | --- | --- |
 | Red rejected / green attempts exhausted / syntax ceiling | Read the reason and inspect the worktree. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified), or `abort` |
 | Red rejected: tests reach not-implemented stubs of modules the task does not own | The tests exercise another task's work, which no change in this task can finish. `retry` asking for tests of the owned modules only, or merge the owning task's completed branch into the task worktree, commit, and `resume`. If the task really needs that work, the plan is missing a `depends_on` |
-| PhaseGreen reports a defective test | The agent called `report_test_defect`: a test contradicts the task's acceptance criteria and it may not edit tests. When `recovery.test_defects: automatic` is set in `.faberflow/config.yaml`, Faberflow runs an independent failure review and one bounded test-only repair in a disposable worktree; otherwise fix the test (or the acceptance criteria) in the task worktree, commit it, then `resume` |
-| PhaseGreen edited nothing twice, stopped at the investigation limit, or the same failure repeated | If the tests still fail on the untouched stubs (`NotImplementedError`), the agent never reached the writing step: check its log for repeated fruitless searches, raise `llm.max_tool_iterations` or `limits.max_investigation_calls`, or implement the owned modules yourself and `resume`. Otherwise Faberflow runs an independent read-only failure review (`failure_review`) and includes its verdict (`implementation_issue`, `suspected_test_defect`, `dependency_or_ownership`, `environment_issue`, or `inconclusive`) in the blocker message; inspect the worktree against the acceptance criteria, fix whichever is wrong, then `resume` |
+| Red rejected: tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`), or a tag names a case the plan does not have. `retry` with guidance, or tag the tests yourself and `resume` |
+| The builder amended a test away from the approved test plan | During Green the builder corrected a test with `amend_test` so that it no longer asserts the case's planned `expected` value. The blocker shows the diff and the amendment's checks. If the plan was wrong, `resume` keeps the amendment as the accepted test; `retry` discards it and runs Green again against the accepted tests |
+| Test amendment rejected / review allowance exhausted | An amendment failed its checks (changed another case, removed or skipped a test, emptied assertions, or passes against the original stubs) or the independent `amendment_review` rejected it. The accepted tests were restored and the attempt counted as a Green retry. If the test really is wrong, fix it in the worktree and `resume`: test changes you leave in place are accepted as-is |
+| PhaseGreen edited nothing twice, or the same failure repeated | If the tests still fail on the untouched stubs (`NotImplementedError`), the agent never reached the writing step: check its log for repeated fruitless searches, raise `llm.max_tool_iterations` or `limits.max_investigation_calls`, or implement the owned modules yourself and `resume`. Otherwise inspect the worktree against the acceptance criteria and the test plan, fix whichever is wrong (a test fix is accepted when you `resume`), or `retry` with guidance |
 | Model output hit token limit (`output_truncated`) | The model exhausted `max_tokens` (often in reasoning tokens) before calling a tool or completing. Raise `llm.default.max_tokens` (or the agent's `max_tokens`) or `retry` with narrower guidance |
 | Test command could not start (or the Python toolchain/pytest is missing), or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification. A start failure stops the whole run with exit code 1 and no new tasks start; tasks that were still going stop before their next agent call (`halted`). After the fix, `faberflow run --resume` and pick *Resume all* |
 | Completed dependency branches cannot merge | In the dependant task worktree, run `git merge <dependency-branch>`, resolve the conflict and commit it. Then `resume` re-runs dependency setup; `abort` ends the task. No agent has run for this task yet. |

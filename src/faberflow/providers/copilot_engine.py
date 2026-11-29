@@ -24,7 +24,6 @@ from pydantic import BaseModel, SecretStr
 
 from faberflow.agents.budget import (
     DEADLINE_NOTE,
-    DEFECT_REPORTED_NOTE,
     INVESTIGATIVE_TOOLS,
     TOOL_LIMIT_NOTE,
     BudgetTracker,
@@ -252,20 +251,13 @@ class _ToolGate:
             ):
                 self.tracker.record_full_read(read_path)
             mutated = bool(message.additional_kwargs.get("mutated", False))
-            is_defect = name == "report_test_defect" and not is_error
             self.tracker.record_tool(
                 name,
                 is_error=is_error,
                 mutated=mutated,
-                reported_defect=is_defect,
             )
             if mutated and not is_error:
                 self._write_only_reason = ""
-            if is_defect:
-                self._halted_reason = (
-                    "test defect reported; give your final answer now"
-                )
-                return ""
             if self.tracker.investigation_exhausted():
                 if self.tracker.budget.planning or self._write_only_reason:
                     self._halt_investigation()
@@ -279,7 +271,7 @@ class _ToolGate:
                     f"\n\n[NOTICE: {self.tracker.investigation_streak}/{limit} "
                     "investigative calls reached without a content-changing "
                     "edit. Investigative tools are now disabled; make the "
-                    "required edit, call report_test_defect, or finish.]"
+                    "required edit, call amend_test, or finish.]"
                 )
             if self.tracker.should_warn_investigation():
                 if self.tracker.budget.planning:
@@ -290,7 +282,7 @@ class _ToolGate:
                 return (
                     f"\n\n[NOTICE: {self.tracker.investigation_streak}/{limit} "
                     "investigative calls without a content-changing edit. Make "
-                    "the required edit, call report_test_defect, or finish.]"
+                    "the required edit, call amend_test, or finish.]"
                 )
             return ""
 
@@ -420,8 +412,6 @@ class CopilotEngine:
         ):
             stop_cause = AgentStopCause.MAX_TOOL_CALLS
             note = TOOL_LIMIT_NOTE
-        elif stop_cause is AgentStopCause.TEST_DEFECT_REPORTED:
-            note = DEFECT_REPORTED_NOTE
         elif stop_cause is AgentStopCause.RUN_DEADLINE:
             note = DEADLINE_NOTE
         execution = AgentExecutionSummary(

@@ -9,14 +9,15 @@ from faberflow.paths import ProjectPaths
 PROMPT_NAMES = (
     "business_analyst",
     "software_architect",
+    "test_planner",
+    "builder",
     "phase_red",
     "phase_green",
     "syntax_recovery",
     "phase_refactor",
     "reconciliation",
     "technical_writer",
-    "failure_review",
-    "test_repair",
+    "amendment_review",
 )
 
 

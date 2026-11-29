@@ -19,10 +19,8 @@ from faberflow.paths import ProjectPaths
 from faberflow.policy import AccessPolicy
 from faberflow.scaffold import scaffold
 from faberflow.state import (
+    AmendmentVerdict,
     ArchitecturePlan,
-    CandidateReviewVerdict,
-    FailureCategory,
-    FailureDiagnosis,
     ModuleContract,
     ProjectContext,
     Requirements,
@@ -30,8 +28,11 @@ from faberflow.state import (
     SymbolStub,
     SyntaxIssue,
     TechnicalTask,
-    TestDefect,
+    TestAmendment,
+    TestCase,
     TestOutcome,
+    TestPlan,
+    TestPlanSet,
     TestResult,
 )
 from faberflow.tools import ALL_TOOLS
@@ -89,13 +90,8 @@ def invoke_tool(name: str, config: RunnableConfig, **args: object) -> str:
 def report(
     summary: str = "ok",
     files_edited: list[str] | None = None,
-    test_defect: TestDefect | None = None,
 ) -> AgentRun:
-    return AgentRun(
-        summary=summary,
-        files_edited=files_edited or [],
-        test_defect=test_defect,
-    )
+    return AgentRun(summary=summary, files_edited=files_edited or [])
 
 
 class AgentReport(BaseModel):
@@ -149,6 +145,37 @@ IMPLEMENTATIONS = {
 EXPECTED = {"add": "5", "mul": "6", "sub": "-1", "pow": "8"}
 
 
+def case_id(op: str) -> str:
+    return f"T1-{op}"
+
+
+def plan_for(task: TechnicalTask) -> TestPlan:
+    op = task.task_id.removeprefix("t-")
+    return TestPlan(
+        task_id=task.task_id,
+        cases=[
+            TestCase(
+                case_id=case_id(op),
+                criterion="AC1",
+                given="two ints 2 and 3",
+                when=f"calling {op}",
+                then="the result is returned",
+                expected=EXPECTED.get(op, ""),
+            )
+        ],
+    )
+
+
+def red_test(op: str, body: str | None = None) -> str:
+    """The fake builder's Red test, tagged with its planned case."""
+    body = body or f"assert {op}(2, 3) == {EXPECTED[op]}"
+    return (
+        f"import pytest\n\nfrom calc.{op} import {op}\n\n\n"
+        f'@pytest.mark.case("{case_id(op)}")\n'
+        f"def test_{op}():\n    {body}\n"
+    )
+
+
 class FakeSuite:
     """Deterministic agents that act through the real worktree-scoped tools."""
 
@@ -165,6 +192,10 @@ class FakeSuite:
         self.break_syntax: dict[str, int] = {}
         self.fix_syntax = True
         self.register_in_registry = not disjoint
+        self.amendment_verdicts: list[bool] = []
+        # task_id -> whole-file test content Green submits through amend_test.
+        self.amend: dict[str, str] = {}
+        self.green_notes: list[str] = []
 
     def business_analyst(
         self, objective: str, context: ProjectContext, audit=None
@@ -220,18 +251,27 @@ class FakeSuite:
             previous_plan=previous_plan,
         )
 
-    def phase_red(self, task, contracts, feedback, config, audit=None):
+    def test_planner(
+        self, objective, requirements, plan, feedback, config, audit=None
+    ) -> AgentRun[TestPlanSet]:
+        self.calls.append(("test_planner", feedback))
+        return AgentRun(
+            output=TestPlanSet(plans=[plan_for(t) for t in plan.tasks])
+        )
+
+    def phase_red(
+        self, task, contracts, test_plan, feedback, config, audit=None
+    ):
         self.calls.append(("phase_red", task.task_id))
         op = task.task_id.removeprefix("t-")
         mode = self.red_mode.get(task.task_id, "valid")
-        body = (
-            "assert True"
-            if mode == "passing"
-            else f"assert {op}(2, 3) == {EXPECTED[op]}"
-        )
-        content = (
-            f"from calc.{op} import {op}\n\n\ndef test_{op}():\n    {body}\n"
-        )
+        if mode == "untagged":
+            content = (
+                f"from calc.{op} import {op}\n\n\ndef test_{op}():\n"
+                f"    assert {op}(2, 3) == {EXPECTED[op]}\n"
+            )
+        else:
+            content = red_test(op, "assert True" if mode == "passing" else None)
         invoke_tool(
             "write_whole_file",
             config,
@@ -243,11 +283,39 @@ class FakeSuite:
         return report("tests written")
 
     def phase_green(
-        self, task, contracts, file_cache, feedback, config, audit=None
+        self,
+        task,
+        contracts,
+        test_plan,
+        red_notes,
+        file_cache,
+        feedback,
+        config,
+        audit=None,
     ):
         self.calls.append(("phase_green", task.task_id))
+        self.green_notes.append(red_notes)
         op = task.task_id.removeprefix("t-")
         worktree = Path(config["configurable"]["worktree_path"])
+        amended = self.amend.pop(task.task_id, None)
+        if amended is not None:
+            invoke_tool(
+                "amend_test",
+                config,
+                case_id=case_id(op),
+                filepath=task.test_files[0],
+                content=amended,
+                reason="the expected value contradicts the criteria",
+            )
+            amendments = [
+                TestAmendment(
+                    case_id=case_id(op),
+                    filepath=task.test_files[0],
+                    reason="the expected value contradicts the criteria",
+                )
+            ]
+        else:
+            amendments = []
         if self.break_syntax.get(task.task_id, 0) > 0:
             self.break_syntax[task.task_id] -= 1
             (worktree / f"calc/{op}.py").write_text(
@@ -277,7 +345,9 @@ class FakeSuite:
                     new_code=f'def register_{op}() -> str:\n    return "{op}"\n',
                 )
                 edited.append("calc/registry.py")
-        return report("implemented", edited)
+        run = report("implemented", edited)
+        run.amendments = amendments
+        return run
 
     def syntax_recovery(
         self,
@@ -319,43 +389,18 @@ class FakeSuite:
         )
         return report("docs updated")
 
-    def failure_review(
-        self, task, contracts, evidence_brief, config, audit=None
-    ) -> AgentRun[FailureDiagnosis]:
-        self.calls.append(("failure_review", task.task_id))
-        return AgentRun(
-            output=FailureDiagnosis(
-                category=FailureCategory.INCONCLUSIVE,
-                summary="No automated diagnosis scripted.",
-                criterion_refs=list(task.acceptance_criteria[:1]),
-                affected_files=list(task.test_files[:1]),
-                evidence=["default fake review"],
-                proposed_action="Inspect the failing test and implementation.",
-            )
+    def amendment_review(
+        self, task, test_plan, evidence_brief, config, audit=None
+    ) -> AgentRun[AmendmentVerdict]:
+        self.calls.append(("amendment_review", task.task_id))
+        approved = (
+            self.amendment_verdicts.pop(0) if self.amendment_verdicts else True
         )
-
-    def test_repair(
-        self,
-        task,
-        contracts,
-        diagnosis,
-        file_cache,
-        feedback,
-        config,
-        audit=None,
-    ) -> AgentRun:
-        self.calls.append(("test_repair", task.task_id))
-        return report("no test repair scripted")
-
-    def review_test_repair(
-        self, task, contracts, diagnosis, candidate_brief, config, audit=None
-    ) -> AgentRun[CandidateReviewVerdict]:
-        self.calls.append(("review_test_repair", task.task_id))
         return AgentRun(
-            output=CandidateReviewVerdict(
-                approved=False,
-                summary="No candidate review scripted.",
-                rejection_reasons=["not scripted"],
+            output=AmendmentVerdict(
+                approved=approved,
+                summary="scripted amendment review",
+                reasons=[] if approved else ["weakens the case"],
             )
         )
 

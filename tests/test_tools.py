@@ -4,8 +4,10 @@ import os
 from pathlib import Path
 
 import pytest
+from langchain_core.runnables import RunnableConfig
 
 from faberflow.drivers import ASTParseError
+from faberflow.policy import AccessPolicy
 from faberflow.tools import (
     ALL_TOOLS,
     TOOL_ACCESS,
@@ -428,24 +430,24 @@ EXPECTED_MATRIX = {
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
         Role.TECH_WRITER,
-        Role.FAILURE_REVIEW,
-        Role.TEST_REPAIR,
+        Role.AMENDMENT_REVIEW,
+        Role.TEST_PLANNER,
     },
     "search_codebase": {
         Role.ARCHITECT,
         Role.PHASE_RED,
         Role.PHASE_GREEN,
         Role.RECONCILIATION,
-        Role.FAILURE_REVIEW,
-        Role.TEST_REPAIR,
+        Role.AMENDMENT_REVIEW,
+        Role.TEST_PLANNER,
     },
     "inspect_ast_exports": {
         Role.ARCHITECT,
         Role.PHASE_RED,
         Role.PHASE_GREEN,
         Role.RECONCILIATION,
-        Role.FAILURE_REVIEW,
-        Role.TEST_REPAIR,
+        Role.AMENDMENT_REVIEW,
+        Role.TEST_PLANNER,
     },
     "replace_ast_node": {
         Role.PHASE_GREEN,
@@ -474,10 +476,9 @@ EXPECTED_MATRIX = {
         Role.SYNTAX_RECOVERY,
         Role.RECONCILIATION,
         Role.TECH_WRITER,
-        Role.TEST_REPAIR,
     },
-    "report_test_defect": {
-        # Only the phase that is blocked by a wrong test may judge it.
+    "amend_test": {
+        # Only the builder's Green turn may change a test, case by case.
         Role.PHASE_GREEN,
     },
 }
@@ -506,23 +507,108 @@ def test_tool_schemas_hide_runnable_config(tool_name: str) -> None:
     assert "config" not in ALL_TOOLS[tool_name].args
 
 
-def test_report_test_defect_changes_no_files(cfg, worktree: Path) -> None:
-    before = sorted(p.name for p in (worktree / "pkg").iterdir())
-    out = invoke_tool(
-        "report_test_defect",
-        cfg,
-        test_id="tests/test_add.py::test_add",
-        why="3600 / 7200 is 0.5, not 1.0",
-        expected="1.0",
-        actual="0.5",
+TWO_CASES = (
+    "import pytest\n\n\n"
+    '@pytest.mark.case("T1-one")\n'
+    "def test_one():\n    assert 1 == {one}\n\n\n"
+    '@pytest.mark.case("T2-two")\n'
+    "def test_two():\n    assert 2 == {two}\n"
+)
+
+
+@pytest.fixture
+def amend_cfg(worktree: Path) -> RunnableConfig:
+    (worktree / "tests").mkdir(exist_ok=True)
+    (worktree / "tests" / "test_cases.py").write_text(
+        TWO_CASES.format(one=1, two=3)
     )
-    assert "tests/test_add.py::test_add" in out
-    assert "0.5" in out and "1.0" in out
-    assert sorted(p.name for p in (worktree / "pkg").iterdir()) == before
+    return {
+        "configurable": {
+            "worktree_path": str(worktree),
+            "language": "python",
+            "access_policy": AccessPolicy(
+                "phase_green",
+                frozenset({"pkg/mod.py"}),
+                amendable=frozenset({"tests/test_cases.py"}),
+                case_ids=frozenset({"T1-one", "T2-two"}),
+            ),
+        }
+    }
 
 
-def test_report_test_defect_requires_a_worktree() -> None:
-    with pytest.raises(PathSecurityError):
-        ALL_TOOLS["report_test_defect"].invoke(
-            {"test_id": "t", "why": "w"}, config={"configurable": {}}
+def test_amend_test_rewrites_only_the_named_case(
+    amend_cfg, worktree: Path
+) -> None:
+    out = invoke_tool(
+        "amend_test",
+        amend_cfg,
+        case_id="T2-two",
+        filepath="tests/test_cases.py",
+        content=TWO_CASES.format(one=1, two=2),
+        reason="2 == 2",
+    )
+    assert out.startswith("Amended T2-two in tests/test_cases.py")
+    text = (worktree / "tests" / "test_cases.py").read_text()
+    assert "assert 2 == 2" in text
+
+
+@pytest.mark.parametrize(
+    ("case_id", "content", "match"),
+    [
+        # Another case's test changed under T2's name.
+        ("T2-two", TWO_CASES.format(one=9, two=3), "not tagged with T2-two"),
+        # Dropping a case tag removes a planned case.
+        (
+            "T2-two",
+            TWO_CASES.format(one=1, two=2).replace(
+                '@pytest.mark.case("T2-two")\n', ""
+            ),
+            "dropped case tag",
+        ),
+        # Deleting a test is never an amendment.
+        (
+            "T1-one",
+            TWO_CASES.format(one=1, two=3).split("\n\n\n@pytest.mark.case")[0]
+            + "\n",
+            "removed test test_two",
+        ),
+        # Unknown case ids are refused before the file is read.
+        ("T9-nope", TWO_CASES.format(one=1, two=2), "may not amend"),
+    ],
+)
+def test_amend_test_refuses_out_of_scope_changes(
+    amend_cfg, worktree: Path, case_id: str, content: str, match: str
+) -> None:
+    before = (worktree / "tests" / "test_cases.py").read_text()
+    with pytest.raises(Exception, match=match):
+        invoke_tool(
+            "amend_test",
+            amend_cfg,
+            case_id=case_id,
+            filepath="tests/test_cases.py",
+            content=content,
+            reason="because",
+        )
+    assert (worktree / "tests" / "test_cases.py").read_text() == before
+
+
+def test_builder_cannot_write_tests_with_ordinary_tools(amend_cfg) -> None:
+    with pytest.raises(WriteRestrictedError):
+        invoke_tool(
+            "write_whole_file",
+            amend_cfg,
+            filepath="tests/test_cases.py",
+            content="def test_one():\n    assert True\n",
+        )
+
+
+def test_amend_test_requires_a_trusted_policy(cfg) -> None:
+    with pytest.raises(WriteRestrictedError):
+        invoke_tool(
+            "amend_test",
+            cfg,
+            case_id="T1-one",
+            filepath="tests/test_cases.py",
+            content="x = 1\n",
+            reason="r",
         )

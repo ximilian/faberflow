@@ -33,11 +33,12 @@ from faberflow.agents.runner import (
 )
 from faberflow.agents.suite import task_brief
 from faberflow.paths import ProjectPaths
+from faberflow.policy import AccessPolicy
 from faberflow.prompts import PROMPT_NAMES, PromptLibrary
 from faberflow.sanitize import RECEIPT_KEY
-from faberflow.state import AgentStopCause, RunOutcome
+from faberflow.state import AgentStopCause, RunOutcome, TestAmendment
 from faberflow.tools import Role, tools_for
-from tests.conftest import AgentReport, add_task, contract
+from tests.conftest import AgentReport, add_task, contract, plan_for
 
 
 class ScriptedChatModel(BaseChatModel):
@@ -629,36 +630,57 @@ def test_investigation_limit_ignores_failed_reads_and_grants_write_only_turn(
     ]
 
 
-def test_report_test_defect_is_terminal_in_runner(
-    tmp_path: Path, tool_config_for
-) -> None:
+TAGGED_TEST = (
+    "import pytest\n\n\n"
+    '@pytest.mark.case("T1-x")\n'
+    "def test_x():\n    assert 1 + 1 == {}\n"
+)
+
+
+def test_amend_test_is_recorded_as_an_amendment(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_x.py").write_text(TAGGED_TEST.format(3))
     model = ScriptedChatModel(
         responses=[
             _call(
-                "report_test_defect",
-                "d1",
-                test_id="tests/test_x.py::test_bad",
-                expected="1",
-                actual="2",
-                why="contradicts spec",
+                "amend_test",
+                "a1",
+                case_id="T1-x",
+                filepath="tests/test_x.py",
+                content=TAGGED_TEST.format(2),
+                reason="1 + 1 is 2",
             ),
-            AIMessage(content="extra turn that must not run"),
+            AIMessage(content="amended"),
         ],
         structured=RuntimeError("no structured call expected"),
     )
+    config = {
+        "configurable": {
+            "worktree_path": str(tmp_path),
+            "language": "python",
+            "access_policy": AccessPolicy(
+                "phase_green",
+                amendable=frozenset({"tests/test_x.py"}),
+                case_ids=frozenset({"T1-x"}),
+            ),
+        }
+    }
     run = ToolCallingAgent(
         model,
         name="phase_green",
         system_prompt="s",
         tools=tools_for(Role.PHASE_GREEN),
         max_iterations=5,
-    ).run("go", tool_config_for(tmp_path))
+    ).run("go", config)
 
-    assert run.outcome is RunOutcome.COMPLETED
-    assert run.stop_cause is AgentStopCause.TEST_DEFECT_REPORTED
-    assert run.test_defect is not None
-    assert run.test_defect.test_id == "tests/test_x.py::test_bad"
-    assert len(model.seen) == 1
+    assert run.stop_cause is AgentStopCause.COMPLETED
+    assert run.amendments == [
+        TestAmendment(
+            case_id="T1-x", filepath="tests/test_x.py", reason="1 + 1 is 2"
+        )
+    ]
+    assert run.files_edited == ["tests/test_x.py"]
+    assert "== 2" in (tmp_path / "tests" / "test_x.py").read_text()
 
 
 def test_run_deadline_stops_loop_cleanly(
@@ -934,14 +956,14 @@ def test_prompt_library_injects_style_and_prefers_overrides(
     assert library.system_prompt("phase_red").startswith("CUSTOM RED")
 
 
-def test_phase_green_prompt_names_the_test_defect_escape_hatch(
+def test_phase_green_prompt_names_the_amendment_tool(
     project: ProjectPaths,
 ) -> None:
     """The tool is useless if the prompt never tells the agent it exists."""
     prompt = PromptLibrary(project).system_prompt("phase_green")
-    assert "report_test_defect" in prompt
-    # The prohibition stays; the escape hatch is its counterpart.
-    assert "Never edit the tests" in prompt
+    assert "amend_test" in prompt
+    # The guard against weakening tests is stated alongside the permission.
+    assert "never use" in prompt
 
 
 def test_task_brief_contains_contract_and_locks() -> None:
@@ -975,6 +997,8 @@ def test_phase_green_injects_the_whole_cached_test_file(
     suite.phase_green(
         task,
         [],
+        None,
+        "",
         {"tests/test_add.py": content},
         "assert 0 == 5",
         tool_config_for(project.root),
@@ -1027,16 +1051,28 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
     assert "Reviewer feedback" in model.seen[-2][1].content
     assert "# Contract rules (Python)" in model.seen[-2][1].content
     # Coding agents end with their final message: no structured call.
-    red = suite.phase_red(task, [contract("add")], "rejected: passes", cfg)
+    red = suite.phase_red(
+        task, [contract("add")], plan_for(task), "rejected: passes", cfg
+    )
     assert red.output is None and red.summary == "done"
     assert "REJECTED" in model.seen[-1][1].content
+    assert "`T1-add` (AC1, unit)" in model.seen[-1][1].content
+    # Both turns share the builder persona before their phase rules.
+    assert model.seen[-1][0].content.startswith("You are the **Builder**")
     suite.phase_green(
-        task, [], {"tests/test_add.py": "def test(): ..."}, "assert 0 == 5", cfg
+        task,
+        [],
+        plan_for(task),
+        "Your closing note:\nred notes",
+        {"tests/test_add.py": "def test(): ..."},
+        "assert 0 == 5",
+        cfg,
     )
-    assert (
-        "assert 0 == 5" in model.seen[-1][1].content
-        and "tests/test_add.py" in model.seen[-1][1].content
-    )
+    green_prompt = model.seen[-1][1].content
+    assert "assert 0 == 5" in green_prompt
+    assert "tests/test_add.py" in green_prompt
+    assert "## Your Red turn" in green_prompt and "red notes" in green_prompt
+    assert "## Green turn" in model.seen[-1][0].content
     suite.syntax_recovery(
         task,
         SyntaxIssue(filepath="calc/add.py", message="invalid syntax (line 2)"),

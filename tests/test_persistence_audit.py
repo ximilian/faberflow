@@ -23,7 +23,14 @@ from faberflow.persistence import (
     project_lock,
 )
 from faberflow.provider_errors import ProviderRequestError
-from faberflow.state import ENUM_TYPES, STATE_TYPES, SyntaxIssue, TestDefect
+from faberflow.state import (
+    ENUM_TYPES,
+    STATE_TYPES,
+    SyntaxIssue,
+    TestAmendment,
+    TestCase,
+    TestPlan,
+)
 
 MOUNTINFO = """\
 22 1 0:20 / / rw,relatime - ext4 /dev/sda1 rw
@@ -356,26 +363,39 @@ def test_operation_events_trace_every_outcome(git_repo: Path) -> None:
     assert events[4][1]["result"] == {"summary": "done"}
 
 
-def test_checkpoint_serde_round_trips_a_reported_test_defect(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "value",
+    [
+        TestAmendment(
+            case_id="T1-capacity",
+            filepath="tests/test_mod.py",
+            reason="the done issue's overrun is not counted",
+        ),
+        TestPlan(
+            task_id="t1",
+            cases=[
+                TestCase(
+                    case_id="T1-capacity",
+                    criterion="AC1",
+                    given="a sprint",
+                    when="computing capacity",
+                    then="the overrun counts",
+                    expected="130",
+                )
+            ],
+        ),
+    ],
+)
+def test_checkpoint_serde_round_trips_task_channel_values(
+    tmp_path: Path, value: object
 ) -> None:
-    """A blocked task's diagnosis must survive the checkpoint unchanged.
-
-    LangGraph stores each node write per channel, so `{"test_defect": ...}`
-    is serialized as a bare `TestDefect`. Without an allow-list entry it comes
-    back as a plain dict and the diagnosis is lost.
-    """
-    defect = TestDefect(
-        test_id="tests/test_mod.py::test_capacity",
-        expected="130",
-        actual="50",
-        why="the done issue's overrun is not counted",
-    )
+    """LangGraph serializes each node write per channel, so a bare model
+    needs an allow-list entry or it comes back as a plain dict."""
     with open_checkpointer(tmp_path / "state.db") as saver:
-        restored = saver.serde.loads_typed(saver.serde.dumps_typed(defect))
+        restored = saver.serde.loads_typed(saver.serde.dumps_typed(value))
 
-    assert isinstance(restored, TestDefect)
-    assert restored == defect
+    assert type(restored) is type(value)
+    assert restored == value
 
 
 def test_every_state_model_and_enum_is_in_the_serde_allow_list() -> None:

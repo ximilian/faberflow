@@ -778,41 +778,34 @@ def rule_run_deadline(ev: Evidence) -> Iterator[Finding]:
         )
 
 
-def rule_failure_diagnosis(ev: Evidence) -> Iterator[Finding]:
-    """Independent failure review classified a blocked task's root cause."""
+def rule_amendment_rejected(ev: Evidence) -> Iterator[Finding]:
+    """The independent reviewer rejected the builder's test amendment."""
     for task_id, state in _unfinished(ev):
-        diag = state.failure_diagnosis
-        if diag is None:
+        verdict = state.amendment_review
+        if verdict is None or verdict.approved:
             continue
-        severity: Severity = (
-            "error"
-            if diag.category.value
-            in ("suspected_test_defect", "dependency_or_ownership")
-            else "warning"
-        )
-        remedy_parts = [_clip(diag.summary, 240)]
-        if diag.proposed_action:
-            remedy_parts.append(f"Proposed fix: {_clip(diag.proposed_action)}")
-        if state.recovery_budget.rejection_reason:
-            note = _clip(state.recovery_budget.rejection_reason)
-            remedy_parts.append(f"Recovery note: {note}")
+        reasons = "; ".join(_clip(r) for r in verdict.reasons[:3])
         yield Finding(
-            rule="failure-diagnosis",
-            severity=severity,
+            rule="amendment-rejected",
+            severity="warning",
             task_id=task_id,
             title=(
-                f"Independent failure review ({diag.category.value}): "
-                f"{_clip(diag.summary, 100)}"
+                f"Test amendment rejected by review: "
+                f"{_clip(verdict.summary, 100)}"
             ),
             evidence=_refs(
                 [
                     e
                     for e in _by(ev, "structured_output")
                     if e.task_id == task_id
-                    and e.record.get("schema") == "FailureDiagnosis"
+                    and e.record.get("schema") == "AmendmentVerdict"
                 ][-1:]
             ),
-            remedy=" ".join(remedy_parts),
+            remedy=(
+                f"{reasons + ' ' if reasons else ''}The accepted tests were "
+                "restored. If the test really is wrong, fix it in the task "
+                "worktree and resume: human test changes are accepted as-is."
+            ),
             command=(
                 "faberflow run --resume" if _resumable(ev, task_id) else None
             ),
@@ -868,44 +861,6 @@ def rule_contract_violation(ev: Evidence) -> Iterator[Finding]:
                 "guidance, or reject the plan if the contract itself is wrong."
             ),
             command="faberflow run --resume",
-        )
-
-
-def rule_test_defect(ev: Evidence) -> Iterator[Finding]:
-    """PhaseGreen reported a test that contradicts the acceptance criteria."""
-    for task_id, state in _unfinished(ev):
-        defect = state.test_defect
-        if defect is None:
-            continue
-        detail = " ".join(
-            part
-            for part in (
-                f"expected {defect.expected}," if defect.expected else "",
-                f"got {defect.actual}." if defect.actual else "",
-                defect.why,
-            )
-            if part
-        )
-        yield Finding(
-            rule="test-defect",
-            severity="error",
-            task_id=task_id,
-            title=f"PhaseGreen reports a defective test: {defect.test_id}",
-            evidence=_refs(
-                [
-                    e
-                    for e in _by(ev, "tool_call")
-                    if e.task_id == task_id
-                    and e.record.get("tool") == "report_test_defect"
-                ][-1:]
-            ),
-            remedy=(
-                f"{_clip(detail)} The agent may not edit tests, so it cannot "
-                "resolve this itself. Fix the test (or the task's acceptance "
-                "criteria) in the task worktree, commit it, then resume."
-            ),
-            command="faberflow run --resume",
-            worktree=_worktree(ev, task_id),
         )
 
 
@@ -1116,10 +1071,9 @@ RULES: tuple[Rule, ...] = (
     rule_run_deadline,
     rule_repeated_reads,
     rule_planning_exhausted,
-    rule_failure_diagnosis,
+    rule_amendment_rejected,
     rule_output_truncated,
     rule_contract_violation,
-    rule_test_defect,
     rule_write_restricted,
     rule_provider_failure,
     rule_planning_failed,
@@ -1205,10 +1159,10 @@ def _excerpt(event: LogEvent) -> str:
         case "tool_call":
             tool = record.get("tool")
             # Successful read_file outputs hold raw repository files; export
-            # only the receipt unless the call failed or reported a defect.
+            # only the receipt unless the call failed or amended a test.
             body = (
                 record.get("output", "")
-                if record.get("error") or tool == "report_test_defect"
+                if record.get("error") or tool == "amend_test"
                 else record.get("receipt", "")
             )
             return f"{tool}: {body}" if body else ""
@@ -1306,10 +1260,11 @@ def _tasks_section(ev: Evidence) -> list[str]:
                 f"mutates={', '.join(state.task.mutates_modules)}",
                 f"tests={', '.join(state.task.test_files)}",
             ]
-            if state.failure_diagnosis is not None:
-                diag = state.failure_diagnosis
-                summary = _clip(diag.summary, 120)
-                parts.append(f"diagnosis={diag.category.value}:{summary}")
+            if state.amendment_review is not None:
+                review = state.amendment_review
+                verdict = "approved" if review.approved else "rejected"
+                summary = _clip(review.summary, 120)
+                parts.append(f"amendment_review={verdict}:{summary}")
             if state.blocker_reason:
                 parts.append(f"blocker={_clip(state.blocker_reason, 300)}")
         lines.append(f"- `{task_id}`: " + "; ".join(parts))

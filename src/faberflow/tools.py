@@ -18,6 +18,7 @@ from faberflow.drivers import LanguageDriver, get_driver
 from faberflow.execution import run_bounded
 from faberflow.paths import PathSecurityError, resolve_in_root
 from faberflow.policy import AccessPolicy
+from faberflow.test_cases import scope_errors
 
 WORKTREE_KEY = "worktree_path"
 LANGUAGE_KEY = "language"
@@ -53,7 +54,7 @@ TOOL_EMOJI: dict[str, str] = {
     "upsert_module_statement": "✏️",
     "add_import": "📥",
     "write_whole_file": "📝",
-    "report_test_defect": "🚩",
+    "amend_test": "🩹",
 }
 
 
@@ -115,12 +116,12 @@ def describe_tool_call(
             detail = f"Adding import to {filepath}"
         case "write_whole_file" if filepath:
             detail = f"Writing {filepath}"
-        case "report_test_defect":
-            test_id = _clip(params.get("test_id", ""))
+        case "amend_test":
+            case_id = _clip(params.get("case_id", ""))
             detail = (
-                f"Reporting a defective test ({test_id})"
-                if test_id
-                else "Reporting a defective test"
+                f"Amending test {case_id} in {filepath}"
+                if case_id and filepath
+                else "Amending a test"
             )
         case _:
             detail = f"Running {tool_name}"
@@ -454,24 +455,42 @@ def write_whole_file(
 
 
 @tool
-def report_test_defect(
-    test_id: str,
-    why: str,
+def amend_test(
+    case_id: str,
+    filepath: str,
+    content: str,
+    reason: str,
     config: RunnableConfig,
-    expected: str = "",
-    actual: str = "",
 ) -> str:
-    """Report a test that contradicts the task's acceptance criteria.
+    """Rewrite a test file to correct the tests of one planned case.
 
-    Use this instead of bending the implementation to satisfy a test that is
-    wrong (bad arithmetic, wrong expected value, wrong fixture). It changes no
-    files; it stops the loop and hands the diagnosis to a human.
+    Use only when a test contradicts the task's acceptance criteria or its
+    test plan (wrong expected value, wrong fixture, unstable assertion).
+    Only tests tagged with `case_id` may change, and no test or case tag may
+    be removed. The amendment is re-verified against the original stubs and
+    independently reviewed before the tests count.
     """
-    runtime_from_config(config)  # reject calls outside a task worktree
-    return (
-        f"Reported test defect in {test_id}: expected {expected or '?'}, "
-        f"got {actual or '?'}. {why}"
-    )
+    rt = runtime_from_config(config)
+    rel = rt.rel(resolve_in_root(rt.root, filepath))
+    if rt.policy is None or not rt.policy.can_amend(rel, case_id):
+        role = rt.policy.role if rt.policy else "this agent"
+        raise WriteRestrictedError(
+            f"{role} may not amend case {case_id!r} in {rel}"
+        )
+    if not reason.strip():
+        raise ValueError("give the reason the test is wrong")
+    path = resolve_in_root(rt.root, filepath, write=True)
+    before = _read_path(path, filepath) if path.is_file() else ""
+    rt.driver.check_syntax(content, rel)
+    content = rt.driver.format(content, rel, rt.root)
+    rt.driver.check_syntax(content, rel)
+    errors = scope_errors(rt.driver, before, content, rel, {case_id})
+    if errors:
+        raise ValueError("amendment rejected: " + "; ".join(errors))
+    if content == before:
+        return f"No change to {rel}"
+    _atomic_write(path, content)
+    return f"Amended {case_id} in {rel}" + _echo(rel, content)
 
 
 ALL_TOOLS: dict[str, BaseTool] = {
@@ -485,20 +504,20 @@ ALL_TOOLS: dict[str, BaseTool] = {
         upsert_module_statement,
         add_import,
         write_whole_file,
-        report_test_defect,
+        amend_test,
     )
 }
 
 
 class Role(StrEnum):
     ARCHITECT = "architect"
+    TEST_PLANNER = "test_planner"
     PHASE_RED = "phase_red"
     PHASE_GREEN = "phase_green"
     SYNTAX_RECOVERY = "syntax_recovery"
     RECONCILIATION = "reconciliation"
     TECH_WRITER = "tech_writer"
-    FAILURE_REVIEW = "failure_review"
-    TEST_REPAIR = "test_repair"
+    AMENDMENT_REVIEW = "amendment_review"
 
 
 _MUTATORS = (
@@ -512,16 +531,16 @@ _READERS = ("read_file", "search_codebase", "inspect_ast_exports")
 
 TOOL_ACCESS: dict[Role, frozenset[str]] = {
     Role.ARCHITECT: frozenset(_READERS),
+    Role.TEST_PLANNER: frozenset(_READERS),
     Role.PHASE_RED: frozenset({*_READERS, "write_whole_file"}),
     Role.PHASE_GREEN: frozenset(ALL_TOOLS),
     Role.SYNTAX_RECOVERY: frozenset(
         {"read_file", "write_whole_file", *_MUTATORS}
     ),
-    # Reconciliation fixes merged code; only PhaseGreen may judge a test.
-    Role.RECONCILIATION: frozenset(ALL_TOOLS) - {"report_test_defect"},
+    # Reconciliation fixes merged code; only the builder may amend a test.
+    Role.RECONCILIATION: frozenset(ALL_TOOLS) - {"amend_test"},
     Role.TECH_WRITER: frozenset({"read_file", "write_whole_file"}),
-    Role.FAILURE_REVIEW: frozenset(_READERS),
-    Role.TEST_REPAIR: frozenset({*_READERS, "write_whole_file"}),
+    Role.AMENDMENT_REVIEW: frozenset(_READERS),
 }
 
 

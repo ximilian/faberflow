@@ -46,6 +46,16 @@ class Unit:
     stable: bool = True
 
 
+@dataclass(frozen=True)
+class TestUnit:
+    """One test function and the planned case ids it is tagged with."""
+
+    __test__ = False
+
+    code: str
+    case_ids: frozenset[str] = frozenset()
+
+
 def mark_repeated(units: list[Unit]) -> list[Unit]:
     """Suffix repeated keys with `#n` and mark every occurrence unstable."""
     counts: dict[str, int] = {}
@@ -88,6 +98,8 @@ class LanguageDriver(ABC):
     default_sdks: tuple[str, ...]
     # Toolchain artifacts a test run creates inside every worktree.
     gitignore_entries: tuple[str, ...] = ()
+    # Files `case_marker_setup` may write on the session setup branch.
+    case_marker_files: tuple[str, ...] = ()
     marker_files: tuple[str, ...]
 
     def __init__(self, formatter: list[str] | None = None) -> None:
@@ -203,8 +215,30 @@ class LanguageDriver(ABC):
     def test_repair_violations(
         self, before_source: str, after_source: str, filepath: str
     ) -> list[str]:
-        """Reasons a candidate repair weakens or deletes tests in `filepath`."""
+        """Reasons a test amendment weakens or deletes tests in `filepath`."""
         return []
+
+    # ------------------------------------------------- planned test cases
+
+    def test_units(self, source: str, filepath: str) -> dict[str, TestUnit]:
+        """Test functions of `source`, keyed by name, with their case tags."""
+        return {}
+
+    def test_case_ids(self, source: str, filepath: str) -> dict[str, list[str]]:
+        """Planned case id -> names of the tests tagged with it."""
+        cases: dict[str, list[str]] = {}
+        for name, unit in self.test_units(source, filepath).items():
+            for case_id in unit.case_ids:
+                cases.setdefault(case_id, []).append(name)
+        return cases
+
+    def case_marker_setup(self, root: Path) -> dict[str, str]:
+        """Files (path -> new content) that register the case tag, if any.
+
+        Applied on the session setup branch so tests tagged with planned
+        case ids also run under the project's own test command.
+        """
+        return {}
 
 
 def parse_position(position: str) -> tuple[str, str | None]:

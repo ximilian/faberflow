@@ -48,12 +48,14 @@ Tab completion for commands, session ids and task ids: `faberflow completion ins
 ```mermaid
 flowchart TB
     subgraph Planning
-        CR[context_resolver] --> BA[business_analyst] --> SA[software_architect<br/>read-only, plan validated] --> G1{{gate_human_task_approval}}
+        CR[context_resolver] --> BA[business_analyst] --> SA[software_architect<br/>read-only, plan validated] --> TP[test_planner<br/>cases per criterion] --> G1{{gate_human_task_approval}}
     end
     SA -- invalid, attempts < 3 --> SA
     SA -- 3 invalid: no plan --> G1
+    TP -- invalid, attempts < 3 --> TP
+    TP -- 3 invalid: approval refused --> G1
     G1 -- reject / retry --> SA
-    G1 -- approve --> PS[phase_setup<br/>stubs on setup branch]
+    G1 -- approve --> PS[phase_setup<br/>stubs + case marker on setup branch]
     PS -- Send ≤3 --> RT[run_task ×N]
     RT --> TB[task_barrier] -- next wave --> RT
     TB -- blocked --> GB{{gate_blocked_tasks}} -- synced --> RT
@@ -79,15 +81,19 @@ Each `run_task` invokes the TDD subgraph on its **own thread** `"{session_id}:ta
 
 ```mermaid
 flowchart LR
-  D[prepare_dependencies] --> R[phase_red] --> VR[verify_red]
+  D[prepare_dependencies] --> R[phase_red<br/>builder: Red turn] --> VR[verify_red]
   D -- dependency merge conflict --> B{{human_blocker_gate}}
-    VR -- rejected, retries < max --> R
-    VR -- accepted --> G[phase_green] --> VG[verify_green]
+    VR -- rejected / cases missing, retries < max --> R
+    VR -- accepted --> G[phase_green<br/>builder: Green turn] --> VG[verify_green]
     VG -- parse error, count < 3 --> S[syntax_recovery] --> VG
     VG -- tests fail, retries < 5 --> G
+    VG -- tests amended --> VA[verify_amendment<br/>scope, structure, plan, stubs] --> RV[review_amendment]
+    VA & RV -- rejected: tests restored --> G
+    RV -- approved: amendment committed --> VG
+    VA -- moves off the test plan --> B
     VG -- syntax ≥ 3 / tests ≥ 5 / red ≥ max --> B{{human_blocker_gate}}
-    VR & VG & VRF -- infra error / tests changed the tree --> B
-    R & G & S & RF -- agent interrupted --> B
+    VR & VG & VA & VRF -- infra error / tests changed the tree --> B
+    R & G & S & RF & RV -- agent interrupted --> B
     B -- resume: re-verify the paused step --> VG
     B -- retry: run the agent again --> G
     VG -- pass --> RF[phase_refactor] --> VRF[verify_refactor] --> FN[finalize]
@@ -116,7 +122,8 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `sanitize.py` | Agent context: file working set, tool-output receipts, token-budgeted history |
 | `tools.py` | Worktree-bounded tools; writes require a trusted `AccessPolicy` (symlink/hard-link aliases, `.git`, `.faberflow`, `.env` rejected) |
 | `providers/` | One self-contained class per LLM provider (OpenAI, OpenRouter, Copilot) behind a generic `AgentEngine`; credentials from fixed env vars. Adding a provider is one class plus one `_PROVIDERS` entry |
-| `policy.py` | Per-role write policies built from the approved plan, plan validation, human-owned paths |
+| `policy.py` | Per-role write policies built from the approved plan, plan and test-plan validation, human-owned paths |
+| `test_cases.py` | Binds tests to the approved test plan: case coverage and the scope of a test amendment |
 | `contracts.py` | Module contracts: validates each symbol stub and builds/pre-stubs whole modules deterministically |
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
@@ -128,7 +135,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `traceback_filter.py` | Language-aware traceback extraction capped at 1,500 tokens |
 | `merge.py` | Conservative three-way structural merge on top-level declarations |
 | `scheduler.py` | Module-lock overlap validation and wave selection (fan-out ≤ 3) |
-| `graph/` | Master graph, TDD subgraph, node audit logging |
+| `graph/` | Master graph, TDD subgraph, test-amendment verification, node audit logging |
 | `session.py` | Resume, status, gc and reset operations |
 | `doctor.py` | `faberflow doctor`: rule-based diagnosis of a session's state and logs, plus an allow-listed, redacted Markdown export |
 | `workshop.py` | Host bootstrap against the `workshop` CLI; sandbox-local state; installs Faberflow into the sandbox |
@@ -146,6 +153,28 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   `NotImplementedError` / `panic("not implemented")`, since tests are written against stubs. Syntax,
   import/unresolved-symbol and other runtime errors are rejected. PhaseRed changes outside its test
   files are reverted.
+- **One builder, two turns.** Red and Green are two turns of the same builder role: they share its
+  persona, and Green receives Red's closing note, the accepted failure and the accepted tests, so it
+  continues from the reasoning behind its tests. The turns stay separate graph nodes with separate,
+  plan-derived write policies, so a replayed or retried turn never runs with the other turn's
+  permissions and each turn is one journaled operation.
+- **The test plan is the reference.** After the architect, a `test_planner` agent lists the test
+  cases of every task (`T1-empty-input`, each tied to an acceptance criterion `AC1`… and, where it
+  has one, the exact `expected` literal). Coverage is checked deterministically and the human
+  approves the plan and its cases together. Every test is tagged with its case (Python:
+  `@pytest.mark.case("T1-…")`, registered in a root `conftest.py` on the setup branch; Go: a
+  `t.Run("T1-…", …)` subtest or a `name: "T1-…"` table entry), and Red is rejected while a planned
+  case has no tagged test or a tag names an unplanned case.
+- **Tests change only as reviewed amendments.** During Green, ordinary write tools still refuse the
+  test files; `amend_test(case_id, …)` may rewrite only tests tagged with that case and may not
+  delete a test or drop a tag. Before amended tests count, `verify_amendment` re-checks the scope,
+  rejects added `skip`/`xfail`/`t.Skip` and emptied assertions, re-checks plan coverage and runs the
+  amended tests against the original stubs in a disposable worktree (they must still fail). An
+  amendment that no longer asserts a case's planned `expected` value is a plan change and goes to
+  the human (`resume` keeps it, `retry` discards it). Otherwise an independent read-only
+  `amendment_review` agent always reviews it; approval commits the amendment, rejection restores
+  the accepted tests and costs a Green retry. Test changes a human leaves in place when resuming
+  are accepted as-is.
 - **Contracts are data, not code fragments.** The architect writes one contract per module
   (`doc`, `imports`, `exports`, and one declaration per symbol). The language driver gives the
   fields their meaning (Python `__all__` vs Go capitalisation), validates that each symbol stub is a
@@ -192,17 +221,11 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 - **Loop detection and bounded investigation.** Coding agents have bounded investigation windows
   (`limits.max_investigation_calls`, warning at `limits.investigation_warn_at`), total tool-call
   caps (`limits.max_coding_tool_calls`) and active run deadlines (`limits.max_coding_active_seconds`).
-  Failed or no-op writes do not reset the investigation streak, and calling `report_test_defect`
-  terminates the agent loop immediately. Every run records a structured `AgentStopCause`
-  (`completed`, `max_iterations`, `max_tool_calls`, `output_truncated`, `investigation_limit`,
-  `stalled_turns`, `degenerate_turn`, `run_deadline`, `test_defect_reported`) so output-token
-  truncation is never mislabeled as a tool-call limit. When a task stalls after reaching the
-  writing step, an independent read-only `failure_review` agent diagnoses whether the failure is an
-  implementation bug or a suspected test defect; when `recovery.test_defects: automatic` is enabled,
-  Faberflow can run one bounded `test_repair` candidate in a disposable worktree, verify its Red
-  negative control against baseline stubs and its deterministic Green behaviour on the current
-  implementation, review the diff with `failure_review`, and adopt the test-only patch without
-  losing dirty production edits.
+  Failed or no-op writes do not reset the investigation streak. Every run records a structured
+  `AgentStopCause` (`completed`, `max_iterations`, `max_tool_calls`, `output_truncated`,
+  `investigation_limit`, `stalled_turns`, `degenerate_turn`, `run_deadline`) so output-token
+  truncation is never mislabeled as a tool-call limit. A repeated identical failure tells the
+  builder it may amend a test that contradicts the criteria before the task blocks.
 - **Token budget** uses a deterministic 4 chars/token estimate (no tokenizer download in the sandbox).
 - **Reasoning effort** is set per agent with `reasoning_effort` (OpenRouter only). Reasoning tokens
   count against `max_tokens`; a low effort avoids truncated, empty answers from reasoning models.

@@ -245,7 +245,7 @@ def test_green_cannot_pass_by_rewriting_tests(
     fake_suite.ops = ("add",)
 
     def cheating_green(
-        task, contracts, file_cache, feedback, config, audit=None
+        task, contracts, plan, notes, file_cache, feedback, config, audit=None
     ):
         worktree = Path(config["configurable"]["worktree_path"])
         with pytest.raises(WriteRestrictedError):
@@ -718,8 +718,8 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
         ]
         return AgentRun(output=plan.model_copy(update={"tasks": tasks}))
 
-    def red(task, contracts, feedback, config, audit=None):
-        run = original_red(task, contracts, feedback, config, audit)
+    def red(task, contracts, plan, feedback, config, audit=None):
+        run = original_red(task, contracts, plan, feedback, config, audit)
         if task.task_id == "t-mul":
             # The task updates the test it owns so it passes in its own
             # worktree; the unmerged base version stays in integration.
@@ -1531,3 +1531,66 @@ def test_orphaned_tasks_from_a_superseded_plan_do_not_block_reconciliation(
     # The abandoned plan's task is still visible for history/audit (`faberflow
     # status` shows it), just no longer able to block progress.
     assert final.tasks["t-add"].status is TaskStatus.PENDING
+
+
+def test_test_planner_runs_after_the_architect_and_reaches_every_task(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    root = runtime.paths.root
+    main_before = git(root, "rev-parse", "main")
+    start_master(graphs, SESSION, "Add add and mul operations")
+    planned = _state(graphs)
+    assert [p.task_id for p in planned.test_plans] == ["t-add", "t-mul"]
+    names = [name for name, _ in fake_suite.calls]
+    assert names.index("software_architect") < names.index("test_planner")
+
+    _approve_plan(graphs)
+    # Setup registers the `case` marker beside the stubs, never on main.
+    setup = git(root, "show", f"{_state(graphs).setup_commit}:conftest.py")
+    assert "addinivalue_line" in setup and "case(case_id)" in setup
+    assert git(root, "rev-parse", "main") == main_before
+    worktree = runtime.paths.task_worktree(SESSION, "t-add")
+    assert (
+        '@pytest.mark.case("T1-add")'
+        in (worktree / "tests/test_add.py").read_text()
+    )
+    assert _state(graphs).phase is not MasterPhase.ABORTED
+
+
+def test_invalid_test_plans_are_retried_then_block_approval(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    original = fake_suite.test_planner
+
+    def partial(objective, requirements, plan, feedback, config, audit=None):
+        run = original(objective, requirements, plan, feedback, config, audit)
+        assert run.output is not None
+        # Drop the plan of the last task: its criteria are not covered.
+        return AgentRun(
+            output=run.output.model_copy(
+                update={"plans": run.output.plans[:-1]}
+            )
+        )
+
+    fake_suite.test_planner = partial  # type: ignore[method-assign]
+    start_master(graphs, SESSION, "Add add and mul operations")
+
+    state = _state(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+    assert state.test_plans == [] and state.plan is not None
+    assert "t-mul: no test plan" in state.plan_diagnostics
+    planner_calls = [
+        f for name, f in fake_suite.calls if name == "test_planner"
+    ]
+    assert len(planner_calls) == MAX_PLAN_ATTEMPTS
+    assert "t-mul: no test plan" in planner_calls[-1]
+
+    # Approval without a valid test plan is refused.
+    apply_gate_decision(
+        graphs, SESSION, "task_approval", HumanDecision(action="approve")
+    )
+    continue_master(graphs, SESSION)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
+    assert not _state(graphs).tasks

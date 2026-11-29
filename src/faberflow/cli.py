@@ -129,6 +129,19 @@ def _cli_errors() -> Iterator[None]:
         yield
     except Exception as exc:
         # Resolved only on failure so the success path imports nothing extra.
+        from pydantic import ValidationError
+
+        if isinstance(exc, ValidationError) and any(
+            e["type"] == "extra_forbidden" for e in exc.errors()
+        ):
+            # Checkpoints are not migrated: state written by an earlier
+            # Faberflow holds fields this version no longer has.
+            console.print(
+                "[bold red]error:[/] this session was created by an earlier "
+                "Faberflow version and cannot be resumed; erase it with "
+                "`faberflow reset -s <session>` and run it again"
+            )
+            raise typer.Exit(1) from None
         if not isinstance(exc, _expected_errors()):
             raise
         console.print(f"[bold red]error:[/] {exc}")
@@ -355,6 +368,26 @@ def _render_plan(state: MasterState, usage: str = "") -> None:
                     Text(text),
                 )
         console.print(contracts)
+    by_task = {p.task_id: p for p in state.test_plans}
+    if by_task:
+        cases = Table(title="Test plan (each test is tagged with its case)")
+        for column in ("Task", "Case", "Criterion", "Given / When / Then"):
+            cases.add_column(column)
+        cases.add_column("Expected")
+        for task in state.plan.tasks:
+            plan = by_task.get(task.task_id)
+            for index, case in enumerate(plan.cases if plan else []):
+                cases.add_row(
+                    Text(task.task_id if index == 0 else ""),
+                    Text(case.case_id),
+                    Text(f"{case.criterion} ({case.kind})"),
+                    Text(
+                        f"given {case.given}\nwhen {case.when}\n"
+                        f"then {case.then}"
+                    ),
+                    Text(case.expected or "-"),
+                )
+        console.print(cases)
 
 
 def _ask_feedback(prompt: str) -> str | None:
@@ -393,9 +426,19 @@ def _ask_task_approval(
                 return None
         return HumanDecision(action=action, feedback=feedback)
     _render_plan(state, usage=usage)
-    action = questionary.select(
-        "Approve the task plan?", choices=["approve", "reject", "abort"]
-    ).ask()
+    choices = ["approve", "reject", "abort"]
+    if not state.test_plans:
+        # Approval needs a valid test plan for every task.
+        console.print(
+            Panel(
+                "The test planner produced no valid test plan:\n"
+                f"{state.plan_diagnostics}",
+                title="Test planning failed",
+                border_style="red",
+            )
+        )
+        choices = ["reject", "abort"]
+    action = questionary.select("Approve the task plan?", choices=choices).ask()
     if action is None:
         return None
     feedback = ""

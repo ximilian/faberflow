@@ -91,33 +91,23 @@ class LanguageConfig(_Strict):
 class AgentName(StrEnum):
     BUSINESS_ANALYST = "business_analyst"
     SOFTWARE_ARCHITECT = "software_architect"
+    TEST_PLANNER = "test_planner"
     PHASE_RED = "phase_red"
     PHASE_GREEN = "phase_green"
     SYNTAX_RECOVERY = "syntax_recovery"
     PHASE_REFACTOR = "phase_refactor"
     RECONCILIATION = "reconciliation"
     TECHNICAL_WRITER = "technical_writer"
-    FAILURE_REVIEW = "failure_review"
-    TEST_REPAIR = "test_repair"
-
-
-class TestDefectMode(StrEnum):
-    DIAGNOSE_ONLY = "diagnose_only"
-    AUTOMATIC = "automatic"
+    AMENDMENT_REVIEW = "amendment_review"
 
 
 class RecoveryConfig(_Strict):
-    test_defects: TestDefectMode = TestDefectMode.DIAGNOSE_ONLY
-    max_review_calls: int = Field(default=2, ge=1, le=6)
-    max_repair_attempts: int = Field(default=1, ge=1, le=3)
-    max_directed_green_retries: int = Field(default=1, ge=0, le=3)
-    max_active_seconds: float = Field(default=600.0, gt=0)
+    """Bounds for the independent review of test amendments."""
+
+    max_amendment_reviews: int = Field(default=2, ge=1, le=6)
     review_max_active_seconds: float = Field(default=90.0, gt=0)
     review_max_tool_calls: int = Field(default=8, ge=1, le=50)
     review_max_turns: int = Field(default=8, ge=1, le=50)
-    repair_max_active_seconds: float = Field(default=180.0, gt=0)
-    repair_max_tool_calls: int = Field(default=16, ge=1, le=50)
-    repair_max_turns: int = Field(default=12, ge=1, le=50)
 
 
 ReasoningEffort = Literal["minimal", "low", "medium", "high"]

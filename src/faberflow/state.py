@@ -20,9 +20,8 @@ from faberflow.paths import validate_identifier
 TaskVerifyNode = Literal[
     "verify_red",
     "verify_green",
+    "verify_amendment",
     "verify_refactor",
-    "verify_repaired_red",
-    "verify_repaired_green",
 ]
 TaskSetupNode = Literal["prepare_dependencies"]
 TaskAgentNode = Literal[
@@ -30,9 +29,7 @@ TaskAgentNode = Literal[
     "phase_green",
     "syntax_recovery",
     "phase_refactor",
-    "review_failure",
-    "repair_tests",
-    "review_test_repair",
+    "review_amendment",
 ]
 MasterVerifyNode = Literal["run_unit_tests", "final_verification"]
 MasterAgentNode = Literal["reconciliation_agent", "technical_writer"]
@@ -193,6 +190,72 @@ class ArchitecturePlan(_Model):
         raise KeyError(task_id)
 
 
+CASE_ID_PATTERN = r"^T\d+-[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+
+def criterion_id(index: int) -> str:
+    """Stable id of the `index`-th (0-based) acceptance criterion."""
+    return f"AC{index + 1}"
+
+
+class TestCase(_Model):
+    """One planned test: the reference the builder's tests are checked against.
+
+    `case_id` is how a test is linked back to the plan (a pytest
+    `@pytest.mark.case(...)` marker, a Go `t.Run` subtest name), so tests can
+    be checked for coverage and amendments scoped to the case they change.
+    """
+
+    __test__ = False
+
+    case_id: str = Field(pattern=CASE_ID_PATTERN)
+    criterion: str = Field(
+        pattern=r"^AC\d+$",
+        description="Acceptance criterion id (`AC1` is the first criterion).",
+    )
+    given: str = Field(min_length=1)
+    when: str = Field(min_length=1)
+    then: str = Field(min_length=1)
+    expected: str = Field(
+        default="",
+        description=(
+            "Exact literal the test asserts (value or rendered text), "
+            "when there is one."
+        ),
+    )
+    kind: Literal["unit", "error"] = "unit"
+
+
+class TestPlan(_Model):
+    __test__ = False
+
+    task_id: str
+    cases: list[TestCase] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_cases(self) -> TestPlan:
+        ids = [c.case_id for c in self.cases]
+        duplicates = sorted({i for i in ids if ids.count(i) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate case ids: {duplicates}")
+        return self
+
+    @property
+    def case_ids(self) -> frozenset[str]:
+        return frozenset(c.case_id for c in self.cases)
+
+    def case(self, case_id: str) -> TestCase | None:
+        return next((c for c in self.cases if c.case_id == case_id), None)
+
+
+class TestPlanSet(_Model):
+    """Structured answer of the test planner: one plan per task."""
+
+    __test__ = False
+
+    plans: list[TestPlan] = Field(min_length=1)
+
+
 class ProjectContext(_Model):
     language: str
     readme: str = ""
@@ -246,19 +309,14 @@ class SyntaxIssue(_Model):
     message: str
 
 
-class TestDefect(_Model):
-    """A test the agent believes contradicts the task's acceptance criteria.
-
-    PhaseGreen may not edit tests, so without this it can only loop. Reporting
-    the defect turns a deadlock into a human decision.
-    """
+class TestAmendment(_Model):
+    """A test change the builder made during Green through `amend_test`."""
 
     __test__ = False
 
-    test_id: str
-    expected: str = ""
-    actual: str = ""
-    why: str = ""
+    case_id: str
+    filepath: str
+    reason: str = ""
 
 
 class RunOutcome(StrEnum):
@@ -280,7 +338,6 @@ class AgentStopCause(StrEnum):
     STALLED_TURNS = "stalled_turns"
     DEGENERATE_TURN = "degenerate_turn"
     RUN_DEADLINE = "run_deadline"
-    TEST_DEFECT_REPORTED = "test_defect_reported"
 
 
 class AgentExecutionSummary(_Model):
@@ -306,56 +363,12 @@ class AgentExecutionSummary(_Model):
     reasoning_tokens: int = 0
 
 
-class FailureCategory(StrEnum):
-    """Independent classification of why a task's verification is failing."""
-
-    IMPLEMENTATION_ISSUE = "implementation_issue"
-    SUSPECTED_TEST_DEFECT = "suspected_test_defect"
-    DEPENDENCY_OR_OWNERSHIP = "dependency_or_ownership"
-    ENVIRONMENT_ISSUE = "environment_issue"
-    INCONCLUSIVE = "inconclusive"
-
-
-class FailureDiagnosis(_Model):
-    """Structured verdict from an independent read-only failure reviewer."""
-
-    category: FailureCategory
-    summary: str = Field(min_length=1)
-    criterion_refs: list[str] = Field(default_factory=list)
-    affected_files: list[str] = Field(default_factory=list)
-    evidence: list[str] = Field(default_factory=list)
-    proposed_action: str = Field(default="")
-
-    @field_validator("affected_files")
-    @classmethod
-    def _normalize_affected(cls, values: list[str]) -> list[str]:
-        return sorted({normalize_repo_path(v) for v in values if v.strip()})
-
-
-class CandidateReviewVerdict(_Model):
-    """Independent review of a proposed test-only repair candidate."""
+class AmendmentVerdict(_Model):
+    """Independent review of the builder's test amendments."""
 
     approved: bool
     summary: str = Field(min_length=1)
-    criterion_refs: list[str] = Field(default_factory=list)
-    evidence: list[str] = Field(default_factory=list)
-    rejection_reasons: list[str] = Field(default_factory=list)
-
-
-class TaskRecoveryBudget(_Model):
-    """Persisted per-task allowances for automatic failure diagnosis/repair."""
-
-    review_calls_used: int = 0
-    repair_attempts_used: int = 0
-    directed_green_retries_used: int = 0
-    active_seconds_used: float = 0.0
-    incident_id: str = ""
-    candidate_worktree: str = ""
-    candidate_files: list[str] = Field(default_factory=list)
-    live_tree_head: str = ""
-    live_tree_digest: str = ""
-    last_stage: str = ""
-    rejection_reason: str = ""
+    reasons: list[str] = Field(default_factory=list)
 
 
 class HumanDecision(_Model):
@@ -453,10 +466,18 @@ class TDDTaskState(_Model):
     dependency_branches: list[str] = Field(default_factory=list)
     # Worktree HEAD once dependencies are merged: the interface to preserve.
     start_commit: str = ""
-    # Commit produced by accepted PhaseRed (or adopted test repair).
+    # The approved test plan the task's tests are checked against.
+    test_plan: TestPlan | None = None
+    # Commit produced by accepted PhaseRed.
     red_commit: str = ""
-    # Digest of accepted test files for provenance and cache validation.
+    # Latest commit holding the accepted tests: `red_commit`, or the commit
+    # of the last approved test amendment.
+    tests_commit: str = ""
+    # Digest of accepted test files; a mismatch means tests were amended.
     accepted_test_digest: str = ""
+    # What the builder said and saw at the end of Red, carried into Green so
+    # the same role continues with the reasoning behind its tests.
+    red_notes: str = ""
     phase: TDDPhase = TDDPhase.RED
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""
@@ -482,15 +503,11 @@ class TDDTaskState(_Model):
     failure_signature: str = ""
     # Consecutive green failures with that same digest; reset by any change.
     repeated_failures: int = 0
-    # Set when PhaseGreen reports that a test contradicts the acceptance
-    # criteria; blocks the task with the diagnosis instead of retrying.
-    test_defect: TestDefect | None = None
     last_execution: AgentExecutionSummary | None = None
-    failure_diagnosis: FailureDiagnosis | None = None
-    candidate_review: CandidateReviewVerdict | None = None
-    recovery_budget: TaskRecoveryBudget = Field(
-        default_factory=TaskRecoveryBudget
-    )
+    # Amendments the last Green run declared, pending verification/review.
+    amendments: list[TestAmendment] = Field(default_factory=list)
+    amendment_review: AmendmentVerdict | None = None
+    amendment_reviews_used: int = 0
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None
@@ -507,6 +524,7 @@ class TaskDispatch(_Model):
     session_id: str
     task: TechnicalTask
     contracts: list[ModuleContract] = Field(default_factory=list)
+    test_plan: TestPlan | None = None
     base_commit: str
     # Branches of completed `depends_on` tasks, merged into a fresh worktree.
     dependency_branches: list[str] = Field(default_factory=list)
@@ -532,6 +550,9 @@ class MasterState(_Model):
     context: ProjectContext | None = None
     requirements: Requirements | None = None
     plan: ArchitecturePlan | None = None
+    # One approved test plan per task, produced after the architecture plan.
+    test_plans: list[TestPlan] = Field(default_factory=list)
+    test_plan_attempts: int = 0
     plan_feedback: str = ""
     # Invalid attempts in the current planning cycle and why they failed.
     plan_attempts: int = 0
@@ -583,14 +604,15 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     ModuleContract,
     TechnicalTask,
     ArchitecturePlan,
+    TestCase,
+    TestPlan,
+    TestPlanSet,
     ProjectContext,
     TestResult,
     SyntaxIssue,
-    TestDefect,
+    TestAmendment,
     AgentExecutionSummary,
-    FailureDiagnosis,
-    CandidateReviewVerdict,
-    TaskRecoveryBudget,
+    AmendmentVerdict,
     HumanDecision,
     TaskRecord,
     MergeConflict,
@@ -609,5 +631,4 @@ ENUM_TYPES: tuple[type[StrEnum], ...] = (
     RecoveryKind,
     RunOutcome,
     AgentStopCause,
-    FailureCategory,
 )

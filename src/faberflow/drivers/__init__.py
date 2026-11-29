@@ -8,6 +8,7 @@ from faberflow.drivers.base import (
     FormatterError,
     LanguageDriver,
     SymbolNotFoundError,
+    TestUnit,
     Unit,
 )
 from faberflow.drivers.go_driver import GoDriver
@@ -62,6 +63,7 @@ __all__ = [
     "PythonTestProfile",
     "SymbolNotFoundError",
     "TestProfile",
+    "TestUnit",
     "Unit",
     "detect_language",
     "driver_class",

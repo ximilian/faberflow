@@ -1,7 +1,7 @@
 """Shared execution budget and stop-cause tracking across agent engines.
 
-Coding roles must make tangible progress (a content-changing edit or a formal
-test-defect report) within a bounded investigation window instead of reading
+Coding roles must make tangible progress (a content-changing edit or a test
+amendment) within a bounded investigation window instead of reading
 or searching indefinitely. Read-only planning and review roles are bounded by
 time, total tool executions, and turns without requiring writes.
 """
@@ -27,7 +27,6 @@ OUTPUT_TRUNCATED_NOTE = (
 )
 DEADLINE_NOTE = "Stopped after reaching the agent run time limit."
 TOOL_LIMIT_NOTE = "Stopped at the tool-call limit."
-DEFECT_REPORTED_NOTE = "Reported a suspected test defect."
 
 INVESTIGATIVE_TOOLS = frozenset(
     {"read_file", "search_codebase", "inspect_ast_exports"}
@@ -200,20 +199,12 @@ class BudgetTracker:
         *,
         is_error: bool,
         mutated: bool = False,
-        reported_defect: bool = False,
     ) -> None:
         self.executed_tool_calls += 1
         if name in ("read_file", "inspect_ast_exports"):
             self.read_calls += 1
         elif name == "search_codebase":
             self.search_calls += 1
-
-        if reported_defect and not is_error:
-            self.investigation_streak = 0
-            self.mark_stopped(
-                AgentStopCause.TEST_DEFECT_REPORTED, DEFECT_REPORTED_NOTE
-            )
-            return
 
         if mutated and not is_error:
             self.effective_writes += 1

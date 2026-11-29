@@ -38,7 +38,10 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Keep language-specific parsing, formatting and test profiles behind `drivers/` interfaces;
   provider-specific SDK behavior belongs behind `providers/` engine contracts.
 - `agents/` owns role prompts and execution; `policy.py` and `tools.py` enforce permissions,
-  not prompts. Preserve Red/test, Green/implementation and writer/documentation write scopes.
+  not prompts. Red writes tests only; Green writes owned modules and changes tests only through
+  `amend_test`, gated by deterministic amendment checks against the approved test plan and an
+  independent review; changing a case's planned expected value needs a human. Preserve the
+  writer/documentation write scope.
 - Use `execution.py` for bounded subprocesses: allow-listed environments, timeouts, output caps
   and process-group cleanup. Keep SQLite state sandbox-local and preserve its shared-mount guard.
 
@@ -73,6 +76,9 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Infrastructure failures pause the exact verification step without consuming coding retries.
   Failing refactors return to the verified green commit; `NO_TESTS` never counts as success.
 - Escalate ambiguous structural merges to a human gate rather than guessing.
+- Amended tests never decide a verdict before `verify_amendment` (scope, structure, plan coverage,
+  negative control against the original stubs) and `review_amendment` accepted them; a rejected
+  amendment restores the accepted tests.
 - Write documentation before final verification; integration approval is bound to that verified
   commit, and subsequent changes require re-verification.
 - LLM credentials come only from each provider's fixed environment variables, never from the config,

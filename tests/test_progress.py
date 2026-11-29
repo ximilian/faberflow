@@ -20,13 +20,15 @@ from faberflow.progress import (
 from faberflow.prompts import PromptLibrary
 from faberflow.providers import AgentSpec
 from faberflow.state import (
+    AmendmentVerdict,
     ArchitecturePlan,
     ProjectContext,
     Requirements,
     SyntaxIssue,
+    TestPlanSet,
 )
 from faberflow.tools import ALL_TOOLS, describe_tool_call
-from tests.conftest import add_task
+from tests.conftest import add_task, plan_for
 
 
 class _CapturingEngines:
@@ -52,6 +54,14 @@ class _CapturingEngines:
                     overview="ok", tasks=[add_task("t-add", "add")]
                 )
             )
+        if schema is TestPlanSet:
+            return AgentRun(
+                output=TestPlanSet(plans=[plan_for(add_task("t-add", "add"))])
+            )
+        if schema is AmendmentVerdict:
+            return AgentRun(
+                output=AmendmentVerdict(approved=True, summary="ok")
+            )
         return AgentRun(summary="ok")
 
 
@@ -71,16 +81,20 @@ def test_every_agent_and_tool_defines_activity_presentation(
     plan = suite.software_architect("obj", ctx, req, "", {}).output
     assert plan is not None
     task = plan.tasks[0]
-    suite.phase_red(task, [], "", {})
-    suite.phase_green(task, [], {}, "", {})
+    test_plans = suite.test_planner("obj", req, plan, "", {}).output
+    assert test_plans is not None
+    test_plan = test_plans.plans[0]
+    suite.phase_red(task, [], test_plan, "", {})
+    suite.phase_green(task, [], test_plan, "", {}, "", {})
     suite.syntax_recovery(
         task, SyntaxIssue(filepath="calc/add.py", message="err"), 1, 3, {}
     )
     suite.phase_refactor(task, {})
     suite.reconciliation([task], "failed", {})
     suite.technical_writer(plan, req, {})
+    suite.amendment_review(task, test_plan, "diff", {})
 
-    assert len(engines.specs) == 8
+    assert len(engines.specs) == 10
     for spec in engines.specs:
         assert spec.activity.emoji and spec.activity.emoji != "🤖"
         assert spec.activity.description

@@ -36,7 +36,11 @@ from faberflow.paths import (
     task_branch,
     task_thread_id,
 )
-from faberflow.policy import AccessPolicy, plan_errors
+from faberflow.policy import (
+    AccessPolicy,
+    case_plan_errors,
+    plan_errors,
+)
 from faberflow.provider_errors import ProviderRequestError
 from faberflow.scheduler import select_wave, stranded_tasks
 from faberflow.state import (
@@ -59,10 +63,12 @@ from faberflow.state import (
     TaskStatus,
     TDDTaskState,
     TestOutcome,
+    TestPlan,
+    TestPlanSet,
     TestResult,
     utcnow,
 )
-from faberflow.tools import is_dependency_path, read_file
+from faberflow.tools import _atomic_write, is_dependency_path, read_file
 from faberflow.traceback_filter import CHARS_PER_TOKEN
 
 GATE_TASK_APPROVAL = "gate_human_task_approval"
@@ -487,9 +493,9 @@ def build_master_graph(
                 "plan_attempts": 0,
                 "plan_exhausted_retries": 0,
                 "plan_diagnostics": "",
-                "task_approval": None,
-                "phase": MasterPhase.AWAITING_APPROVAL,
-                "route": GATE_TASK_APPROVAL,
+                "test_plans": [],
+                "test_plan_attempts": 0,
+                "route": "test_planner",
             }
         read = [
             p for p in done.get("files_read", []) if not is_dependency_path(p)
@@ -525,6 +531,72 @@ def build_master_graph(
             "route": GATE_TASK_APPROVAL,
         }
 
+    def test_planner(state: MasterState) -> dict[str, Any]:
+        """Plan each task's test cases: the reference its tests must meet."""
+        plan, requirements = state.plan, state.requirements
+        assert plan is not None and requirements is not None
+        audit = hook(state, "test_planner")
+
+        def design() -> dict[str, Any]:
+            try:
+                run = rt.suite.test_planner(
+                    state.objective,
+                    requirements,
+                    plan,
+                    state.plan_diagnostics,
+                    rt.tool_config(
+                        root, AccessPolicy.read_only("test_planner")
+                    ),
+                    audit,
+                )
+            except StructuredOutputError as exc:
+                return {"errors": exc.errors}
+            assert run.output is not None
+            return {"test_plans": run.output.model_dump(mode="json")}
+
+        _attempt, done = operations.run_once(
+            root,
+            master_operation(state, "test_planner"),
+            design,
+            lambda attempt: attempt,
+            read_only=True,
+            audit=audit,
+        )
+        progress: dict[str, Any] = {"agent_runs": state.agent_runs + 1}
+        plans: list[TestPlan] = []
+        if "test_plans" in done:
+            plans = TestPlanSet.model_validate(done["test_plans"]).plans
+            errors = case_plan_errors(plan, plans)
+        else:
+            errors = list(done["errors"])
+        if not errors:
+            return {
+                **progress,
+                "test_plans": plans,
+                "test_plan_attempts": 0,
+                "plan_diagnostics": "",
+                "task_approval": None,
+                "phase": MasterPhase.AWAITING_APPROVAL,
+                "route": GATE_TASK_APPROVAL,
+            }
+        attempts = state.test_plan_attempts + 1
+        update = {
+            **progress,
+            "test_plan_attempts": attempts,
+            "plan_diagnostics": "\n".join(f"- {e}" for e in errors),
+        }
+        if attempts < MAX_PLAN_ATTEMPTS:
+            return {**update, "route": "test_planner"}
+        # The gate shows the plan without test plans; approval is refused
+        # until a re-plan produces valid ones.
+        return {
+            **update,
+            "test_plans": [],
+            "task_approval": None,
+            "phase": MasterPhase.AWAITING_APPROVAL,
+            "route": GATE_TASK_APPROVAL,
+        }
+
     def phase_setup(state: MasterState) -> dict[str, Any]:
         """Verify the stubs on the session's setup branch, then commit them.
 
@@ -541,6 +613,8 @@ def build_master_graph(
         """
         assert state.plan is not None and state.planning_base
         digest = hashlib.sha256(state.plan.model_dump_json().encode())
+        for test_plan in state.test_plans:
+            digest.update(test_plan.model_dump_json().encode())
         operation = f"{state.session_id}:setup:{digest.hexdigest()[:16]}"
         wt = rt.worktrees.ensure(
             rt.paths.setup_worktree(state.session_id),
@@ -559,7 +633,9 @@ def build_master_graph(
                 f"setup branch in {wt} has unexpected commits; "
                 "inspect it before resuming"
             )
-        allowed = {c.module_path for c in state.plan.contracts}
+        allowed = {c.module_path for c in state.plan.contracts} | set(
+            rt.driver.case_marker_files
+        )
         stray = sorted(set(git.changed_paths(wt)) - allowed)
         if stray:
             raise RuntimeError(
@@ -635,6 +711,10 @@ def build_master_graph(
                     "route": GATE_TASK_APPROVAL,
                 }
 
+        # Tests tag the planned case they implement; register the tag so
+        # the project's own test command accepts it too.
+        for rel, content in rt.driver.case_marker_setup(wt).items():
+            _atomic_write(wt / rel, content)
         message = git.with_operation(
             "chore(faberflow): pre-stub interface contracts "
             f"[{state.session_id}]",
@@ -666,7 +746,9 @@ def build_master_graph(
             else None,
         )
         if decision.action == "approve":
-            if state.plan is None:
+            if state.plan is None or case_plan_errors(
+                state.plan, state.test_plans
+            ):
                 return {"task_approval": None, "route": GATE_TASK_APPROVAL}
             records = {
                 t.task_id: TaskRecord(
@@ -688,6 +770,7 @@ def build_master_graph(
         # Reject or retry: a fresh, bounded planning cycle with this feedback.
         return {
             "plan": None,
+            "test_plans": [],
             "plan_feedback": decision.feedback,
             "plan_attempts": 0,
             "plan_exhausted_retries": 0,
@@ -724,6 +807,14 @@ def build_master_graph(
                         session_id=state.session_id,
                         task=t,
                         contracts=state.plan.contracts,
+                        test_plan=next(
+                            (
+                                p
+                                for p in state.test_plans
+                                if p.task_id == t.task_id
+                            ),
+                            None,
+                        ),
                         base_commit=state.base_commit,
                         dependency_branches=[
                             state.tasks[dep].branch for dep in t.depends_on
@@ -785,6 +876,7 @@ def build_master_graph(
                     session_id=dispatch.session_id,
                     task=dispatch.task,
                     contracts=dispatch.contracts,
+                    test_plan=dispatch.test_plan,
                     worktree_path=str(worktree),
                     branch=branch,
                     dependency_branches=dispatch.dependency_branches,
@@ -1308,6 +1400,10 @@ def build_master_graph(
             phase_setup,
             Activity("🧱", "Committing interface contract stubs"),
         ),
+        "test_planner": (
+            test_planner,
+            Activity("🧭", "Planning test cases"),
+        ),
         GATE_TASK_APPROVAL: (
             gate_human_task_approval,
             Activity("🚦", "Applying task approval"),
@@ -1385,7 +1481,12 @@ def build_master_graph(
     graph.add_conditional_edges(
         "software_architect",
         by_route,
-        [GATE_TASK_APPROVAL, "software_architect"],
+        [GATE_TASK_APPROVAL, "software_architect", "test_planner"],
+    )
+    graph.add_conditional_edges(
+        "test_planner",
+        by_route,
+        [GATE_TASK_APPROVAL, "test_planner"],
     )
     graph.add_conditional_edges(
         GATE_TASK_APPROVAL,
