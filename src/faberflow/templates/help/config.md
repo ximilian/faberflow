@@ -59,11 +59,4 @@ shell is involved. `.faberflow/project_style.md` is appended to every agent syst
 Malformed test commands, unsupported provider parameters and credentials listed in
 `language.pass_env` are rejected when the config loads.
 
-Existing v1 recovery settings are migrated when read; no `init --force` or file rewrite is needed.
-`test_defects: diagnose_only` requires human approval; `automatic` permits reviewer approval.
-`max_review_calls` and the `failure_review` model override supply the corresponding amendment-review
-settings. Retired repair-only limits and the `test_repair` override do not alter the Green model.
-
-`uv run` creates `.venv/` in every worktree. `faberflow init` adds `.venv/` to `.gitignore`;
-projects initialised earlier must add it themselves (and commit `uv.lock`), otherwise the first
-verification pauses because the test run changed the repository.
+`uv run` creates `.venv/` in every worktree. `faberflow init` adds `.venv/` to `.gitignore`.
