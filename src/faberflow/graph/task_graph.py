@@ -29,10 +29,11 @@ from faberflow.contracts import interface_violations
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
 from faberflow.graph.test_amendment import (
+    MAX_DIFF_CHARS,
     accepted_source,
     amended_files,
+    amendment_diff,
     cleanup_control_worktree,
-    current_source,
     prepare_control_worktree,
     restore_accepted_tests,
     review_brief,
@@ -68,7 +69,7 @@ from faberflow.state import (
     TestPlan,
 )
 from faberflow.test_cases import (
-    changed_cases,
+    amendment_controls,
     coverage_errors,
     scope_errors,
     untagged_tests,
@@ -278,7 +279,10 @@ def dependency_pause(state: TDDTaskState, reason: str) -> dict[str, Any]:
 
 def operation_id(state: TDDTaskState, node: str) -> str:
     """Stable across replays of the same node: the counter is checkpointed."""
-    return f"{state.session_id}:{state.task.task_id}:{node}:{state.agent_runs}"
+    key = f"{state.session_id}:{state.task.task_id}:{node}:{state.agent_runs}"
+    if node == "review_amendment":
+        return f"{key}:{state.amendment_candidate}:{state.amendment_digest}"
+    return key
 
 
 def build_task_graph(
@@ -379,13 +383,30 @@ def build_task_graph(
             if (worktree / rel).is_file()
         }
 
-    def case_coverage(state: TDDTaskState) -> list[str]:
+    def case_coverage(state: TDDTaskState, candidate: str = "") -> list[str]:
         """Why the tests on disk do not implement the approved test plan."""
         if state.test_plan is None:
             return []
         try:
             return coverage_errors(
-                rt.driver, test_sources(state), state.test_plan
+                rt.driver,
+                {
+                    rel: git.file_at(Path(state.worktree_path), candidate, rel)
+                    or ""
+                    for rel in state.task.test_files
+                }
+                if candidate
+                else test_sources(state),
+                state.test_plan,
+                {
+                    rel: git.file_at(
+                        Path(state.worktree_path), state.start_commit, rel
+                    )
+                    or ""
+                    for rel in state.task.test_files
+                }
+                if state.start_commit
+                else None,
             )
         except ASTParseError as exc:
             return [f"{exc.filepath} does not parse: {exc.message}"]
@@ -470,7 +491,8 @@ def build_task_graph(
                 else None
             ),
             "last_files_edited": list(done.get("files_edited") or []),
-            "amendments": [
+            "amendments": state.amendments
+            + [
                 TestAmendment.model_validate(a)
                 for a in done.get("amendments") or []
             ],
@@ -622,7 +644,11 @@ def build_task_graph(
                 state.contracts,
                 state.test_plan,
                 state.red_notes,
-                state.file_cache,
+                cache_test_files(
+                    Path(state.worktree_path), state.task.test_files
+                )
+                if state.amendments and tests_amended(state)
+                else state.file_cache,
                 state.feedback,
                 rt.tool_config(
                     state.worktree_path,
@@ -897,6 +923,7 @@ def build_task_graph(
                 **cleared,
                 **counters,
                 "amendments": [],
+                **clear_candidate(),
                 "feedback": guidance,
                 "route": agent,
             }
@@ -904,6 +931,11 @@ def build_task_graph(
         # Test changes present now are the human's decision (their own edit,
         # or an amendment they chose to keep), so they become the accepted
         # tests rather than another amendment to review.
+        if state.amendment_candidate and not candidate_current(state):
+            return {**cleared, **clear_candidate(), "route": "verify_green"}
+        if not red and state.amendments and not state.amendment_candidate:
+            # A syntax/interface blocker is not approval of a pending edit.
+            return {**cleared, **counters, "route": "verify_green"}
         accepted = (
             {} if red else accept_tests(state, "human-approved test changes")
         )
@@ -923,16 +955,19 @@ def build_task_graph(
         rt.audit(state.session_id).task(
             state.task.task_id, "tests_accepted", files=files, reason=why
         )
-        sha = git.commit_all(
-            worktree,
-            f"test({state.task.task_id}): {why}",
-            paths=files,
-        ) or git.head_commit(worktree)
+        if state.amendment_candidate:
+            sha = state.amendment_candidate
+            git.adopt_test_commit(worktree, sha, state.task.test_files)
+            digest = state.amendment_digest
+        else:
+            sha = git.commit_all(
+                worktree, f"test({state.task.task_id}): {why}", paths=files
+            ) or git.head_commit(worktree)
+            digest = test_files_digest(worktree, state.task.test_files)
         return {
             "tests_commit": sha,
-            "accepted_test_digest": test_files_digest(
-                worktree, state.task.test_files
-            ),
+            "accepted_test_digest": digest,
+            **clear_candidate(),
             "file_cache": cache_test_files(worktree, state.task.test_files),
             "amendments": [],
         }
@@ -952,6 +987,7 @@ def build_task_graph(
         retries = state.green_retries + 1
         update: dict[str, Any] = {
             "green_retries": retries,
+            **clear_candidate(),
             "amendments": [],
             "feedback": (
                 "Your test amendment was rejected and the accepted tests were "
@@ -970,6 +1006,26 @@ def build_task_graph(
             }
         return {**update, "route": "phase_green"}
 
+    def clear_candidate() -> dict[str, str]:
+        return {
+            "amendment_candidate": "",
+            "amendment_digest": "",
+            "control_evidence": "",
+        }
+
+    def candidate_current(state: TDDTaskState) -> bool:
+        wt = Path(state.worktree_path)
+        sha = state.amendment_candidate
+        return bool(
+            sha
+            and test_files_digest(wt, state.task.test_files)
+            == state.amendment_digest
+            and git.head_commit(wt) in (sha, git.resolve_commit(wt, f"{sha}^"))
+            and not git.run_git(
+                wt, "diff", "--name-only", sha, "--", *state.task.test_files
+            )
+        )
+
     def verify_amendment(state: TDDTaskState) -> dict[str, Any]:
         """Deterministic checks on amended tests, then the negative control."""
         plan = state.test_plan
@@ -979,15 +1035,61 @@ def build_task_graph(
                 "test plan to check them against. Keep them with `resume` "
                 "or discard them with `retry`."
             )
-        files = amended_files(state)
-        declared = {a.case_id for a in state.amendments}
+        wt = Path(state.worktree_path)
+        if not tests_amended(state):
+            return {
+                **clear_candidate(),
+                "amendments": [],
+                "route": "verify_green",
+            }
+        cases = ", ".join(sorted({a.case_id for a in state.amendments}))
+        candidate = git.snapshot_test_commit(
+            wt,
+            state.task.test_files,
+            git.with_operation(
+                f"test({state.task.task_id}): amend {cases}",
+                operation_id(state, "verify_amendment"),
+            ),
+        )
+        digest = test_files_digest(wt, state.task.test_files)
+        candidate_fields = {
+            "amendment_candidate": candidate,
+            "amendment_digest": digest,
+        }
+        snapshot = state.model_copy(
+            update={**candidate_fields, "control_evidence": ""}
+        )
+        if not candidate_current(snapshot):
+            return {**clear_candidate(), "route": "verify_green"}
+        files = git.run_git(
+            wt,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            state.tests_commit or state.red_commit,
+            candidate,
+            "--",
+            *state.task.test_files,
+        ).split("\0")[:-1]
         reasons: list[str] = []
         disagreements: list[str] = []
+        controls: list[tuple[str, list[str], str]] = []
         for rel in files:
+            if not git.run_git(wt, "ls-tree", candidate, "--", rel).startswith(
+                ("100644 blob ", "100755 blob ")
+            ):
+                reasons.append(f"{rel}: a test must remain a regular file")
+                continue
             before = accepted_source(state, rel)
-            after = current_source(state, rel)
+            after = git.file_at(wt, candidate, rel) or ""
+            declared = {
+                a.case_id for a in state.amendments if a.filepath == rel
+            } & plan.case_ids
+            if not declared:
+                reasons.append(f"{rel}: no amendment declared for this file")
+                continue
             try:
-                touched = changed_cases(rt.driver, before, after, rel)
                 reasons.extend(
                     scope_errors(rt.driver, before, after, rel, declared)
                 )
@@ -997,27 +1099,14 @@ def build_task_graph(
             except ASTParseError as exc:
                 reasons.append(f"{exc.filepath}: {exc.message}")
                 continue
-            old = rt.driver.test_units(before, rel) if before else {}
-            new = rt.driver.test_units(after, rel)
-            for case_id in sorted(touched & plan.case_ids):
-                case = plan.case(case_id)
-                if case is None or not case.expected:
-                    continue
-                had = any(
-                    case_id in u.case_ids and case.expected in u.code
-                    for u in old.values()
+            if not reasons:
+                human, runs = amendment_controls(
+                    rt.driver, before, after, rel, plan, declared
                 )
-                has = any(
-                    case_id in u.case_ids and case.expected in u.code
-                    for u in new.values()
-                )
-                if had and not has:
-                    disagreements.append(
-                        f"{case_id}: the plan expects `{case.expected}`, "
-                        "which the amended test no longer asserts"
-                    )
+                disagreements.extend(human)
+                controls.extend(runs)
         if not reasons:
-            reasons.extend(case_coverage(state))
+            reasons.extend(case_coverage(state, candidate))
         if reasons:
             return reject_amendment(state, reasons)
         if not state.start_commit:
@@ -1025,55 +1114,93 @@ def build_task_graph(
                 "Cannot verify the amendment: the task's start commit is "
                 "unknown. Keep it with `resume` or discard it with `retry`."
             )
-        control = prepare_control_worktree(rt, state)
+        control = prepare_control_worktree(rt, state, candidate)
+        evidence: list[str] = []
+        result = None
         try:
-            guarded = run_guarded(
-                runner,
-                control,
-                rt.driver.test_targets(state.task.test_files),
-                hook(state, "verify_amendment"),
-            )
+            for case_id, targets, test_id in controls:
+                guarded = run_guarded(
+                    runner, control, targets, hook(state, "verify_amendment")
+                )
+                paused = check_pause(state, guarded, "verify_amendment")
+                if paused is not None:
+                    return paused
+                result = guarded.result
+                verdict = evaluate_red(result)
+                if not verdict.accepted:
+                    return reject_amendment(
+                        state,
+                        [
+                            f"{case_id}: the amended tests no longer fail "
+                            f"against the original stubs: {verdict.reason}"
+                        ],
+                    )
+                foreign = foreign_stubs(
+                    result,
+                    rt.driver.test_profile,
+                    state.task.mutates_modules,
+                    [c.module_path for c in state.contracts],
+                )
+                if foreign:
+                    return reject_amendment(
+                        state, [foreign_stub_reason(state, foreign)]
+                    )
+                if test_id not in rt.driver.test_profile.failed_test_ids(
+                    result.output
+                ):
+                    disagreements.append(
+                        f"{case_id}: inconclusive control; no reported "
+                        f"failure for {test_id}"
+                    )
+                else:
+                    evidence.append(
+                        f"{case_id}: {test_id} failed on stubs "
+                        f"({result.outcome.value})"
+                    )
         finally:
             cleanup_control_worktree(rt, state)
-        paused = check_pause(state, guarded, "verify_amendment")
-        if paused is not None:
-            return paused
-        result = guarded.result
-        verdict = evaluate_red(result)
-        if verdict.accepted:
-            foreign = foreign_stubs(
-                result,
-                rt.driver.test_profile,
-                state.task.mutates_modules,
-                [c.module_path for c in state.contracts],
+        if not candidate_current(snapshot):
+            return {**clear_candidate(), "route": "verify_green"}
+        if not controls:
+            disagreements.append(
+                "Negative control inconclusive: no isolated case to run."
             )
-            if foreign:
-                verdict = RedVerdict(False, foreign_stub_reason(state, foreign))
-        if not verdict.accepted:
-            return reject_amendment(
-                state,
-                [
-                    "the amended tests no longer fail against the original "
-                    f"stubs: {verdict.reason}"
-                ],
+        if len(amendment_diff(snapshot)) > MAX_DIFF_CHARS:
+            disagreements.append(
+                "The complete diff exceeds the reviewer budget."
             )
+        if rt.config.recovery.amendment_approval == "human":
+            disagreements.append(
+                "Configured amendment approval requires a human."
+            )
+        candidate_fields["control_evidence"] = "\n".join(evidence)
+        snapshot = state.model_copy(update=candidate_fields)
         if disagreements:
             # The test plan is human-approved: changing what a case expects
             # is a plan change, which only a human may make.
-            return _blocked(
-                "The builder amended tests away from the approved test plan:\n"
-                + "\n".join(f"- {d}" for d in disagreements)
-                + "\n\nIf the plan is wrong, keep the amendment with "
-                "`resume`; otherwise discard it with `retry`.\n\n"
-                + review_brief(state, result)
-            )
-        return {"latest_test_result": result, "route": "review_amendment"}
+            return {
+                **candidate_fields,
+                **_blocked(
+                    "Human review required against the approved test plan:\n"
+                    + "\n".join(f"- {d}" for d in disagreements)
+                    + "\n\nIf the plan is wrong, keep the amendment with "
+                    "`resume`; otherwise discard it with `retry`.\n\n"
+                    + review_brief(snapshot, result)
+                ),
+            }
+        return {
+            **candidate_fields,
+            "latest_test_result": result,
+            "route": "review_amendment",
+        }
 
     def review_amendment(state: TDDTaskState) -> dict[str, Any]:
         """Independent read-only review; always runs before an amendment."""
         plan = state.test_plan
         assert plan is not None
         node: TaskAgentNode = "review_amendment"
+        if not candidate_current(state):
+            return {**clear_candidate(), "route": "verify_green"}
         allowance = rt.config.recovery.max_amendment_reviews
         if state.amendment_reviews_used >= allowance:
             return _blocked(
@@ -1124,7 +1251,7 @@ def build_task_graph(
                 ),
                 **_blocked(f"{exc}. Nothing was changed; retry runs it again."),
             }
-        except (StructuredOutputError, RuntimeError) as exc:
+        except (StructuredOutputError, RuntimeError, TimeoutError) as exc:
             return {
                 "agent_runs": state.agent_runs + 1,
                 "amendment_reviews_used": state.amendment_reviews_used + 1,
@@ -1135,6 +1262,13 @@ def build_task_graph(
                 ),
             }
         raw = done.get("verdict")
+        if not candidate_current(state):
+            return {
+                **clear_candidate(),
+                "agent_runs": state.agent_runs + 1,
+                "amendment_reviews_used": state.amendment_reviews_used + 1,
+                "route": "verify_green",
+            }
         verdict = AmendmentVerdict.model_validate(raw) if raw else None
         update: dict[str, Any] = {
             "agent_runs": state.agent_runs + 1,
@@ -1315,7 +1449,7 @@ def build_task_graph(
     graph.add_conditional_edges(
         "verify_amendment",
         by_route,
-        ["review_amendment", "phase_green", HUMAN_BLOCKER_GATE],
+        ["review_amendment", "verify_green", "phase_green", HUMAN_BLOCKER_GATE],
     )
     graph.add_conditional_edges(
         "review_amendment",

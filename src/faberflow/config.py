@@ -105,6 +105,7 @@ class RecoveryConfig(_Strict):
     """Bounds for the independent review of test amendments."""
 
     max_amendment_reviews: int = Field(default=2, ge=1, le=6)
+    amendment_approval: Literal["reviewer", "human"] = "reviewer"
     review_max_active_seconds: float = Field(default=90.0, gt=0)
     review_max_tool_calls: int = Field(default=8, ge=1, le=50)
     review_max_turns: int = Field(default=8, ge=1, le=50)
@@ -282,6 +283,50 @@ class FaberflowConfig(_Strict):
     recovery: RecoveryConfig = Field(default_factory=RecoveryConfig)
     git: GitConfig = Field(default_factory=GitConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _upgrade_recovery(cls, value: Any) -> Any:
+        """Read the previous v1 scaffold without rewriting user-owned YAML."""
+        if not isinstance(value, dict):
+            return value
+        result = dict(value)
+        recovery = result.get("recovery")
+        if isinstance(recovery, dict):
+            recovery = dict(recovery)
+            if "test_defects" in recovery:
+                mode = recovery.pop("test_defects")
+                if mode not in ("diagnose_only", "automatic"):
+                    raise ValueError(f"unknown recovery.test_defects: {mode!r}")
+                recovery.setdefault(
+                    "amendment_approval",
+                    "human" if mode == "diagnose_only" else "reviewer",
+                )
+            if "max_review_calls" in recovery:
+                recovery.setdefault(
+                    "max_amendment_reviews", recovery.pop("max_review_calls")
+                )
+            for key in (
+                "max_repair_attempts",
+                "max_directed_green_retries",
+                "max_active_seconds",
+                "repair_max_active_seconds",
+                "repair_max_tool_calls",
+                "repair_max_turns",
+            ):
+                recovery.pop(key, None)
+            result["recovery"] = recovery
+        llm = result.get("llm")
+        if isinstance(llm, dict) and isinstance(llm.get("agents"), dict):
+            agents = dict(llm["agents"])
+            if "failure_review" in agents:
+                agents.setdefault(
+                    "amendment_review", agents.pop("failure_review")
+                )
+            # Repair had its own role; keep Green's model unchanged.
+            agents.pop("test_repair", None)
+            result["llm"] = {**llm, "agents": agents}
+        return result
 
     @model_validator(mode="after")
     def _credential_not_forwarded(self) -> FaberflowConfig:

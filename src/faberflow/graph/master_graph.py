@@ -539,11 +539,21 @@ def build_master_graph(
 
         def design() -> dict[str, Any]:
             try:
+                feedback = "\n\n".join(
+                    filter(None, [state.plan_feedback, state.plan_diagnostics])
+                )
+                if state.rejected_test_plans:
+                    feedback += (
+                        "\n\nPreviously rejected cases:\n"
+                        + TestPlanSet(
+                            plans=state.rejected_test_plans
+                        ).model_dump_json()
+                    )
                 run = rt.suite.test_planner(
                     state.objective,
                     requirements,
                     plan,
-                    state.plan_diagnostics,
+                    feedback,
                     rt.tool_config(
                         root, AccessPolicy.read_only("test_planner")
                     ),
@@ -646,15 +656,25 @@ def build_master_graph(
         # Baseline and candidate must be measured against the same commit, so
         # take the baseline once and reuse it while the tree is still clean.
         baseline = state.setup_baseline
+        baseline_op = f"{operation}:baseline"
+        if baseline is None:
+            saved = operations.completed(wt, baseline_op)
+            if saved is not None:
+                baseline = SuiteBaseline.model_validate(saved)
         if baseline is None or baseline.commit != state.planning_base:
+            if git.changed_paths(wt):
+                raise RuntimeError(
+                    f"restore {wt} before measuring the setup baseline"
+                )
             before = run_guarded(
                 rt.test_runner(),
                 wt,
                 list(rt.driver.default_test_target),
                 hook(state, "phase_setup"),
             )
-            paused = integration_pause(before, "run_unit_tests", "")
+            paused = integration_pause(before, "phase_setup", "")
             if paused is not None:
+                paused["recovery"].worktree = str(wt)
                 return paused
             baseline = SuiteBaseline(
                 commit=state.planning_base,
@@ -663,17 +683,22 @@ def build_master_graph(
                     failed_test_ids(before.result, rt.driver.test_profile)
                 ),
             )
+            operations.record(wt, baseline_op, baseline.model_dump(mode="json"))
 
         touched = apply_contracts(rt.driver, wt, state.plan.contracts)
-        if touched:
+        marker_files = rt.driver.case_marker_setup(wt)
+        for rel, content in marker_files.items():
+            _atomic_write(wt / rel, content)
+        if git.changed_paths(wt):
             after = run_guarded(
                 rt.test_runner(),
                 wt,
                 list(rt.driver.default_test_target),
                 hook(state, "phase_setup"),
             )
-            paused = integration_pause(after, "run_unit_tests", "")
+            paused = integration_pause(after, "phase_setup", "")
             if paused is not None:
+                paused["recovery"].worktree = str(wt)
                 git.restore_paths(wt, git.changed_paths(wt))
                 return {**paused, "setup_baseline": baseline}
             new_failures = regression_since(
@@ -711,10 +736,6 @@ def build_master_graph(
                     "route": GATE_TASK_APPROVAL,
                 }
 
-        # Tests tag the planned case they implement; register the tag so
-        # the project's own test command accepts it too.
-        for rel, content in rt.driver.case_marker_setup(wt).items():
-            _atomic_write(wt / rel, content)
         message = git.with_operation(
             "chore(faberflow): pre-stub interface contracts "
             f"[{state.session_id}]",
@@ -770,6 +791,7 @@ def build_master_graph(
         # Reject or retry: a fresh, bounded planning cycle with this feedback.
         return {
             "plan": None,
+            "rejected_test_plans": state.test_plans,
             "test_plans": [],
             "plan_feedback": decision.feedback,
             "plan_attempts": 0,
@@ -835,7 +857,11 @@ def build_master_graph(
         # A stub that broke the suite sends the plan back for repair; setup
         # never dispatches in that case, and the checkpointed route is the
         # only record of why it went back.
-        if state.route in ("software_architect", GATE_TASK_APPROVAL):
+        if state.route in (
+            "software_architect",
+            GATE_TASK_APPROVAL,
+            GATE_MERGE_CONFLICT,
+        ):
             return state.route
         return dispatch_or_route(state)
 
@@ -1187,8 +1213,10 @@ def build_master_graph(
                 "phase": MasterPhase.ABORTED,
                 "route": END,
             }
-        wt = Path(state.integration_path)
         recovery = state.recovery
+        wt = Path(
+            (recovery.worktree if recovery else "") or state.integration_path
+        )
         if recovery is not None and (
             recovery.kind is RecoveryKind.UNCERTAIN_OPERATION
         ):
@@ -1474,6 +1502,7 @@ def build_master_graph(
         *dispatch_targets,
         "software_architect",
         GATE_TASK_APPROVAL,
+        GATE_MERGE_CONFLICT,
     ]
     graph.add_edge(START, "context_resolver")
     graph.add_edge("context_resolver", "business_analyst")
@@ -1529,6 +1558,7 @@ def build_master_graph(
         GATE_MERGE_CONFLICT,
         by_route,
         [
+            "phase_setup",
             "run_unit_tests",
             "final_verification",
             "reconciliation_agent",

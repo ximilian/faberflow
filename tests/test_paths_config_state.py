@@ -51,6 +51,39 @@ def test_thread_ids_roundtrip() -> None:
     assert parse_task_thread_id("proj-alpha-001") is None
 
 
+def test_previous_v1_recovery_config_preserves_human_approval(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("""version: 1
+project_name: legacy-project
+llm:
+  default: {provider: openai, model: my-model}
+  agents:
+    failure_review: {model: my-reviewer}
+    test_repair: {model: my-retired-repairer}
+recovery:
+  test_defects: diagnose_only
+  max_review_calls: 3
+  max_repair_attempts: 1
+  max_directed_green_retries: 1
+  max_active_seconds: 600
+  review_max_active_seconds: 90
+  review_max_tool_calls: 8
+  review_max_turns: 8
+  repair_max_active_seconds: 180
+  repair_max_tool_calls: 16
+  repair_max_turns: 12
+""")
+    config = parse_config(path)
+    assert config.recovery.amendment_approval == "human"
+    assert config.recovery.max_amendment_reviews == 3
+    assert (
+        config.llm.for_agent(AgentName.AMENDMENT_REVIEW).model == "my-reviewer"
+    )
+    assert config.llm.for_agent(AgentName.PHASE_GREEN).model == "my-model"
+
+
 def test_branch_names() -> None:
     assert task_branch("s1", "t1") == "faberflow/s1/tasks/t1"
     assert repair_branch("s1", "t1") == "faberflow/s1/repair/t1"

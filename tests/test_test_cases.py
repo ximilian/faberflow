@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,7 @@ from faberflow.drivers import GoDriver, PythonDriver
 from faberflow.policy import case_plan_errors
 from faberflow.state import ArchitecturePlan, TestCase, TestPlan
 from faberflow.test_cases import (
+    amendment_controls,
     changed_cases,
     coverage_errors,
     scope_errors,
@@ -117,17 +120,44 @@ def test_case_marker_setup_skips_projects_that_register_it(
     assert py.case_marker_setup(tmp_path) == {}
 
 
-def test_case_marker_setup_extends_an_existing_configure_hook(
-    py: PythonDriver, tmp_path: Path
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "def pytest_configure(config): config.original_ran = True\n",
+        "from shared_hooks import pytest_configure\n",
+    ],
+)
+def test_case_marker_setup_preserves_an_existing_configure_hook(
+    py: PythonDriver, tmp_path: Path, hook: str
 ) -> None:
-    (tmp_path / "conftest.py").write_text(
-        "def pytest_configure(cfg):\n    cfg.seen = True\n"
+    (tmp_path / "shared_hooks.py").write_text(
+        "def pytest_configure(config): config.original_ran = True\n"
     )
+    (tmp_path / "conftest.py").write_text(hook)
     updated = py.case_marker_setup(tmp_path)["conftest.py"]
-    assert updated.index("cfg.addinivalue_line(") < updated.index("cfg.seen")
-    py.check_syntax(updated, "conftest.py")
     (tmp_path / "conftest.py").write_text(updated)
     assert py.case_marker_setup(tmp_path) == {}
+    (tmp_path / "test_hook.py").write_text(
+        'import pytest\n@pytest.mark.case("T1-hook")\ndef test_hook(pytestconfig): assert pytestconfig.original_ran\n'
+    )
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "--strict-markers", "-q"],
+        cwd=tmp_path,
+        check=True,
+    )
+
+
+def test_coverage_is_relative_to_the_task_baseline(py: PythonDriver) -> None:
+    plan = TestPlan(task_id="next", cases=[_case("T1-sum")])
+    baseline = {"test_calc.py": PY_TESTS}
+    assert coverage_errors(py, baseline, plan, baseline) == [
+        "no test is tagged with planned case(s) T1-sum; tag each test with the case it implements"
+    ]
+    new = (
+        PY_TESTS
+        + '\n@pytest.mark.case("T1-sum")\ndef test_new_sum():\n    assert sum([2, 4]) == 6\n'
+    )
+    assert not coverage_errors(py, {"test_calc.py": new}, plan, baseline)
 
 
 @pytest.mark.go
@@ -150,6 +180,57 @@ def test_go_case_tags_are_subtest_and_table_names() -> None:
     assert untagged_tests(go, {"calc/add_test.go": source}) == [
         "calc/add_test.go::TestPlain"
     ]
+
+
+def test_shared_fixture_change_is_not_an_isolated_case(
+    py: PythonDriver,
+) -> None:
+    plan = TestPlan(task_id="calc", cases=[_case("T1-sum")])
+    before = "EXPECTED = 5\n" + PY_TESTS
+    human, controls = amendment_controls(
+        py,
+        before,
+        before.replace("EXPECTED = 5", "EXPECTED = 6"),
+        "t.py",
+        plan,
+        {"T1-sum"},
+    )
+    assert human and not controls
+
+
+def test_new_tag_cannot_authorize_an_existing_test(py: PythonDriver) -> None:
+    both = PY_TESTS.replace(
+        "def test_helper_check",
+        '@pytest.mark.case("T1-sum")\ndef test_helper_check',
+    )
+    assert scope_errors(py, PY_TESTS, both, "t.py", {"T1-sum"})
+
+
+@pytest.mark.go
+def test_go_table_needs_human_and_comments_do_not_count():
+    driver = GoDriver()
+    src = """package calc
+import "testing"
+func TestCalc(t *testing.T) {
+    // t.Run("T3-comment", nil)
+    for _, row := range []struct{name string; want int}{
+        {name:"T1-first", want:1}, {name:"T2-next", want:2},
+    } { t.Run(row.name, func(t *testing.T){
+        if calc() != row.want { t.Fatal("wrong") }
+    }) }
+}
+"""
+    plan = TestPlan(task_id="calc", cases=[_case("T1-first"), _case("T2-next")])
+    assert driver.test_case_ids(src, "calc_test.go").keys() == plan.case_ids
+    human, controls = amendment_controls(
+        driver,
+        src,
+        src.replace("want:2", "want:3"),
+        "calc_test.go",
+        plan,
+        {"T1-first"},
+    )
+    assert human and not controls
 
 
 def _plan() -> ArchitecturePlan:

@@ -377,10 +377,13 @@ def _render_plan(state: MasterState, usage: str = "") -> None:
         for task in state.plan.tasks:
             plan = by_task.get(task.task_id)
             for index, case in enumerate(plan.cases if plan else []):
+                criterion = task.acceptance_criteria[
+                    int(case.criterion[2:]) - 1
+                ]
                 cases.add_row(
                     Text(task.task_id if index == 0 else ""),
                     Text(case.case_id),
-                    Text(f"{case.criterion} ({case.kind})"),
+                    Text(f"{case.criterion} ({case.kind}): {criterion}"),
                     Text(
                         f"given {case.given}\nwhen {case.when}\n"
                         f"then {case.then}"
@@ -471,7 +474,7 @@ def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
     if recovery is not None:
         body = (
             f"Step: {recovery.resume_node}\n"
-            f"Worktree: {state.integration_path}\n"
+            f"Worktree: {recovery.worktree or state.integration_path}\n"
             f"Files: {files}\n"
             f"{conflict.details if conflict else ''}\n\n"
             f"Resume re-runs {recovery.resume_node}; nothing is "
@@ -783,6 +786,9 @@ def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
 
     from faberflow.state import HumanDecision
 
+    console.print(
+        Panel(Text(choice.reason), title=f"Blocked: {choice.task_id}")
+    )
     action = questionary.select(
         f"Action for {choice.task_id} ({choice.retries}):",
         choices=choice.actions,

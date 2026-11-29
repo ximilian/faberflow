@@ -1100,7 +1100,7 @@ def test_amendment_away_from_the_plan_needs_a_human(
     final = _state_of(graphs.task, config)
     assert final.status is TaskStatus.COMPLETED
     worktree = Path(state.worktree_path)
-    assert "human-approved test changes" in git(worktree, "log", "--format=%s")
+    assert final.tests_commit == blocked.amendment_candidate
     assert "2 + 3" in (worktree / "tests/test_add.py").read_text()
 
 
@@ -1118,6 +1118,82 @@ def test_retry_after_a_plan_disagreement_discards_the_amendment(
     assert final.status is TaskStatus.COMPLETED
     worktree = Path(state.worktree_path)
     assert (worktree / "tests/test_add.py").read_text() == red_test("add")
+
+
+def test_unchanged_red_case_cannot_certify_a_weakened_sibling(
+    runtime, saver, fake_suite
+):
+    state, config = _prepare(runtime, "add")
+    plan = state.test_plan
+    assert plan is not None
+    plan.cases.append(
+        plan.cases[0].model_copy(update={"case_id": "T2-zero", "expected": "0"})
+    )
+    sibling = '\n\n@pytest.mark.case("T2-zero")\ndef test_zero():\n    assert add(0, 0) == 0\n'
+    _red_writes(fake_suite, red_test("add") + sibling)
+    fake_suite.amend["t-add"] = (
+        red_test("add", "assert add is not None") + sibling
+    )
+    graphs = build_graphs(runtime, saver)
+    _run(graphs.task, state, config)
+    final = _state_of(graphs.task, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.tests_commit == final.red_commit
+    assert ("amendment_review", "t-add") not in fake_suite.calls
+    events = (
+        AuditLog(runtime.paths.session_logs(SESSION))
+        .task_path("t-add")
+        .read_text()
+        .splitlines()
+    )
+    (control,) = [
+        e
+        for e in map(json.loads, events)
+        if e.get("event") == "test_run"
+        and e.get("source") == "verify_amendment"
+    ]
+    assert control["targets"] == ["tests/test_add.py::test_add"]
+    assert control["outcome"] == "passed"
+
+
+def test_syntax_repair_preserves_pending_amendment(runtime, saver, fake_suite):
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    _red_writes(fake_suite, WRONG_TEST)
+    fake_suite.amend["t-add"] = red_test("add")
+    fake_suite.break_syntax["t-add"] = 1
+    fake_suite.fix_syntax = True
+    _run(graphs.task, state, config)
+    final = _state_of(graphs.task, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.tests_commit != final.red_commit
+    assert ("amendment_review", "t-add") in fake_suite.calls
+
+
+def test_reviewer_retry_reverifies_changed_candidate(
+    runtime, saver, fake_suite, monkeypatch
+):
+    graphs = build_graphs(runtime, saver)
+    state, config = _prepare(runtime, "add")
+    _red_writes(fake_suite, WRONG_TEST)
+    fake_suite.amend["t-add"] = red_test("add")
+
+    def rejected(*args, **kwargs):
+        raise ProviderRequestError(400, "bad request", effects=False)
+
+    monkeypatch.setattr(fake_suite, "amendment_review", rejected)
+    _run(graphs.task, state, config)
+    paused = _state_of(graphs.task, config)
+    assert paused.recovery.resume_node == "review_amendment"
+    (Path(state.worktree_path) / state.task.test_files[0]).write_text(
+        red_test("add", "assert add(2, 3) == 50")
+    )
+    _decide(graphs.task, config, "retry")
+    changed = _state_of(graphs.task, config)
+    assert changed.status is TaskStatus.BLOCKED
+    assert changed.amendment_candidate != paused.amendment_candidate
+    assert "expected value `5`" in changed.blocker_reason
+    assert changed.tests_commit == changed.red_commit
 
 
 def test_infra_error_in_the_negative_control_pauses_without_a_retry(

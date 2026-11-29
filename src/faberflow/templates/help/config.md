@@ -43,6 +43,7 @@ limits:
   planning_working_set_tokens: 48000 # same, for the architect, which reads most of the repository
   stale_worktree_hours: 24           # gc reports (never deletes) idle worktrees
 recovery:
+  amendment_approval: reviewer        # human requires you to approve every amendment
   max_amendment_reviews: 2           # amendment_review calls per task before a human decides
   review_max_active_seconds: 90      # wall-clock cap per amendment_review run
   review_max_tool_calls: 8           # read-only tool calls per amendment_review run
@@ -57,6 +58,11 @@ shell is involved. `.faberflow/project_style.md` is appended to every agent syst
 
 Malformed test commands, unsupported provider parameters and credentials listed in
 `language.pass_env` are rejected when the config loads.
+
+Existing v1 recovery settings are migrated when read; no `init --force` or file rewrite is needed.
+`test_defects: diagnose_only` requires human approval; `automatic` permits reviewer approval.
+`max_review_calls` and the `failure_review` model override supply the corresponding amendment-review
+settings. Retired repair-only limits and the `test_repair` override do not alter the Green model.
 
 `uv run` creates `.venv/` in every worktree. `faberflow init` adds `.venv/` to `.gitignore`;
 projects initialised earlier must add it themselves (and commit `uv.lock`), otherwise the first

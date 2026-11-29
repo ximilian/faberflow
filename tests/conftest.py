@@ -321,7 +321,9 @@ class FakeSuite:
             (worktree / f"calc/{op}.py").write_text(
                 f"def {op}(a, b) -> int:\n    return (a\n"
             )
-            return report("broke syntax", [f"calc/{op}.py"])
+            run = report("broke syntax", [f"calc/{op}.py"])
+            run.amendments = amendments
+            return run
         if self.green_failures.get(task.task_id, 0) > 0:
             self.green_failures[task.task_id] -= 1
             impl = "0"

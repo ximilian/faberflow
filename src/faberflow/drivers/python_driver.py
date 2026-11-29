@@ -7,6 +7,7 @@ import builtins
 import hashlib
 import re
 import textwrap
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
@@ -1015,10 +1016,9 @@ class PythonDriver(LanguageDriver):
         lines = source.splitlines(keepends=True)
         units: dict[str, TestUnit] = {}
 
-        def segment(node: ast.AST) -> str:
-            decorators = getattr(node, "decorator_list", [])
-            first = min([node.lineno, *(d.lineno for d in decorators)])  # type: ignore[attr-defined]
-            return "".join(lines[first - 1 : node.end_lineno])  # type: ignore[attr-defined]
+        offsets = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line.encode()))
 
         def add(
             node: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -1026,9 +1026,15 @@ class PythonDriver(LanguageDriver):
             inherited: frozenset[str] = frozenset(),
         ) -> None:
             if node.name.startswith("test"):
+                first = (
+                    min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                    - 1
+                )
                 units[f"{prefix}{node.name}"] = TestUnit(
-                    segment(node),
+                    "".join(lines[first : node.end_lineno]),
                     inherited | _case_markers(node.decorator_list),
+                    offsets[first],
+                    offsets[node.end_lineno or node.lineno],
                 )
 
         for stmt in tree.body:
@@ -1043,68 +1049,97 @@ class PythonDriver(LanguageDriver):
                         add(item, f"{stmt.name}.", class_cases)
         return units
 
+    def case_control(
+        self, filepath: str, name: str, case_id: str
+    ) -> tuple[list[str], str]:
+        node_id = f"{filepath}::{name.replace('.', '::')}"
+        return [node_id], node_id
+
+    def asserts_expected(self, unit: TestUnit, expected: str) -> bool:
+        tree = ast.parse(textwrap.dedent(unit.code))
+        # A single direct equality is attributable to this case. More complex
+        # checks (helpers, parameter tables, multiple assertions) need a human.
+        fn = tree.body[0]
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        checks = [n for n in ast.walk(fn) if isinstance(n, ast.Assert)]
+        if len(checks) != 1 or checks[0] not in fn.body:
+            return False
+        comp = checks[0].test
+        if (
+            not isinstance(comp, ast.Compare)
+            or len(comp.ops) != 1
+            or not isinstance(comp.ops[0], (ast.Eq, ast.Is))
+        ):
+            return False
+        try:
+            value = ast.literal_eval(comp.comparators[0])
+        except ValueError, SyntaxError:
+            return False
+        try:
+            planned = ast.literal_eval(expected)
+        except ValueError, SyntaxError:
+            planned = expected
+        return type(value) is type(planned) and value == planned
+
     def case_marker_setup(self, root: Path) -> dict[str, str]:
         # pytest's `--strict-markers` rejects an unregistered `case` marker.
         # A root conftest registers it for every test under the project
         # without editing the human-owned pytest configuration files.
-        for name in CASE_MARKER_CONFIGS:
-            path = root / name
-            if path.is_file() and CASE_MARKER_TEXT_RE.search(
-                path.read_text(encoding="utf-8")
+        project = root / "pyproject.toml"
+        if project.is_file() and not any(
+            (root / p).exists()
+            for p in (
+                "pytest.toml",
+                ".pytest.toml",
+                "pytest.ini",
+                ".pytest.ini",
+            )
+        ):
+            pytest_cfg = (
+                tomllib.loads(project.read_text(encoding="utf-8"))
+                .get("tool", {})
+                .get("pytest", {})
+            )
+            markers = pytest_cfg.get("ini_options", pytest_cfg).get(
+                "markers", []
+            )
+            if isinstance(markers, list) and any(
+                isinstance(m, str) and re.match(r"^case\s*[:(]", m.strip())
+                for m in markers
             ):
                 return {}
         conftest = root / "conftest.py"
-        if not conftest.is_file():
-            return {"conftest.py": CASE_MARKER_CONFTEST}
-        source = conftest.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename="conftest.py")
-        hook = next(
-            (
-                node
-                for node in tree.body
-                if isinstance(node, ast.FunctionDef)
-                and node.name == "pytest_configure"
-            ),
-            None,
-        )
-        if hook is None:
-            sep = "" if source.endswith("\n") or not source else "\n"
-            return {"conftest.py": f"{source}{sep}\n\n{CASE_MARKER_CONFTEST}"}
-        if not hook.args.args:
+        if conftest.is_symlink():
             raise ValueError(
-                "conftest.py defines pytest_configure() without a config "
-                "argument; register the `case` marker by hand"
+                "register the case marker in pytest configuration rather "
+                "than modifying a symlinked conftest.py"
             )
-        param = hook.args.args[0].arg
-        first = hook.body[0]
-        lines = source.splitlines(keepends=True)
-        indent = lines[first.lineno - 1][: first.col_offset]
-        call = (
-            f"{indent}{param}.addinivalue_line(\n"
-            f'{indent}    "markers", {CASE_MARKER_LINE!r}\n{indent})\n'
+        source = (
+            conftest.read_text(encoding="utf-8") if conftest.is_file() else ""
         )
-        if (
-            isinstance(first, ast.Expr)
-            and isinstance(first.value, ast.Constant)
-            and isinstance(first.value.value, str)
-        ):
-            at = first.end_lineno or first.lineno
-        else:
-            at = first.lineno - 1
-        return {"conftest.py": "".join([*lines[:at], call, *lines[at:]])}
+        suffix = ""
+        while True:
+            hook = CASE_MARKER_CONFTEST.replace(
+                "pytest_configure_faberflow_case",
+                f"pytest_configure_faberflow_case{suffix}",
+            ).replace("_faberflow_hookimpl", f"_faberflow_hookimpl{suffix}")
+            if hook in source:
+                return {}
+            if (
+                f"pytest_configure_faberflow_case{suffix}" not in source
+                and f"_faberflow_hookimpl{suffix}" not in source
+            ):
+                break
+            suffix += "_"
+        return {"conftest.py": source + ("\n\n" if source else "") + hook}
 
 
 CASE_MARKER_LINE = "case(case_id): planned test case this test implements"
-CASE_MARKER_CONFIGS = (
-    "pyproject.toml",
-    "pytest.ini",
-    "setup.cfg",
-    "tox.ini",
-    "conftest.py",
-)
-CASE_MARKER_TEXT_RE = re.compile(r"""["']case(?:\(|:)""")
 CASE_MARKER_CONFTEST = (
-    "def pytest_configure(config):\n"
+    "from pytest import hookimpl as _faberflow_hookimpl\n\n\n"
+    '@_faberflow_hookimpl(specname="pytest_configure")\n'
+    "def pytest_configure_faberflow_case(config):\n"
     "    config.addinivalue_line(\n"
     f'        "markers", {CASE_MARKER_LINE!r}\n'
     "    )\n"

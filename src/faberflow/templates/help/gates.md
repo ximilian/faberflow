@@ -17,7 +17,7 @@ Nothing is written to the repository before this gate. Check that:
 - the *Test plan* lists, for every task, the cases its tests must implement: each case (`T1-…`)
   covers an acceptance criterion (`AC1` is the task's first) and, where the outcome has one, the
   exact `expected` literal. Check the expected values: tests are written to them, and only you can
-  change them later.
+  change them later. Rejected cases and your guidance go back to the test planner.
 
 The test plan is produced by `test_planner` after the architect and checked automatically (every
 criterion covered, no unknown criterion, no placeholder text); invalid plans are retried up to
@@ -64,6 +64,10 @@ lists them:
 
 When a run stops with blocked tasks, `faberflow doctor -s <session>` reads the logs and state and
 reports likely causes with a fix for each (read-only, no LLM).
+
+Selecting an amendment blocker shows the diff and case evidence before asking for a decision.
+Shared edits, ambiguous assertions and inconclusive case-specific controls need a human decision.
+If the candidate changes while paused, its previous control and approval cannot be reused.
 
 A task whose `depends_on` tasks have not completed stays pending. If a dependency fails or is aborted,
 its dependants never start and the session aborts at reconciliation.

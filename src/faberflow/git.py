@@ -6,6 +6,7 @@ import hashlib
 import os
 import stat
 import subprocess
+import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -153,6 +154,39 @@ def commit_all(
         args.append("--allow-empty")
     run_git(cwd, *args, *pathspec, env=_identity_env(cwd))
     return head_commit(cwd)
+
+
+def snapshot_test_commit(cwd: Path, paths: list[str], message: str) -> str:
+    """Freeze the candidate tests without moving the live branch or index."""
+    parent = head_commit(cwd)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        run_git(cwd, "read-tree", parent, env=env)
+        run_git(cwd, "add", "-A", "--", *paths, env=env)
+        tree = run_git(cwd, "write-tree", env=env).strip()
+    sha = run_git(
+        cwd,
+        "commit-tree",
+        tree,
+        "-p",
+        parent,
+        "-m",
+        message,
+        env=_identity_env(cwd),
+    ).strip()
+    # Keep the object reachable across long pauses, local to this worktree.
+    run_git(
+        cwd, *_NO_HOOKS, "update-ref", "refs/worktree/faberflow-amendment", sha
+    )
+    return sha
+
+
+def adopt_test_commit(cwd: Path, sha: str, paths: list[str]) -> None:
+    """Publish the exact reviewed tree. Do not stage from a mutable worktree."""
+    if head_commit(cwd) != sha:  # replay after the ref was updated
+        parent = resolve_commit(cwd, f"{sha}^")
+        run_git(cwd, *_NO_HOOKS, "update-ref", "HEAD", sha, parent)
+    run_git(cwd, "reset", "-q", sha, "--", *paths)
 
 
 def start_merge(cwd: Path, branch: str) -> None:
@@ -312,7 +346,7 @@ def merge_branch(
                 "Auto-resolution of unowned conflict(s) "
                 f"{', '.join(mismatched)} did not match {branch}'s content; "
                 "aborted instead of committing a silent regression.",
-            )
+            ) from None
         run_git(
             cwd,
             *_NO_HOOKS,

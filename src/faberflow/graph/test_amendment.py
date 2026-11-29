@@ -78,6 +78,17 @@ def restore_accepted_tests(state: TDDTaskState) -> list[str]:
 
 
 def amendment_diff(state: TDDTaskState) -> str:
+    if state.amendment_candidate:
+        return git.run_git(
+            Path(state.worktree_path),
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            state.tests_commit or state.red_commit,
+            state.amendment_candidate,
+            "--",
+            *state.task.test_files,
+        )
     patches: list[str] = []
     for rel in amended_files(state):
         patch = "\n".join(
@@ -91,7 +102,7 @@ def amendment_diff(state: TDDTaskState) -> str:
         )
         if patch:
             patches.append(f"```diff\n{patch}\n```")
-    return "\n\n".join(patches)[:MAX_DIFF_CHARS]
+    return "\n\n".join(patches)
 
 
 def describe_amendments(amendments: list[TestAmendment]) -> str:
@@ -109,6 +120,19 @@ def review_brief(state: TDDTaskState, control: TestResult | None) -> str:
         "### Test diff against the accepted tests\n"
         + (amendment_diff(state) or "(no diff)"),
     ]
+    if state.test_plan:
+        ids = {a.case_id for a in state.amendments}
+        sections.append(
+            "### Approved expectations\n"
+            + "\n".join(
+                f"- {c.case_id} ({c.criterion}): {c.then}; "
+                f"expected: {c.expected or '(no literal)'}"
+                for c in state.test_plan.cases
+                if c.case_id in ids
+            )
+        )
+    if state.control_evidence:
+        sections.append("### Case control evidence\n" + state.control_evidence)
     if control is not None:
         sections.append(
             "### Negative control: amended tests against the original stubs\n"
@@ -139,14 +163,20 @@ def cleanup_control_worktree(rt: Runtime, state: TDDTaskState) -> None:
     )
 
 
-def prepare_control_worktree(rt: Runtime, state: TDDTaskState) -> Path:
+def prepare_control_worktree(
+    rt: Runtime, state: TDDTaskState, candidate: str
+) -> Path:
     """A disposable worktree at the pre-Red stubs holding the amended tests."""
     cleanup_control_worktree(rt, state)
     path = control_worktree_path(rt, state)
     rt.worktrees.ensure(path, _control_branch(rt, state), state.start_commit)
-    live = Path(state.worktree_path)
-    for rel in state.task.test_files:
-        src = live / rel
-        if src.is_file():
-            _atomic_write(path / rel, src.read_text(encoding="utf-8"))
+    git.run_git(
+        path,
+        "restore",
+        "--source",
+        candidate,
+        "--worktree",
+        "--",
+        *state.task.test_files,
+    )
     return path

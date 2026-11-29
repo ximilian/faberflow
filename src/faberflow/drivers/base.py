@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shutil
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from faberflow.drivers.test_profiles import TestProfile
@@ -54,6 +54,10 @@ class TestUnit:
 
     code: str
     case_ids: frozenset[str] = frozenset()
+    # Byte offsets, excluded from equality: moving a test is not a new test.
+    start: int = field(default=0, compare=False)
+    end: int = field(default=0, compare=False)
+    expected_literal: str = ""
 
 
 def mark_repeated(units: list[Unit]) -> list[Unit]:
@@ -231,6 +235,16 @@ class LanguageDriver(ABC):
             for case_id in unit.case_ids:
                 cases.setdefault(case_id, []).append(name)
         return cases
+
+    @abstractmethod
+    def case_control(
+        self, filepath: str, name: str, case_id: str
+    ) -> tuple[list[str], str]:
+        """Runner targets and the exact failure id needed as evidence."""
+
+    def asserts_expected(self, unit: TestUnit, expected: str) -> bool:
+        """False when an assertion cannot be matched unambiguously."""
+        return False
 
     def case_marker_setup(self, root: Path) -> dict[str, str]:
         """Files (path -> new content) that register the case tag, if any.

@@ -197,6 +197,10 @@ def test_plan_rejection_never_touches_the_base_branch(
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_TASK_APPROVAL,)
     assert ("software_architect", "smaller tasks") in fake_suite.calls
+    next_feedback = [
+        f for name, f in fake_suite.calls if name == "test_planner"
+    ][-1]
+    assert "smaller tasks" in next_feedback and "T1-add" in next_feedback
     apply_gate_decision(
         graphs, SESSION, "task_approval", HumanDecision(action="abort")
     )

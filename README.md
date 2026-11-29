@@ -164,12 +164,15 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   approves the plan and its cases together. Every test is tagged with its case (Python:
   `@pytest.mark.case("T1-…")`, registered in a root `conftest.py` on the setup branch; Go: a
   `t.Run("T1-…", …)` subtest or a `name: "T1-…"` table entry), and Red is rejected while a planned
-  case has no tagged test or a tag names an unplanned case.
+  case has no tagged test or a tag names an unplanned case. Unchanged tests from the task's
+  starting commit are preserved; their tags neither count toward nor invalidate new coverage.
 - **Tests change only as reviewed amendments.** During Green, ordinary write tools still refuse the
   test files; `amend_test(case_id, …)` may rewrite only tests tagged with that case and may not
   delete a test or drop a tag. Before amended tests count, `verify_amendment` re-checks the scope,
   rejects added `skip`/`xfail`/`t.Skip` and emptied assertions, re-checks plan coverage and runs the
-  amended tests against the original stubs in a disposable worktree (they must still fail). An
+  amended tests against the original stubs in a disposable worktree (each changed case must have
+  an attributable failure). Approval is bound to an immutable test-only commit. Shared helpers,
+  ambiguous test tables and expectations that cannot be established require a human decision. An
   amendment that no longer asserts a case's planned `expected` value is a plan change and goes to
   the human (`resume` keeps it, `retry` discards it). Otherwise an independent read-only
   `amendment_review` agent always reviews it; approval commits the amendment, rejection restores

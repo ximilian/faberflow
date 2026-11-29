@@ -31,7 +31,9 @@ TaskAgentNode = Literal[
     "phase_refactor",
     "review_amendment",
 ]
-MasterVerifyNode = Literal["run_unit_tests", "final_verification"]
+MasterVerifyNode = Literal[
+    "phase_setup", "run_unit_tests", "final_verification"
+]
 MasterAgentNode = Literal["reconciliation_agent", "technical_writer"]
 
 
@@ -445,6 +447,7 @@ class MasterRecovery(_Model):
     resume_node: MasterVerifyNode | MasterAgentNode
     operation: str = ""
     attempt: int = 0
+    worktree: str = ""
 
 
 # ---------------------------------------------------------- graph states
@@ -508,6 +511,10 @@ class TDDTaskState(_Model):
     amendments: list[TestAmendment] = Field(default_factory=list)
     amendment_review: AmendmentVerdict | None = None
     amendment_reviews_used: int = 0
+    # Test-only commit checked on the stubs before moving the task branch.
+    amendment_candidate: str = ""
+    amendment_digest: str = ""
+    control_evidence: str = ""
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None
@@ -553,6 +560,7 @@ class MasterState(_Model):
     # One approved test plan per task, produced after the architecture plan.
     test_plans: list[TestPlan] = Field(default_factory=list)
     test_plan_attempts: int = 0
+    rejected_test_plans: list[TestPlan] = Field(default_factory=list)
     plan_feedback: str = ""
     # Invalid attempts in the current planning cycle and why they failed.
     plan_attempts: int = 0

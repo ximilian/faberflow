@@ -68,6 +68,8 @@ class GoDecl:
     group_start: int
     group_end: int
     exported: bool
+    case_ids: list[str] = field(default_factory=list)
+    expected: str = ""
 
     @property
     def qualified(self) -> str:
@@ -732,14 +734,24 @@ class GoDriver(LanguageDriver):
                 continue
             code = gf.text(decl.start, decl.end)
             units[decl.name] = TestUnit(
-                code, frozenset(m.group(1) for m in GO_CASE_RE.finditer(code))
+                code,
+                frozenset(c for c in decl.case_ids if GO_CASE_RE.fullmatch(c)),
+                decl.start,
+                decl.end,
+                expected_literal=decl.expected,
             )
         return units
 
+    def case_control(
+        self, filepath: str, name: str, case_id: str
+    ) -> tuple[list[str], str]:
+        return [
+            *self.test_targets([filepath]),
+            f"-run=^{re.escape(name)}$/^{re.escape(case_id)}$",
+        ], f"{name}/{case_id}"
 
-# A planned case is a subtest: `t.Run("T1-...", ...)`, or a table entry whose
-# `name` field is the literal case id. Non-literal names cannot be resolved
-# statically and leave the case untagged.
-GO_CASE_RE = re.compile(
-    r"""(?:\.Run\(\s*|\b[Nn]ame\s*:\s*)["`](T\d+-[a-z0-9]+(?:-[a-z0-9]+)*)["`]"""
-)
+    def asserts_expected(self, unit: TestUnit, expected: str) -> bool:
+        return bool(unit.expected_literal and unit.expected_literal == expected)
+
+
+GO_CASE_RE = re.compile(r"T\d+-[a-z0-9]+(?:-[a-z0-9]+)*")

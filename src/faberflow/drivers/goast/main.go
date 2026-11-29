@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -29,17 +30,93 @@ type importDecl struct {
 }
 
 type decl struct {
-	Kind       string `json:"kind"`
-	Name       string `json:"name"`
-	Recv       string `json:"recv"`
-	Start      int    `json:"start"`
-	End        int    `json:"end"`
-	NodeStart  int    `json:"node_start"`
-	HeaderEnd  int    `json:"header_end"`
-	Grouped    bool   `json:"grouped"`
-	GroupStart int    `json:"group_start"`
-	GroupEnd   int    `json:"group_end"`
-	Exported   bool   `json:"exported"`
+	Kind       string   `json:"kind"`
+	Name       string   `json:"name"`
+	Recv       string   `json:"recv"`
+	Start      int      `json:"start"`
+	End        int      `json:"end"`
+	NodeStart  int      `json:"node_start"`
+	HeaderEnd  int      `json:"header_end"`
+	Grouped    bool     `json:"grouped"`
+	GroupStart int      `json:"group_start"`
+	GroupEnd   int      `json:"group_end"`
+	Exported   bool     `json:"exported"`
+	CaseIDs    []string `json:"case_ids,omitempty"`
+	Expected   string   `json:"expected,omitempty"`
+}
+
+func literalString(expr ast.Expr) string {
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return ""
+	}
+	value, _ := strconv.Unquote(lit.Value)
+	return value
+}
+
+// Only certify the simple, directly checked Go idiom. Tables, helper-based
+// assertions and more complex control flow require independent human judgment.
+func directExpected(body *ast.BlockStmt) string {
+	if body == nil || len(body.List) == 0 {
+		return ""
+	}
+	guard, ok := body.List[len(body.List)-1].(*ast.IfStmt)
+	if !ok || guard.Else != nil || len(guard.Body.List) != 1 {
+		return ""
+	}
+	comparison, ok := guard.Cond.(*ast.BinaryExpr)
+	if !ok || comparison.Op != token.NEQ {
+		return ""
+	}
+	literal, ok := comparison.Y.(*ast.BasicLit)
+	if !ok {
+		return ""
+	}
+	stmt, ok := guard.Body.List[0].(*ast.ExprStmt)
+	if !ok {
+		return ""
+	}
+	call, ok := stmt.X.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	method, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	switch method.Sel.Name {
+	case "Error", "Errorf", "Fatal", "Fatalf":
+		return literal.Value
+	}
+	return ""
+}
+
+func testCases(body *ast.BlockStmt, item *decl) {
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.CallExpr:
+			method, ok := n.Fun.(*ast.SelectorExpr)
+			if !ok || method.Sel.Name != "Run" || len(n.Args) != 2 {
+				break
+			}
+			id := literalString(n.Args[0])
+			if id == "" {
+				break
+			}
+			item.CaseIDs = append(item.CaseIDs, id)
+			if fn, ok := n.Args[1].(*ast.FuncLit); ok && len(body.List) == 1 {
+				item.Expected = directExpected(fn.Body)
+			}
+		case *ast.KeyValueExpr:
+			key, ok := n.Key.(*ast.Ident)
+			if ok && (key.Name == "name" || key.Name == "Name") {
+				if id := literalString(n.Value); id != "" {
+					item.CaseIDs = append(item.CaseIDs, id)
+				}
+			}
+		}
+		return true
+	})
 }
 
 type parseError struct {
@@ -118,6 +195,9 @@ func main() {
 			item.HeaderEnd = item.End
 			if d.Body != nil {
 				item.HeaderEnd = off(d.Body.Lbrace)
+				if strings.HasPrefix(d.Name.Name, "Test") {
+					testCases(d.Body, &item)
+				}
 			}
 			if d.Recv != nil && len(d.Recv.List) > 0 {
 				item.Kind = "method"
