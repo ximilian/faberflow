@@ -165,6 +165,10 @@ class TestExecutor(Protocol):
     def run(self, cwd: Path, targets: list[str]) -> TestResult: ...
 
 
+class BuilderTestPaused(RuntimeError):
+    """Stop the provider's tool loop; the graph has journaled the test pause."""
+
+
 @dataclass(frozen=True)
 class GuardedResult:
     result: TestResult

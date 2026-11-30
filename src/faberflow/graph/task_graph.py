@@ -39,6 +39,7 @@ from faberflow.graph.task_evidence import (
     test_sources,
 )
 from faberflow.harness import (
+    BuilderTestPaused,
     GuardedResult,
     describe_test_run,
     run_guarded,
@@ -65,6 +66,7 @@ from faberflow.state import (
     TaskVerifyNode,
     TDDTaskState,
     TestOutcome,
+    TestResult,
 )
 from faberflow.test_cases import coverage_errors, untagged_tests
 from faberflow.tools import RUN_TESTS_KEY, SCRATCHPAD_KEY
@@ -332,11 +334,25 @@ def build_task_graph(
                 rt.driver.test_targets(chosen, worktree),
                 hook(state, "tdd_build"),
             )
-            report = describe_test_run(guarded.result)
             pause = guarded.pause()
             if pause is not None:
-                report += f"\n\n{pause[1]}"
-            return report
+                kind, reason = pause
+                # Persist before unwinding the SDK. Even a crash while aborting
+                # the provider must replay the pause, not the mutating agent.
+                operations.record(
+                    worktree,
+                    operation_id(state, "tdd_build") + ":test_pause",
+                    {
+                        "kind": kind.value,
+                        "reason": reason,
+                        "files": chosen,
+                        "result": guarded.result.model_dump(mode="json"),
+                    },
+                )
+                if kind is RecoveryKind.INFRA:
+                    rt.halts.halt(state.session_id, reason, state.task.task_id)
+                raise BuilderTestPaused(reason)
+            return describe_test_run(guarded.result)
 
         return run
 
@@ -385,7 +401,10 @@ def build_task_graph(
             # A report from an earlier run is not this run's: the builder
             # decides again, with the scratchpad's history in front of it.
             notes.clear_roadblock()
-            return invoke()
+            try:
+                return invoke()
+            except BuilderTestPaused as exc:
+                return AgentRun(summary=str(exc))
 
         try:
             _run, done = operations.run_once(
@@ -431,6 +450,50 @@ def build_task_graph(
         }
 
     def tdd_build(state: TDDTaskState) -> dict[str, Any]:
+        worktree = Path(state.worktree_path)
+        pause_key = operation_id(state, "tdd_build") + ":test_pause"
+        saved = operations.completed(worktree, pause_key)
+        update: dict[str, Any] = {}
+        if saved is None:
+            update = invoke_builder(state)
+            saved = operations.completed(worktree, pause_key)
+        if saved is None:
+            return update
+        kind = RecoveryKind(saved["kind"])
+        if kind is RecoveryKind.INFRA:
+            rt.halts.halt(state.session_id, saved["reason"], state.task.task_id)
+        return {
+            "agent_runs": state.agent_runs + 1,
+            "latest_test_result": TestResult.model_validate(saved["result"]),
+            "paused_test_files": saved["files"],
+            "recovery": TaskRecovery(
+                kind=kind, resume_node="resume_builder_tests"
+            ),
+            **_blocked(saved["reason"]),
+        }
+
+    def resume_builder_tests(state: TDDTaskState) -> dict[str, Any]:
+        worktree = Path(state.worktree_path)
+        guarded = run_guarded(
+            runner,
+            worktree,
+            rt.driver.test_targets(state.paused_test_files, worktree),
+            hook(state, "resume_builder_tests"),
+        )
+        paused = check_pause(state, guarded, "resume_builder_tests")
+        if paused is not None:
+            return paused
+        # A red result is useful feedback during a build. Only verify_task
+        # decides whether the finished candidate passes.
+        return {
+            "latest_test_result": guarded.result,
+            "paused_test_files": [],
+            "feedback": f"{state.feedback}\n\nResumed test run:\n"
+            + describe_test_run(guarded.result),
+            "route": "tdd_build",
+        }
+
+    def invoke_builder(state: TDDTaskState) -> dict[str, Any]:
         notes = scratchpad_of(state)
         config = rt.tool_config(
             state.worktree_path,
@@ -786,6 +849,18 @@ def build_task_graph(
         )
         recovery = state.recovery
         if recovery is not None:
+            if recovery.resume_node == "resume_builder_tests":
+                if (
+                    recovery.kind is RecoveryKind.INFRA
+                    and decision.action != "resume"
+                ):
+                    return stay
+                # Guidance on a mutation retry must not bypass the recheck.
+                return {
+                    **cleared,
+                    "feedback": guidance,
+                    "route": "resume_builder_tests",
+                }
             if recovery.kind is RecoveryKind.DEPENDENCY_MERGE:
                 if decision.action != "resume":
                     return stay
@@ -861,6 +936,10 @@ def build_task_graph(
             verify_task,
             Activity("🧪", "Verifying task"),
         ),
+        "resume_builder_tests": (
+            resume_builder_tests,
+            Activity("🧪", "Re-running the builder's paused tests"),
+        ),
         "review_task": (
             review_task,
             Activity("🔎", "Reviewing task"),
@@ -888,6 +967,9 @@ def build_task_graph(
         "tdd_build", by_route, ["verify_task", HUMAN_BLOCKER_GATE]
     )
     graph.add_conditional_edges(
+        "resume_builder_tests", by_route, ["tdd_build", HUMAN_BLOCKER_GATE]
+    )
+    graph.add_conditional_edges(
         "verify_task",
         by_route,
         ["review_task", "tdd_build", HUMAN_BLOCKER_GATE],
@@ -903,6 +985,7 @@ def build_task_graph(
         [
             "prepare_dependencies",
             "tdd_build",
+            "resume_builder_tests",
             "verify_task",
             "review_task",
             "finalize",

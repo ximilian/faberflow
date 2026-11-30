@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +18,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from faberflow.agents import ExecutionBudget, StructuredOutputError
 from faberflow.agents.runner import LLMDeadlineError
 from faberflow.config import AgentName, LLMConfig
+from faberflow.harness import BuilderTestPaused
 from faberflow.providers import EngineRegistry
 from faberflow.providers.base import AgentSpec
 from faberflow.providers.copilot_engine import CopilotEngine
@@ -25,7 +27,7 @@ from faberflow.providers.openrouter import BASE_URL
 from faberflow.providers.schema import strict_schema
 from faberflow.sanitize import RECEIPT_KEY
 from faberflow.state import AgentStopCause, ArchitecturePlan, RunOutcome
-from faberflow.tools import Role, tools_for
+from faberflow.tools import RUN_TESTS_KEY, Role, tools_for
 from tests.conftest import AgentReport
 
 
@@ -127,6 +129,10 @@ class FakeSession:
         self.schemas: list[dict | None] = []
         self.timeouts: list[float] = []
         self.handlers: list[Any] = []
+        self.aborted = False
+
+    async def abort(self) -> None:
+        self.aborted = True
 
     async def __aenter__(self) -> FakeSession:
         return self
@@ -243,6 +249,39 @@ def _spec(
         max_iterations=max_iterations,
         audit=lambda event, _fields: events.append(event),
     )
+
+
+def test_copilot_paused_test_aborts_session_and_refuses_queued_write(
+    tmp_path: Path, tool_config_for
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    config = tool_config_for(tmp_path, writable=("main.py",))
+
+    def pause(_files):
+        started.set()
+        assert release.wait(5)
+        raise BuilderTestPaused("test mutation")
+
+    config["configurable"][RUN_TESTS_KEY] = pause
+
+    async def script(session: FakeSession, _turn: int) -> Any:
+        test = asyncio.create_task(session.call("run_tests"))
+        assert await asyncio.to_thread(started.wait, 5)
+        write = asyncio.create_task(
+            session.call(
+                "write_whole_file", filepath="main.py", content="x = 1"
+            )
+        )
+        release.set()
+        await asyncio.gather(test, write)
+        await asyncio.Future()  # the SDK would otherwise wait for another turn
+
+    engine, client = _engine(script, deadline_seconds=5)
+    with pytest.raises(BuilderTestPaused, match="test mutation"):
+        engine.run(_spec(Role.BUILDER, []), "implement", config)
+    assert client.sessions[0].aborted
+    assert not (tmp_path / "main.py").exists()
 
 
 def test_copilot_engine_runs_tools_and_structured_output(

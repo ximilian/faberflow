@@ -32,12 +32,13 @@ from faberflow.agents.runner import (
     invoke_with_deadline,
 )
 from faberflow.agents.suite import task_brief
+from faberflow.harness import BuilderTestPaused
 from faberflow.paths import ProjectPaths
 from faberflow.prompts import PROMPT_NAMES, PromptLibrary
 from faberflow.sanitize import RECEIPT_KEY
 from faberflow.scratchpad import Scratchpad
 from faberflow.state import AgentStopCause, RunOutcome
-from faberflow.tools import SCRATCHPAD_KEY, Role, tools_for
+from faberflow.tools import RUN_TESTS_KEY, SCRATCHPAD_KEY, Role, tools_for
 from tests.conftest import AgentReport, add_task, contract, plan_for
 
 
@@ -101,6 +102,43 @@ def _call(name: str, call_id: str, **args: Any) -> AIMessage:
     return AIMessage(
         content="", tool_calls=[{"name": name, "args": args, "id": call_id}]
     )
+
+
+def test_guarded_test_stops_remaining_calls_in_the_model_turn(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "run_tests", "args": {}, "id": "test"},
+                    {
+                        "name": "write_whole_file",
+                        "args": {"filepath": "main.py", "content": "x = 1"},
+                        "id": "write",
+                    },
+                ],
+            )
+        ]
+    )
+    config = tool_config_for(tmp_path, writable=("main.py",))
+
+    def pause(_files):
+        raise BuilderTestPaused("test mutation")
+
+    config["configurable"][RUN_TESTS_KEY] = pause
+    agent = ToolCallingAgent(
+        model,
+        name="builder",
+        system_prompt="sys",
+        tools=tools_for(Role.BUILDER),
+        max_iterations=3,
+    )
+    with pytest.raises(BuilderTestPaused, match="test mutation"):
+        agent.run("implement", config)
+    assert len(model.seen) == 1
+    assert not (tmp_path / "main.py").exists()
 
 
 def test_agent_loop_executes_tools_with_receipts(

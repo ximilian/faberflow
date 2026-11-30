@@ -74,6 +74,11 @@ Infrastructure pauses are rebuilt from child checkpoints when you restart Faberf
 sibling therefore remains paused until every task whose test command could not run has been
 re-verified.
 
+If the builder's own `run_tests` cannot start or changes the worktree, the tool loop stops
+immediately. Inspect and restore any test side effects, or fix the environment, then `resume`.
+Faberflow reruns the same selected test files before restarting the builder. An ordinary failing
+assertion goes back to the builder as feedback; it does not spend a build retry at this step.
+
 To discard a blocked task's worktree, branch and thread and re-run that task from scratch without
 losing the session's approved plan or other tasks, run `faberflow reset-worktree <task_id> [-s <session>]`
 and then `faberflow run`. (By contrast, `faberflow reset -s <session>` erases the whole session and

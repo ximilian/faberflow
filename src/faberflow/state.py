@@ -17,7 +17,7 @@ from pydantic import (
 
 from faberflow.paths import validate_identifier
 
-TaskVerifyNode = Literal["verify_task"]
+TaskVerifyNode = Literal["verify_task", "resume_builder_tests"]
 TaskSetupNode = Literal["prepare_dependencies"]
 TaskAgentNode = Literal["tdd_build", "review_task"]
 MasterVerifyNode = Literal[
@@ -481,6 +481,7 @@ class TDDTaskState(_Model):
     route: str = ""
 
     latest_test_result: TestResult | None = None
+    paused_test_files: list[str] = Field(default_factory=list)
     feedback: str = ""
 
     # Builds the deterministic checks or the reviewer sent back.

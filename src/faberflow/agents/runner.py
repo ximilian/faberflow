@@ -37,6 +37,7 @@ from faberflow.agents.budget import (
     ExecutionBudget,
 )
 from faberflow.audit import Activity, AuditHook, UsageTotals
+from faberflow.harness import BuilderTestPaused
 from faberflow.provider_errors import ProviderRequestError, http_failure
 from faberflow.sanitize import (
     DEFAULT_HISTORY_TOKENS,
@@ -446,7 +447,7 @@ def execute_tool_call(
     audit: AuditHook,
     agent: str,
 ) -> ToolMessage:
-    """Run one tool call; failures are reported to the model, never raised."""
+    """Report tool errors to the model; a graph pause ends the run instead."""
     name, args, call_id = call["name"], call.get("args", {}), call["id"]
     filepath = args.get("filepath") if isinstance(args, Mapping) else None
     before_digest = (
@@ -466,6 +467,7 @@ def execute_tool_call(
         },
     )
     tool = tools.get(name)
+    pause: BuilderTestPaused | None = None
     if tool is None:
         content, is_error = (
             f"ERROR: tool {name!r} is not available to {agent}",
@@ -474,6 +476,9 @@ def execute_tool_call(
     else:
         try:
             content, is_error = str(tool.invoke(args, config=config)), False
+        except BuilderTestPaused as exc:
+            pause = exc
+            content, is_error = str(exc), True
         except Exception as exc:  # report tool failures to the model
             content, is_error = f"ERROR: {type(exc).__name__}: {exc}", True
     mutated = False
@@ -498,6 +503,8 @@ def execute_tool_call(
             "activity": Activity(detail="💭 Thinking…"),
         },
     )
+    if pause is not None:
+        raise pause
     return ToolMessage(
         content=content,
         tool_call_id=call_id or "",

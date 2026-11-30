@@ -38,6 +38,7 @@ from faberflow.agents.runner import (
     schema_errors,
 )
 from faberflow.audit import Activity, AuditHook, UsageTotals
+from faberflow.harness import BuilderTestPaused
 from faberflow.providers.base import AgentSpec
 from faberflow.providers.schema import strict_schema
 from faberflow.sanitize import file_tool_path
@@ -196,8 +197,12 @@ class _ToolGate:
             },
         )
 
-    def enter(self, name: str = "") -> None:
+    def enter(self, name: str = "", *, serial: bool = False) -> None:
         with self._cond:
+            if serial:
+                # A guard snapshots the whole worktree. A sibling SDK tool
+                # must neither write during the test nor run past its pause.
+                self._cond.wait_for(lambda: self._active == 0 or self._closed)
             if self._closed:
                 raise _GateRefused("this agent run has ended")
             if self._halted_reason:
@@ -290,6 +295,10 @@ class _ToolGate:
         with self._cond:
             self._active -= 1
             self._cond.notify_all()
+
+    def stop_tools(self, reason: str) -> None:
+        with self._cond:
+            self._halted_reason = reason
 
     def close(self) -> None:
         """Refuse new calls and wait for in-flight ones."""
@@ -474,8 +483,23 @@ class CopilotEngine:
         )
 
         tools = {t.name: t for t in spec.tools}
+        loop = asyncio.get_running_loop()
+        paused: asyncio.Future[BuilderTestPaused] = loop.create_future()
+
+        def pause_builder(exc: BuilderTestPaused) -> None:
+            loop.call_soon_threadsafe(paused.set_result, exc)
+
         sdk_tools = [
-            self._sdk_tool(t, tools, config, gate, transcript, audit, spec.name)
+            self._sdk_tool(
+                t,
+                tools,
+                config,
+                gate,
+                transcript,
+                audit,
+                spec.name,
+                pause_builder,
+            )
             for t in spec.tools
         ]
         turn = 0
@@ -564,6 +588,24 @@ class CopilotEngine:
             working_directory=self.runtime.state_dir,
         ) as session:
             session.on(on_event)
+            if "run_tests" in tools and schema is None:
+                request = asyncio.create_task(ask(session, instruction))
+                try:
+                    await asyncio.wait(
+                        (request, paused), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if paused.done():
+                        # SDK sessions own their tool loop: cancelling our
+                        # local wait alone would leave the model running.
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(
+                                session.abort(), timeout=min(wait, 15.0)
+                            )
+                        raise paused.result()
+                    return None, request.result(), run_usage
+                finally:
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
             if schema is None:
                 return None, await ask(session, instruction), run_usage
             wire_schema = strict_schema(schema)
@@ -605,6 +647,7 @@ class CopilotEngine:
         transcript: _Transcript,
         audit: AuditHook,
         agent: str,
+        pause_builder: Callable[[BuilderTestPaused], None],
     ) -> Any:
         from copilot import Tool, ToolInvocation, ToolResult
 
@@ -623,7 +666,7 @@ class CopilotEngine:
                 type="tool_call",
             )
             try:
-                gate.enter(tool.name)
+                gate.enter(tool.name, serial="run_tests" in tools)
             except _GateRefused as exc:
                 return ToolResult(
                     text_result_for_llm=f"ERROR: {exc}",
@@ -635,6 +678,14 @@ class CopilotEngine:
                     tools, tool_call, config, audit, agent
                 )
                 notice = gate.record(tool.name, message, args)
+            except BuilderTestPaused as exc:
+                gate.stop_tools(str(exc))
+                pause_builder(exc)
+                return ToolResult(
+                    text_result_for_llm=str(exc),
+                    result_type="failure",
+                    error=str(exc),
+                )
             finally:
                 gate.leave()
             transcript.add_call(tool_call, message)

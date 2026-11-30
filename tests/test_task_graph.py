@@ -707,16 +707,18 @@ def _restore(root: Path, rel: str) -> None:
 @pytest.mark.parametrize(
     "rel", ["tests/test_add.py", "calc/add.py", "pyproject.toml"]
 )
+@pytest.mark.parametrize("during_build", [True, False])
 def test_test_run_side_effects_block_the_task(
     runtime: Runtime,
     saver: SqliteSaver,
     fake_suite: FakeSuite,
     runner_faults: RunnerFaults,
     rel: str,
+    during_build: bool,
 ) -> None:
     graph = build_graphs(runtime, saver).task
     state, config = _prepare(runtime, "add")
-    fake_suite.run_tests = False
+    fake_suite.run_tests = during_build
     worktree = Path(state.worktree_path)
     runner_faults.mutate_on = {1: _append(rel)}
     _run(graph, state, config)
@@ -724,7 +726,8 @@ def test_test_run_side_effects_block_the_task(
     assert graph.get_state(config).next == (HUMAN_BLOCKER_GATE,)
     paused = _state_of(graph, config)
     assert paused.recovery == TaskRecovery(
-        kind=RecoveryKind.TEST_MUTATION, resume_node="verify_task"
+        kind=RecoveryKind.TEST_MUTATION,
+        resume_node="resume_builder_tests" if during_build else "verify_task",
     )
     assert rel in paused.blocker_reason
     assert "tdd build" not in git(worktree, "log", "--format=%s")
@@ -734,6 +737,77 @@ def test_test_run_side_effects_block_the_task(
     _decide(graph, config, "resume")
     assert _state_of(graph, config).status is TaskStatus.COMPLETED
     assert "written by the test run" not in git(worktree, "log", "-p")
+
+
+def test_builder_infra_pause_survives_replay_and_rechecks_selected_files(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    runner_faults: RunnerFaults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    selected = state.task.test_files.copy()
+    state.task.test_files.append("tests/test_later.py")
+    runner_faults.infra_on = {1, 2}
+    original_builder = fake_suite.builder
+
+    def build(task, contracts, plan, feedback, cfg, audit=None):
+        fake_suite.calls.append(("builder", task.task_id))
+        invoke_tool("run_tests", cfg, files=selected)
+        pytest.fail("builder continued after the guard paused its test run")
+
+    fake_suite.builder = build  # type: ignore[method-assign]
+    original = AuditLog.task
+
+    def crash_after_node(self, task_id, event, **fields):
+        if event == "node_end" and fields.get("node") == "tdd_build":
+            raise OSError("crash before checkpoint")
+        return original(self, task_id, event, **fields)
+
+    monkeypatch.setattr(AuditLog, "task", crash_after_node)
+    with pytest.raises(OSError, match="before checkpoint"):
+        _run(graph, state, config)
+    monkeypatch.setattr(AuditLog, "task", original)
+    runtime.halts.clear(SESSION)
+    _run(graph, None, config)
+    paused = _state_of(graph, config)
+    assert paused.recovery == TaskRecovery(
+        kind=RecoveryKind.INFRA, resume_node="resume_builder_tests"
+    )
+    assert paused.paused_test_files == selected
+    assert runtime.halts.reason(SESSION)
+    assert runner_faults.runs == 1
+
+    _decide(graph, config, "retry")
+    assert runner_faults.runs == 1
+    _decide(graph, config, "resume")
+    paused = _state_of(graph, config)
+    assert paused.status is TaskStatus.BLOCKED and paused.build_retries == 0
+    events = [
+        json.loads(line)
+        for line in (runtime.paths.session_logs(SESSION) / "task_t-add.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [e["targets"] for e in events if e["event"] == "test_run"] == [
+        selected,
+        selected,
+    ]
+    assert _agents(fake_suite) == ["builder"]
+
+    # The environment now works, but the selected task test has not even
+    # been written yet. That is feedback for the builder, not a coding retry.
+    fake_suite.builder = original_builder
+    (Path(state.worktree_path) / "tests/test_later.py").write_text(
+        "def test_later(): assert 1 + 1 == 2\n"
+    )
+    _decide(graph, config, "resume")
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED and final.build_retries == 0
+    assert not final.paused_test_files and not runtime.halts.reason(SESSION)
+    assert "Resumed test run:\nOutcome:" in fake_suite.feedbacks[-1][1]
 
 
 def test_changes_outside_the_owned_files_block_until_reverted(
