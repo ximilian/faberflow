@@ -354,12 +354,10 @@ def build_task_graph(
             return {
                 "summary": r.summary,
                 "outcome": r.outcome.value,
-                "stop_cause": getattr(
-                    r, "stop_cause", AgentStopCause.COMPLETED
-                ).value,
+                "stop_cause": r.stop_cause.value,
                 "execution": (
                     r.execution.model_dump(mode="json")
-                    if getattr(r, "execution", None) is not None
+                    if r.execution is not None
                     else None
                 ),
                 "files_edited": r.files_edited,
@@ -398,30 +396,19 @@ def build_task_graph(
             )
             reason = f"{exc}. The agent made no edits; retry runs it again."
             return {"recovery": recovery, **_blocked(reason)}
-        raw_exec = done.get("execution")
-        raw_cause = done.get("stop_cause")
-        outcome = RunOutcome(done["outcome"])
-        stop_cause = (
-            AgentStopCause(raw_cause)
-            if raw_cause
-            else (
-                AgentStopCause.MAX_ITERATIONS
-                if outcome is RunOutcome.EXHAUSTED
-                else AgentStopCause.COMPLETED
-            )
-        )
-        raw_roadblock = done.get("roadblock")
+        raw_exec = done["execution"]
+        raw_roadblock = done["roadblock"]
         return {
             "agent_runs": state.agent_runs + 1,
             "summary": done["summary"],
-            "last_outcome": outcome,
-            "last_stop_cause": stop_cause,
+            "last_outcome": RunOutcome(done["outcome"]),
+            "last_stop_cause": AgentStopCause(done["stop_cause"]),
             "last_execution": (
                 AgentExecutionSummary.model_validate(raw_exec)
                 if raw_exec
                 else None
             ),
-            "last_files_edited": list(done.get("files_edited") or []),
+            "last_files_edited": done["files_edited"],
             "roadblock": (
                 Roadblock.model_validate(raw_roadblock)
                 if raw_roadblock

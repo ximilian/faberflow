@@ -107,12 +107,6 @@ ENVIRONMENT_RECOVERIES = (
 # Outcomes of a suite that could not run to a per-test verdict: no test id
 # was reported, so no later run can be compared with it.
 UNUSABLE_BASELINE = (TestOutcome.COMPILATION_ERROR, TestOutcome.RUNTIME_ERROR)
-LEGACY_TASK_FIELDS = frozenset({"red_retries", "green_retries", "phase"})
-LEGACY_TASK_ERROR = (
-    "This task was started by an earlier Faberflow that built tasks in "
-    "separate red/green phases, and its saved state cannot be resumed. Abort "
-    "the task (or start the feature again) to rebuild it."
-)
 
 
 def environment_blocked(records: dict[str, TaskRecord]) -> bool:
@@ -322,15 +316,6 @@ def child_record(
         thread_config(task_thread_id(session_id, record.task_id))
     )
     values: dict[str, Any] = snapshot.values or {}
-    if LEGACY_TASK_FIELDS & values.keys():
-        return record.model_copy(
-            update={
-                "status": TaskStatus.BLOCKED,
-                "error": LEGACY_TASK_ERROR,
-                "recovery": None,
-                "updated_at": utcnow(),
-            }
-        )
     if not values:
         return record.model_copy(
             update={
@@ -935,14 +920,6 @@ def build_master_graph(
         )
         try:
             snapshot = task_graph.get_state(config)
-            if snapshot.values and LEGACY_TASK_FIELDS & snapshot.values.keys():
-                return {
-                    "tasks": {
-                        task_id: child_record(
-                            task_graph, dispatch.session_id, record
-                        )
-                    }
-                }
             if snapshot.values and snapshot.next == (HUMAN_BLOCKER_GATE,):
                 return {
                     "tasks": {

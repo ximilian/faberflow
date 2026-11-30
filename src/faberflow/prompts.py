@@ -17,21 +17,6 @@ PROMPT_NAMES = (
 )
 
 
-# Prompts of agents that no longer exist (the red/green pipeline, and the
-# failure reviewer and test repairer before it). Faberflow rewrites its own
-# prompt files on install, so leftovers are removed rather than left to look
-# live.
-RETIRED_PROMPTS = (
-    "phase_red",
-    "phase_green",
-    "syntax_recovery",
-    "phase_refactor",
-    "amendment_review",
-    "failure_review",
-    "test_repair",
-)
-
-
 def packaged_template(relative: str) -> str:
     return (resources.files("faberflow") / "templates" / relative).read_text(
         encoding="utf-8"

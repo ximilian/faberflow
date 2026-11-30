@@ -480,10 +480,6 @@ def test_install_only_touches_the_installed_faberflow(
     stale_prompt = project.prompts_dir / "builder.md"
     stale_prompt.parent.mkdir(parents=True, exist_ok=True)
     stale_prompt.write_text("stale prompt\n")
-    retired = project.prompts_dir / "phase_green.md"
-    retired.write_text("prompt of a retired agent\n")
-    older = project.prompts_dir / "test_repair.md"
-    older.write_text("prompt of an agent retired earlier\n")
     client = FakeWorkshop(project.root, status="Ready")
     messages: list[str] = []
     install_into_sandbox(
@@ -499,13 +495,6 @@ def test_install_only_touches_the_installed_faberflow(
     )
     assert any("refreshed prompt templates: builder.md" in m for m in messages)
     assert "write_whole_file" in stale_prompt.read_text()
-    assert any(
-        "removed prompt templates of retired agents: phase_green.md, "
-        "test_repair.md" in m
-        for m in messages
-    )
-    assert not retired.exists() and not older.exists()
-    # Prompts of live agents are never touched by the clean-up.
     assert (project.prompts_dir / "task_review.md").is_file()
 
 
@@ -1076,7 +1065,7 @@ def test_blocked_choice_title_is_single_line() -> None:
     )
 
 
-def test_sessions_from_an_earlier_version_get_a_reset_hint(
+def test_invalid_state_reports_the_validation_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from faberflow.state import TDDTaskState
@@ -1097,4 +1086,4 @@ def test_sessions_from_an_earlier_version_get_a_reset_hint(
                 "recovery_budget": {},
             }
         )
-    assert "faberflow reset -s" in capsys.readouterr().out
+    assert "recovery_budget" in capsys.readouterr().out

@@ -57,73 +57,15 @@ def test_thread_ids_roundtrip() -> None:
         "recovery:\n  test_defects: diagnose_only\n",
         "recovery:\n  max_review_calls: 3\n",
         "llm:\n  agents:\n    failure_review: {model: m}\n",
+        "llm:\n  agents:\n    phase_green: {model: m}\n",
+        "limits:\n  max_red_retries: 3\n",
+        "recovery:\n  amendment_approval: human\n",
     ],
 )
 def test_retired_config_keys_are_rejected(tmp_path: Path, body: str) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("version: 1\n" + body)
     with pytest.raises(ConfigError):
-        parse_config(path)
-
-
-LEGACY_CONFIG = """\
-version: 1
-llm:
-  agents:
-    phase_red: {model: m-red}
-    phase_green: {model: m-green}
-    syntax_recovery: {model: m-small}
-    phase_refactor: {model: m-small}
-    amendment_review: {model: m-review}
-limits:
-  max_red_retries: 3
-  max_green_retries: 5
-  max_syntax_retries: 3
-  max_reconcile_retries: 4
-recovery:
-  amendment_approval: human
-  max_amendment_reviews: 3
-  review_max_turns: 5
-"""
-
-
-def test_a_config_for_the_red_green_pipeline_is_migrated_with_warnings(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "config.yaml"
-    path.write_text(LEGACY_CONFIG)
-    with pytest.warns(FutureWarning) as caught:
-        config = parse_config(path)
-
-    # The green turn's model becomes the builder's; the red turn's is ignored.
-    assert config.llm.for_agent(AgentName.BUILDER).model == "m-green"
-    assert config.llm.for_agent(AgentName.TASK_REVIEW).model == "m-review"
-    assert set(config.llm.agents) == {AgentName.BUILDER, AgentName.TASK_REVIEW}
-    # Limits that still exist keep their values; the rest fall back to defaults.
-    assert config.limits.max_reconcile_retries == 4
-    assert config.limits.max_build_retries == 3
-    assert config.recovery.review_max_turns == 5
-    assert config.recovery.max_reviews == 2
-    text = "\n".join(str(w.message) for w in caught)
-    for note in (
-        "llm.agents.phase_green is now llm.agents.builder",
-        "llm.agents.phase_red ignored: builder is set",
-        "llm.agents.syntax_recovery removed",
-        "llm.agents.phase_refactor removed",
-        "llm.agents.amendment_review is now llm.agents.task_review",
-        "limits.max_red_retries removed",
-        "recovery.max_amendment_reviews removed",
-    ):
-        assert note in text
-
-
-def test_a_current_config_raises_no_migration_warning(tmp_path: Path) -> None:
-    import warnings
-
-    path = tmp_path / "config.yaml"
-    path.write_text(dump_config(default_config("python", "demo")))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
         parse_config(path)
 
 
@@ -134,20 +76,6 @@ def test_the_builder_limits_are_larger_than_the_single_purpose_ones() -> None:
     assert (
         limits.max_build_iterations > FaberflowConfig().llm.max_tool_iterations
     )
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "limits:\n  max_red_retries: 3\n",
-        "recovery:\n  amendment_approval: human\n",
-    ],
-)
-def test_retired_keys_are_not_fields_any_more(body: str) -> None:
-    import yaml
-
-    with pytest.raises(ValueError):
-        FaberflowConfig.model_validate(yaml.safe_load(body))
 
 
 def test_branch_names() -> None:

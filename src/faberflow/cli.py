@@ -97,6 +97,8 @@ class _OfflineSuite:
 
 
 def _expected_errors() -> tuple[type[Exception], ...]:
+    from pydantic import ValidationError
+
     from faberflow.config import ConfigError
     from faberflow.drivers.go_driver import GoToolchainError
     from faberflow.drivers.kotlin_helper import KotlinToolchainError
@@ -110,6 +112,7 @@ def _expected_errors() -> tuple[type[Exception], ...]:
     from faberflow.worktree import WorktreeSafetyError
 
     return (
+        ValidationError,
         ConfigError,
         SessionError,
         WorkshopError,
@@ -130,20 +133,6 @@ def _cli_errors() -> Iterator[None]:
     try:
         yield
     except Exception as exc:
-        # Resolved only on failure so the success path imports nothing extra.
-        from pydantic import ValidationError
-
-        if isinstance(exc, ValidationError) and any(
-            e["type"] == "extra_forbidden" for e in exc.errors()
-        ):
-            # Checkpoints are not migrated: state written by an earlier
-            # Faberflow holds fields this version no longer has.
-            console.print(
-                "[bold red]error:[/] this session was created by an earlier "
-                "Faberflow version and cannot be resumed; erase it with "
-                "`faberflow reset -s <session>` and run it again"
-            )
-            raise typer.Exit(1) from None
         if not isinstance(exc, _expected_errors()):
             raise
         console.print(f"[bold red]error:[/] {exc}")
@@ -944,7 +933,7 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
             thread_config(task_thread_id(state.session_id, task_id))
         )
         node, retries = "-", "-"
-        if snapshot.values and "build_retries" in snapshot.values:
+        if snapshot.values:
             child = TDDTaskState.model_validate(snapshot.values)
             node = snapshot.next[0] if snapshot.next else "done"
             retries = f"{child.build_retries}/{child.reviews_used}"

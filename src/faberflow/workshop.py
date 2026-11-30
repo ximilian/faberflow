@@ -19,7 +19,7 @@ from faberflow import COMMIT_METADATA_FILE, __version__, format_version
 from faberflow.config import FaberflowConfig
 from faberflow.git import describe_revision
 from faberflow.paths import ProjectPaths
-from faberflow.scaffold import refresh_prompts, retire_prompts
+from faberflow.scaffold import refresh_prompts
 
 Reporter = Callable[[str], None]
 WheelBuilder = Callable[[Path, Path], Path]
@@ -279,9 +279,6 @@ def install_faberflow(
     if refreshed := refresh_prompts(paths):
         names = ", ".join(p.name for p in refreshed)
         report(f"refreshed prompt templates: {names}")
-    if retired := retire_prompts(paths):
-        names = ", ".join(p.name for p in retired)
-        report(f"removed prompt templates of retired agents: {names}")
 
 
 def bootstrap(

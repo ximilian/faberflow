@@ -1653,39 +1653,3 @@ def test_a_baseline_with_one_broken_test_module_is_still_comparable(
     assert state.setup_baseline.outcome is TestOutcome.COMPILATION_ERROR
     assert state.setup_baseline.failing == ["tests/test_old.py"]
     assert [c for c in fake_suite.calls if c[0] == "builder"] != []
-
-
-def test_a_task_thread_from_the_red_green_pipeline_is_refused(
-    runtime: Runtime,
-    saver: SqliteSaver,
-    fake_suite: FakeSuite,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from types import SimpleNamespace
-
-    from faberflow.graph.master_graph import LEGACY_TASK_ERROR
-
-    graphs = build_graphs(runtime, saver)
-    fake_suite.ops = ("add",)
-    original = graphs.task.get_state
-
-    def legacy(config, *args, **kwargs):
-        if config["configurable"]["thread_id"].endswith(":t-add"):
-            return SimpleNamespace(
-                values={"red_retries": 1, "phase": "green"},
-                next=("verify_green",),
-                tasks=(),
-            )
-        return original(config, *args, **kwargs)
-
-    monkeypatch.setattr(graphs.task, "get_state", legacy)
-    start_master(graphs, SESSION, "objective")
-    _approve_plan(graphs)
-
-    record = _state(graphs).tasks["t-add"]
-    assert record.status is TaskStatus.BLOCKED
-    assert record.error == LEGACY_TASK_ERROR
-    assert "separate red/green phases" in record.error
-    assert record.recovery is None
-    # Nothing ran on the old thread's behalf.
-    assert [c for c in fake_suite.calls if c[0] == "builder"] == []

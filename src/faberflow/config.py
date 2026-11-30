@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -324,65 +323,11 @@ def load_config(paths: ProjectPaths) -> FaberflowConfig:
     return parse_config(path)
 
 
-# Keys of the retired red/green pipeline. Strict validation would reject them,
-# so a config written for it is migrated (with a warning) instead of breaking.
-# TODO: remove one release after the single-builder pipeline ships.
-_LEGACY_AGENTS = {
-    "phase_green": "builder",
-    "phase_red": "builder",
-    "amendment_review": "task_review",
-}
-_DROPPED_AGENTS = ("syntax_recovery", "phase_refactor")
-_DROPPED_LIMITS = ("max_red_retries", "max_green_retries", "max_syntax_retries")
-_DROPPED_RECOVERY = ("max_amendment_reviews", "amendment_approval")
-
-
-def migrate_legacy_config(
-    raw: dict[str, Any],
-) -> tuple[dict[str, Any], list[str]]:
-    """Map retired config keys to their single-builder equivalents."""
-    notes: list[str] = []
-    llm = raw.get("llm")
-    agents = llm.get("agents") if isinstance(llm, dict) else None
-    if isinstance(agents, dict):
-        for old, new in _LEGACY_AGENTS.items():
-            if old not in agents:
-                continue
-            override = agents.pop(old)
-            if new in agents:
-                notes.append(f"llm.agents.{old} ignored: {new} is set")
-            else:
-                agents[new] = override
-                notes.append(f"llm.agents.{old} is now llm.agents.{new}")
-        for old in _DROPPED_AGENTS:
-            if old in agents:
-                del agents[old]
-                notes.append(f"llm.agents.{old} removed: the builder does it")
-    for section, names in (
-        ("limits", _DROPPED_LIMITS),
-        ("recovery", _DROPPED_RECOVERY),
-    ):
-        values = raw.get(section)
-        if not isinstance(values, dict):
-            continue
-        for name in names:
-            if name in values:
-                del values[name]
-                notes.append(f"{section}.{name} removed: no longer used")
-        if not values:
-            del raw[section]
-    return raw, notes
-
-
 def parse_config(path: Path) -> FaberflowConfig:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in {path}: {exc}") from exc
-    if isinstance(raw, dict):
-        raw, notes = migrate_legacy_config(raw)
-        for note in notes:
-            warnings.warn(f"{path}: {note}", FutureWarning, stacklevel=2)
     try:
         return FaberflowConfig.model_validate(raw)
     except ValidationError as exc:

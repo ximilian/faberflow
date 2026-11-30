@@ -60,9 +60,3 @@ Malformed test commands, unsupported provider parameters and credentials listed 
 `language.pass_env` are rejected when the config loads.
 
 `uv run` creates `.venv/` in every worktree. `faberflow init` adds `.venv/` to `.gitignore`.
-
-A config written for the earlier red/green pipeline still loads: `phase_green` (else `phase_red`) is
-read as `builder`, `amendment_review` as `task_review`, and the retired agents and limits
-(`syntax_recovery`, `phase_refactor`, `max_red_retries`, `max_green_retries`, `max_syntax_retries`,
-`amendment_approval`, `max_amendment_reviews`) are dropped, each with a warning. Edit the file to
-silence it; the compatibility will be removed in a later release.
