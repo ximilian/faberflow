@@ -978,7 +978,9 @@ class PythonDriver(LanguageDriver):
             cwd,
         )
 
-    def test_targets(self, files: list[str]) -> list[str]:
+    def test_targets(
+        self, files: list[str], root: Path | None = None
+    ) -> list[str]:
         return sorted({f for f in files if f.endswith(".py")})
 
     def test_repair_violations(
@@ -1050,7 +1052,11 @@ class PythonDriver(LanguageDriver):
         return units
 
     def case_control(
-        self, filepath: str, name: str, case_id: str
+        self,
+        filepath: str,
+        name: str,
+        case_id: str,
+        root: Path | None = None,
     ) -> tuple[list[str], str]:
         node_id = f"{filepath}::{name.replace('.', '::')}"
         return [node_id], node_id

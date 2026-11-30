@@ -105,6 +105,10 @@ class LanguageDriver(ABC):
     # Files `case_marker_setup` may write on the session setup branch.
     case_marker_files: tuple[str, ...] = ()
     marker_files: tuple[str, ...]
+    # Sandbox packages the toolchain needs beyond the SDKs, and how long a
+    # full test run may take on a fresh project.
+    default_apt_packages: tuple[str, ...] = ()
+    default_test_timeout: int = 600
 
     def __init__(self, formatter: list[str] | None = None) -> None:
         self.formatter_override = formatter
@@ -172,7 +176,10 @@ class LanguageDriver(ABC):
     ) -> str: ...
 
     @abstractmethod
-    def test_targets(self, files: list[str]) -> list[str]: ...
+    def test_targets(
+        self, files: list[str], root: Path | None = None
+    ) -> list[str]:
+        """Runner targets for `files`; `root` is the worktree they live in."""
 
     # --------------------------------------------------- interface contracts
 
@@ -238,7 +245,11 @@ class LanguageDriver(ABC):
 
     @abstractmethod
     def case_control(
-        self, filepath: str, name: str, case_id: str
+        self,
+        filepath: str,
+        name: str,
+        case_id: str,
+        root: Path | None = None,
     ) -> tuple[list[str], str]:
         """Runner targets and the exact failure id needed as evidence."""
 

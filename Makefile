@@ -13,8 +13,8 @@ install: ## Sync dependencies (including dev group)
 test: ## Run the full test suite
 	$(RUN) python -m pytest
 
-test-fast: ## Run tests excluding those requiring the Go toolchain
-	$(RUN) python -m pytest -m "not go"
+test-fast: ## Run tests excluding those requiring the Go or Kotlin toolchains
+	$(RUN) python -m pytest -m "not go and not kotlin"
 
 cov: ## Run tests with branch coverage report
 	$(RUN) python -m pytest --cov --cov-report=term-missing

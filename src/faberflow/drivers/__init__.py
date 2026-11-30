@@ -12,9 +12,11 @@ from faberflow.drivers.base import (
     Unit,
 )
 from faberflow.drivers.go_driver import GoDriver
+from faberflow.drivers.kotlin_driver import KotlinDriver
 from faberflow.drivers.python_driver import PythonDriver
 from faberflow.drivers.test_profiles import (
     GoTestProfile,
+    KotlinTestProfile,
     PythonTestProfile,
     TestProfile,
 )
@@ -22,6 +24,7 @@ from faberflow.drivers.test_profiles import (
 _DRIVERS: dict[str, type[LanguageDriver]] = {
     "python": PythonDriver,
     "go": GoDriver,
+    "kotlin": KotlinDriver,
 }
 LANGUAGES: tuple[str, ...] = tuple(_DRIVERS)
 DEFAULT_LANGUAGE = "python"
@@ -58,6 +61,8 @@ __all__ = [
     "FormatterError",
     "GoDriver",
     "GoTestProfile",
+    "KotlinDriver",
+    "KotlinTestProfile",
     "LanguageDriver",
     "PythonDriver",
     "PythonTestProfile",

@@ -44,7 +44,10 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
-markers = ["go: requires the Go toolchain"]
+markers = [
+    "go: requires the Go toolchain",
+    "kotlin: requires a JDK and the Kotlin parser helper libraries",
+]
 
 [tool.coverage.run]
 source = ["faberflow"]

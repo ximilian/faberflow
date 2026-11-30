@@ -11,13 +11,15 @@ See [README.md](README.md) for workflow, architecture and design decisions.
 - LLM providers (OpenAI, OpenRouter, Copilot) live one class each in `src/faberflow/providers/`; the
   Copilot SDK is an optional extra (`copilot`) and is imported lazily.
 - Go driver uses a bundled `go/ast` helper in `src/faberflow/drivers/goast/`.
+- Kotlin driver uses a bundled Java helper (`src/faberflow/drivers/ktast/KtAst.java`) on the Kotlin
+  compiler's PSI parser; `kotlin_helper.py` fetches the pinned jars and builds it on first use.
 
 ## Commands
 
 ```bash
 make install       # uv sync
 make test          # full suite
-make test-fast     # skip tests marked `go` (no Go toolchain needed)
+make test-fast     # skip tests marked `go`/`kotlin` (no Go toolchain or JDK needed)
 make cov           # tests with branch coverage
 make lint          # ruff check src tests
 make typecheck     # pyright (standard) on src
@@ -54,7 +56,8 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Tests use `tests/test_<area>.py`; reuse deterministic fake agents and temporary git repositories,
   not live providers or credentials. Add regression coverage for changed behavior, especially
   replay, interruption, permission checks and failure recovery.
-- Tests needing Go must be marked `@pytest.mark.go` (`--strict-markers` is on).
+- Tests needing Go must be marked `@pytest.mark.go`, tests needing the Kotlin helper `@pytest.mark.kotlin`
+  (`--strict-markers` is on).
 - `tests/conftest.py` autouse-sets `FABERFLOW_ALLOW_SHARED_STATE=1`; clear it explicitly when testing the mount guard.
 - Subprocess calls use argv lists, never `shell=True`.
 - Conventional Commits with optional scope: `feat(cli): ...`, `test(graph): ...`, `docs: ...`.

@@ -683,7 +683,9 @@ class GoDriver(LanguageDriver):
     ) -> str:
         return run_formatter(self.formatter_override or ["gofmt"], source, cwd)
 
-    def test_targets(self, files: list[str]) -> list[str]:
+    def test_targets(
+        self, files: list[str], root: Path | None = None
+    ) -> list[str]:
         targets = set()
         for f in files:
             if f.endswith(".go"):
@@ -743,7 +745,11 @@ class GoDriver(LanguageDriver):
         return units
 
     def case_control(
-        self, filepath: str, name: str, case_id: str
+        self,
+        filepath: str,
+        name: str,
+        case_id: str,
+        root: Path | None = None,
     ) -> tuple[list[str], str]:
         return [
             *self.test_targets([filepath]),

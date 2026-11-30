@@ -130,7 +130,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `audit.py` | JSONL debug trail (`faberflow help logs`) and normalized LLM usage/cost aggregation (`UsageTotals`) |
 | `progress.py` | Live terminal activity display for active master nodes, parallel task threads, agent tools and running LLM usage |
 | `roadmap.py` | Milestone roadmap schema (ordered features, explicit `depends_on`), validation and per-feature status |
-| `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt) |
+| `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt), Kotlin/Android (bundled Kotlin PSI helper + ktfmt, Gradle/JUnit; local unit tests only, no emulators; `faberflow help android`) |
 | `harness.py` | Test execution, failure classification, PhaseRed two-pass protocol, guarded runs that detect repository changes |
 | `traceback_filter.py` | Language-aware traceback extraction capped at 1,500 tokens |
 | `merge.py` | Conservative three-way structural merge on top-level declarations |
@@ -163,7 +163,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   has one, the exact `expected` literal). Coverage is checked deterministically and the human
   approves the plan and its cases together. Every test is tagged with its case (Python:
   `@pytest.mark.case("T1-…")`, registered in a root `conftest.py` on the setup branch; Go: a
-  `t.Run("T1-…", …)` subtest or a `name: "T1-…"` table entry), and Red is rejected while a planned
+  `t.Run("T1-…", …)` subtest or a `name: "T1-…"` table entry; Kotlin: a JUnit `@Tag("T1-…")` or a backticked test name starting with the id), and Red is rejected while a planned
   case has no tagged test or a tag names an unplanned case. Unchanged tests from the task's
   starting commit are preserved; their tags neither count toward nor invalidate new coverage.
 - **Tests change only as reviewed amendments.** During Green, ordinary write tools still refuse the
@@ -185,6 +185,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   checked statically (syntax, undefined names, exports); imports are never executed. Go is compiled
   (`go build -overlay`, without touching the repository); a missing toolchain or `go.mod`, or a
   build failure outside the contracts, stops planning with a resumable error instead of passing.
+  Kotlin stubs are parsed (every body must be `TODO()`) but not compiled before approval.
   `symbols` may be empty for a module that only re-exports. Invalid contracts go back to the
   architect before approval; per-language rules for the architect live in
   `templates/contracts/<language>.md`.
@@ -283,4 +284,4 @@ make check                   # ruff lint + pyright + format check + full test su
 make cov                     # tests with branch coverage
 ```
 
-Go driver tests are skipped without a Go toolchain.
+Go driver tests are skipped without a Go toolchain; Kotlin driver tests are skipped without a JDK.
