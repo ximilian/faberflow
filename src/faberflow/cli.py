@@ -1275,7 +1275,7 @@ def reset_worktree(
         bool, typer.Option("--yes", "-y", help="Skip confirmation.")
     ] = False,
 ) -> None:
-    """\\[sandbox] Wipe a task's worktree, branch and thread to restart it."""
+    """\\[sandbox] Discard a task's work and builder notes to restart it."""
     import questionary
 
     from faberflow.session import reset_task_worktree, run_command_for
@@ -1287,7 +1287,7 @@ def reset_worktree(
         if (
             not yes
             and not questionary.confirm(
-                f"Discard all work of task {task_id!r} "
+                f"Discard all work and builder notes of task {task_id!r} "
                 f"in session {session_id!r}?",
                 default=False,
             ).ask()

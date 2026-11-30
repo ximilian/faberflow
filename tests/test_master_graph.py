@@ -24,6 +24,7 @@ from faberflow.graph import (
 from faberflow.graph.runtime import MAX_PLAN_ATTEMPTS
 from faberflow.paths import ProjectPaths
 from faberflow.persistence import list_thread_ids, open_checkpointer
+from faberflow.scratchpad import DECISIONS, Scratchpad
 from faberflow.session import (
     SessionError,
     apply_gate_decision,
@@ -43,6 +44,7 @@ from faberflow.state import (
     MasterState,
     ModuleContract,
     RecoveryKind,
+    Roadblock,
     RunOutcome,
     SymbolStub,
     TaskStatus,
@@ -481,6 +483,12 @@ def test_reset_worktree_redispatches_task(
     _approve_plan(graphs)
     worktree = runtime.paths.task_worktree(SESSION, "t-mul")
     (worktree / "junk.txt").write_text("half-mutated")
+    notes = Scratchpad(runtime.paths.task_scratchpad(SESSION, "t-mul"))
+    notes.update(DECISIONS, "Reuse the discarded implementation")
+    notes.record_roadblock(Roadblock(kind="plan", details="Discarded blocker"))
+    sibling = runtime.paths.task_scratchpad(SESSION, "t-add")
+    sibling_notes = sibling.read_bytes()
+    prior_events = _events(runtime, "task_t-mul.jsonl")
 
     with pytest.raises(SessionError, match="not part"):
         reset_task_worktree(runtime, graphs, saver, SESSION, "nope")
@@ -488,6 +496,9 @@ def test_reset_worktree_redispatches_task(
         reset_task_worktree(runtime, graphs, saver, SESSION, "t-add")
     reset_task_worktree(runtime, graphs, saver, SESSION, "t-mul")
     assert not worktree.exists()
+    assert not notes.path.exists() and not notes.roadblock_file.exists()
+    assert sibling.read_bytes() == sibling_notes
+    assert _events(runtime, "task_t-mul.jsonl") == prior_events
     (reset,) = _of(_events(runtime), "task_reset")
     assert reset["task_id"] == "t-mul" and reset["dirty"] is True
     assert "sent back to the builder 2 times" in reset["error"]
@@ -502,6 +513,8 @@ def test_reset_worktree_redispatches_task(
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_INTEGRATION,)
     assert not (worktree / "junk.txt").exists()
+    assert notes.path.is_file() and notes.sections()[DECISIONS] == ""
+    assert "Discarded blocker" not in notes.render()
 
 
 def test_reset_refused_outside_execution(

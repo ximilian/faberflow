@@ -30,7 +30,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `--diagrams-only` | off | Render only the Mermaid diagrams |
 | `gc` (sandbox) | `-y, --yes` | off | Skip the confirmation prompt |
 | | `--discard-dirty` | off | Also remove orphaned worktrees with uncommitted or unknown changes |
-| `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch and thread are wiped |
+| `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch, thread, scratchpad and pending roadblock are discarded |
 | | `-s, --session <id>` | last session | Session the task belongs to |
 | | `-y, --yes` | off | Skip the confirmation prompt |
 | `reset` (sandbox) | `-s, --session <id>` | all sessions | Erase only `<id>` (its worktrees, branches, checkpoints, operation journal entries, logs and matching session pointer) instead of all sessions |

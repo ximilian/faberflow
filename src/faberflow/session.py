@@ -421,7 +421,7 @@ def reset_task_worktree(
     session_id: str,
     task_id: str,
 ) -> None:
-    """Wipe a task's worktree, branch and child thread so it re-dispatches."""
+    """Discard the task's work and builder notes so it re-dispatches fresh."""
     snapshot = master_snapshot(graphs, session_id)
     if not snapshot.values:
         raise SessionError(f"session {session_id!r} not found")
@@ -456,6 +456,11 @@ def reset_task_worktree(
             session_id, task_id, rt.config.git.branch_prefix
         ),
     )
+    # A missing child thread makes the task eligible for redispatch. Clear
+    # its active notes first so a restart cannot reuse discarded progress.
+    notes = Scratchpad(rt.paths.task_scratchpad(session_id, task_id))
+    notes.clear_roadblock()
+    notes.path.unlink(missing_ok=True)
     saver.delete_thread(task_thread_id(session_id, task_id))
     rt.halts.clear(session_id, task_id)
 
