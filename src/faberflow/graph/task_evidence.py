@@ -1,15 +1,14 @@
 """Evidence the reviewer reads about a finished task.
 
 The builder writes tests and code in one run, so nothing forces its tests to
-fail first. The stub control restores that guarantee after the fact: the
-final tests are run against the task's original stubs, and a case that does
-not fail there passes without the implementation. It is evidence for the
-reviewer, not a gate, because a plan may legitimately describe behaviour that
-already exists.
+fail first. The stub control runs the final tests against the task's original
+stubs and reports which tagged executions passed or failed. This informs the
+reviewer: a plan may legitimately describe behaviour that already exists.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,11 +18,10 @@ from faberflow.graph.runtime import Runtime
 from faberflow.harness import (
     GuardedResult,
     TestExecutor,
-    failed_test_ids,
     run_guarded,
 )
 from faberflow.paths import repair_branch, resolve_in_root
-from faberflow.state import TDDTaskState, TestOutcome
+from faberflow.state import TDDTaskState
 from faberflow.test_cases import expectation_notes, tagged_tests
 from faberflow.tools import _atomic_write
 
@@ -43,6 +41,14 @@ def test_sources(state: TDDTaskState) -> dict[str, str]:
 
 def control_worktree_path(rt: Runtime, state: TDDTaskState) -> Path:
     return rt.paths.repair_worktree(state.session_id, state.task.task_id)
+
+
+def baseline_test_sources(state: TDDTaskState) -> dict[str, str]:
+    return {
+        rel: git.file_at(Path(state.worktree_path), state.start_commit, rel)
+        or ""
+        for rel in state.task.test_files
+    }
 
 
 def _control_branch(rt: Runtime, state: TDDTaskState) -> str:
@@ -83,7 +89,7 @@ def run_stub_control(
     runner: TestExecutor,
     audit: AuditHook | None = None,
 ) -> StubControl:
-    """Run the final tests against the original stubs, case by case."""
+    """Run the final tests once and attribute named results to planned cases."""
     try:
         control = prepare_control_worktree(rt, state)
         guarded = run_guarded(
@@ -91,40 +97,46 @@ def run_stub_control(
             control,
             rt.driver.test_targets(state.task.test_files, control),
             audit,
+            observe_tests=rt.driver.test_profile,
         )
     finally:
         cleanup_control_worktree(rt, state)
     result = guarded.result
     if guarded.pause() is not None:
         return StubControl(guarded, "")
-    if result.outcome is TestOutcome.PASSED:
-        failing: frozenset[str] = frozenset()
-    else:
-        failing = failed_test_ids(result, rt.driver.test_profile)
     lines = [f"Run against the original stubs: `{result.outcome.value}`."]
     plan = state.test_plan
     if plan is None:
         return StubControl(guarded, "\n".join(lines))
-    tests = tagged_tests(rt.driver, test_sources(state))
+    tests = tagged_tests(
+        rt.driver, test_sources(state), baseline_test_sources(state)
+    )
+    # A runner may name only the function, even when different parameter
+    # rows have different case tags. Do not assign one row's failure to all.
+    ids = Counter(
+        rt.driver.case_test_id(rel, name, case_id)
+        for case_id, units in tests.items()
+        for rel, name, _unit in units
+    )
     for case in plan.cases:
         found = tests.get(case.case_id, [])
         if not found:
             lines.append(f"- {case.case_id}: no tagged test")
             continue
         for rel, name, _unit in found:
-            _targets, test_id = rt.driver.case_control(
-                rel, name, case.case_id, control
-            )
-            if test_id in failing:
+            test_id = rt.driver.case_test_id(rel, name, case.case_id)
+            passed = test_id in guarded.observed.passed
+            failed = test_id in guarded.observed.failed
+            if ids[test_id] > 1:
+                verdict = "not observed separately (shared runner ID)"
+            elif passed and failed:
+                verdict = "had both passing and failing executions on the stubs"
+            elif failed:
                 verdict = "failed on the stubs"
-            elif result.outcome is TestOutcome.PASSED or failing:
-                verdict = (
-                    "PASSED on the stubs (checks nothing without the code)"
-                )
+            elif passed:
+                verdict = "PASSED on the stubs (observed execution)"
             else:
-                verdict = (
-                    f"no per-test result (run ended `{result.outcome.value}`)"
-                )
+                verdict = "not observed (no named pass or failure)"
             lines.append(f"- {case.case_id}: {rel}::{name} {verdict}")
     return StubControl(guarded, "\n".join(lines))
 
@@ -168,7 +180,9 @@ def review_brief(rt: Runtime, state: TDDTaskState) -> str:
     if state.control_evidence:
         sections.append("### Stub control\n" + state.control_evidence)
     if state.test_plan is not None:
-        notes = expectation_notes(rt.driver, sources, state.test_plan)
+        notes = expectation_notes(
+            rt.driver, sources, state.test_plan, baseline_test_sources(state)
+        )
         if notes:
             sections.append("### Planned expected values\n" + "\n".join(notes))
     quality: list[str] = []

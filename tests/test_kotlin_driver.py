@@ -248,25 +248,17 @@ def test_expected_literal_needs_a_single_direct_assertion(
     )
 
 
-def test_case_control_targets_one_test(
-    kt: KotlinDriver, tmp_path: Path
-) -> None:
-    assert kt.case_control(
-        "core/src/test/kotlin/CounterTest.kt", "CounterTest.adds", "T1-x"
-    ) == ([":core:test", "--tests", "*CounterTest.adds"], "CounterTest > adds")
-    (tmp_path / "core").mkdir()
-    (tmp_path / "core/build.gradle").write_text(
-        "apply plugin: 'com.android.library'"
+def test_case_test_id_matches_gradle_output(kt: KotlinDriver) -> None:
+    assert (
+        kt.case_test_id(
+            "core/src/test/kotlin/CounterTest.kt", "CounterTest.adds", "T1-x"
+        )
+        == "CounterTest > adds"
     )
-    targets, test_id = kt.case_control(
-        "core/src/test/kotlin/A.kt", "A.Inner.t", "T1-x", tmp_path
+    assert (
+        kt.case_test_id("core/src/test/kotlin/A.kt", "A.Inner.t", "T1-x")
+        == "A$Inner > t"
     )
-    assert targets == [
-        ":core:testDebugUnitTest",
-        "--tests",
-        "*A$Inner.t",
-    ]
-    assert test_id == "A$Inner > t"
 
 
 def test_structural_merge_of_disjoint_additions(kt: KotlinDriver) -> None:

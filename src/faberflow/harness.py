@@ -12,6 +12,7 @@ from typing import Protocol
 from faberflow import git
 from faberflow.audit import Activity, AuditHook
 from faberflow.drivers.test_profiles import TestProfile
+from faberflow.drivers.test_profiles.base import ObservedTests
 from faberflow.execution import (
     DEFAULT_MAX_OUTPUT_BYTES,
     child_env,
@@ -173,6 +174,7 @@ class BuilderTestPaused(RuntimeError):
 class GuardedResult:
     result: TestResult
     changes: git.TreeChanges
+    observed: ObservedTests = field(default_factory=ObservedTests)
 
     def pause(self) -> tuple[RecoveryKind, str] | None:
         """Why this run cannot judge the code, if it cannot."""
@@ -209,6 +211,8 @@ def run_guarded(
     cwd: Path,
     targets: list[str],
     audit: AuditHook | None = None,
+    *,
+    observe_tests: TestProfile | None = None,
 ) -> GuardedResult:
     """Run tests and report the persistent repository changes they made."""
     guarded = _run_guarded(executor, cwd, targets)
@@ -228,6 +232,13 @@ def run_guarded(
                 "tree_changes": guarded.changes.describe(),
                 "activity": Activity(detail=f"🧪 Tests: {result.outcome}"),
             },
+        )
+    if observe_tests is not None:
+        guarded = replace(
+            guarded,
+            observed=observe_tests.observed_tests(
+                result.raw_output or result.output
+            ),
         )
     if result.raw_output:
         result = result.model_copy(update={"raw_output": ""})

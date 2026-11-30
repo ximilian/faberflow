@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 
 from faberflow.state import TestOutcome
+
+
+@dataclass
+class ObservedTests:
+    """Explicit runner verdicts; parameterized tests may occur in both sets."""
+
+    passed: set[str] = field(default_factory=set)
+    failed: set[str] = field(default_factory=set)
 
 
 class TestProfile(ABC):
@@ -16,6 +25,10 @@ class TestProfile(ABC):
 
     @abstractmethod
     def classify(self, exit_code: int, output: str) -> TestOutcome: ...
+
+    @abstractmethod
+    def observed_tests(self, output: str) -> ObservedTests:
+        """Named executions only, using the driver's IDs for tagged tests."""
 
     @abstractmethod
     def failed_test_ids(self, output: str) -> frozenset[str]:

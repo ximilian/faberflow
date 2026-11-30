@@ -711,17 +711,13 @@ class GoDriver(LanguageDriver):
             )
         return units
 
-    def case_control(
+    def case_test_id(
         self,
         filepath: str,
         name: str,
         case_id: str,
-        root: Path | None = None,
-    ) -> tuple[list[str], str]:
-        return [
-            *self.test_targets([filepath]),
-            f"-run=^{re.escape(name)}$/^{re.escape(case_id)}$",
-        ], f"{name}/{case_id}"
+    ) -> str:
+        return f"{name}/{case_id}"
 
     def asserts_expected(self, unit: TestUnit, expected: str) -> bool:
         return bool(unit.expected_literal and unit.expected_literal == expected)

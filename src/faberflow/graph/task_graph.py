@@ -34,6 +34,7 @@ from faberflow.contracts import interface_violations
 from faberflow.drivers import ASTParseError
 from faberflow.graph.runtime import Runtime, agent_audit_hook, logged_task_node
 from faberflow.graph.task_evidence import (
+    baseline_test_sources,
     review_brief,
     run_stub_control,
     test_sources,
@@ -300,15 +301,7 @@ def build_task_graph(
                 rt.driver,
                 test_sources(state),
                 state.test_plan,
-                {
-                    rel: git.file_at(
-                        Path(state.worktree_path), state.start_commit, rel
-                    )
-                    or ""
-                    for rel in state.task.test_files
-                }
-                if state.start_commit
-                else None,
+                baseline_test_sources(state),
             )
         except ASTParseError as exc:
             return [f"{exc.filepath} does not parse: {exc.message}"]

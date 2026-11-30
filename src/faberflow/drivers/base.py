@@ -246,14 +246,13 @@ class LanguageDriver(ABC):
         return cases
 
     @abstractmethod
-    def case_control(
+    def case_test_id(
         self,
         filepath: str,
         name: str,
         case_id: str,
-        root: Path | None = None,
-    ) -> tuple[list[str], str]:
-        """Runner targets and the exact failure id needed as evidence."""
+    ) -> str:
+        """The runner ID for a test tagged with this case."""
 
     def asserts_expected(self, unit: TestUnit, expected: str) -> bool:
         """False when an assertion cannot be matched unambiguously."""

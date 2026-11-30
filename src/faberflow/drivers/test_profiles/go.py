@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from faberflow.drivers.test_profiles.base import TestProfile
+from faberflow.drivers.test_profiles.base import ObservedTests, TestProfile
 from faberflow.state import TestOutcome
 
 _GO_COMPILE = re.compile(
@@ -16,6 +16,7 @@ _GO_COMPILE = re.compile(
 )
 # `--- FAIL: TestName (0.00s)`, indented for subtests: `--- FAIL: TestA/sub`.
 _GO_FAILED_ID = re.compile(r"^\s*--- FAIL: (\S+)", re.MULTILINE)
+_GO_PASSED_ID = re.compile(r"^\s*--- PASS: (\S+)", re.MULTILINE)
 
 
 class GoTestProfile(TestProfile):
@@ -31,6 +32,12 @@ class GoTestProfile(TestProfile):
 
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(_GO_FAILED_ID.findall(output))
+
+    def observed_tests(self, output: str) -> ObservedTests:
+        return ObservedTests(
+            passed=set(_GO_PASSED_ID.findall(output)),
+            failed=set(_GO_FAILED_ID.findall(output)),
+        )
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:

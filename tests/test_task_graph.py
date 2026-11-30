@@ -270,16 +270,24 @@ def test_stub_control_and_expected_values_reach_the_reviewer(
     assert not runtime.paths.repair_worktree(SESSION, "t-add").exists()
 
 
-def test_tests_that_pass_without_the_code_are_flagged_for_the_reviewer(
-    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+@pytest.mark.parametrize("named_pass", [True, False])
+def test_stub_control_only_attributes_named_passes(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    named_pass: bool,
 ) -> None:
+    if named_pass:
+        runtime.config.language.test_command += " -rA"
     graphs = build_graphs(runtime, saver)
     state, config = _prepare(runtime, "add")
     fake_suite.test_mode["t-add"] = "passing"
     fake_suite.review_verdicts = [False]
     _run(graphs.task, state, config)
     brief = fake_suite.review_briefs[0]
-    assert "PASSED on the stubs" in brief
+    assert ("PASSED on the stubs" in brief) is named_pass
+    if not named_pass:
+        assert "not observed" in brief
     assert "tests/test_add.py::test_add has no real assertion" in brief
 
     final = _state_of(graphs.task, config)
@@ -297,6 +305,60 @@ def test_tests_that_pass_without_the_code_are_flagged_for_the_reviewer(
     assert "weakens the case" in sent_back
     # A review rejection is not "the builder ran out of budget".
     assert not sent_back.startswith(EXHAUSTED_NOTE)
+
+
+def test_fail_fast_control_reports_parameter_failure_but_not_unrun_case(
+    runtime: Runtime,
+) -> None:
+    state, _config = _prepare(runtime, "add")
+    root = Path(state.worktree_path)
+    state.start_commit = git(root, "rev-parse", "HEAD").strip()
+    case = state.test_plan.cases[0]
+    state.test_plan.cases.append(
+        case.model_copy(update={"case_id": "T2-later"})
+    )
+    (root / "tests/test_add.py").write_text(
+        "import pytest\n"
+        '@pytest.mark.case("T1-add")\n'
+        '@pytest.mark.parametrize("value", [1, 2])\n'
+        "def test_value(value): assert value == 0\n"
+        '@pytest.mark.case("T2-later")\n'
+        "def test_later(): assert True\n"
+    )
+    runtime.config.language.test_command += " -x"
+    control = run_stub_control(runtime, state, runtime.test_runner())
+    assert "test_value failed on the stubs" in control.evidence
+    assert "test_later not observed" in control.evidence
+    assert "PASSED on the stubs" not in control.evidence
+
+
+def test_control_leaves_shared_parameter_tags_unattributed(
+    runtime: Runtime,
+) -> None:
+    state, _config = _prepare(runtime, "add")
+    root = Path(state.worktree_path)
+    path = root / "tests/test_add.py"
+    inherited = 'import pytest\n@pytest.mark.case("T1-add")\ndef test_existing(): assert True\n'
+    path.write_text(inherited)
+    git(root, "add", "tests/test_add.py")
+    git(root, "commit", "-qm", "existing case with the same tag")
+    state.start_commit = git(root, "rev-parse", "HEAD").strip()
+    state.test_plan.cases.append(
+        state.test_plan.cases[0].model_copy(update={"case_id": "T2-other"})
+    )
+    path.write_text(
+        inherited + '\n@pytest.mark.parametrize("x", [\n'
+        'pytest.param(1, marks=pytest.mark.case("T1-add")),\n'
+        'pytest.param(2, marks=pytest.mark.case("T2-other")),\n'
+        "])\ndef test_row(x): assert x == 1\n"
+    )
+    runtime.config.language.test_command += " -rA"
+    control = run_stub_control(runtime, state, runtime.test_runner())
+    assert (
+        control.evidence.count("not observed separately (shared runner ID)")
+        == 2
+    )
+    assert "test_existing" not in control.evidence
 
 
 def test_failed_tests_send_the_task_back_with_the_output(

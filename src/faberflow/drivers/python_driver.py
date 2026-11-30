@@ -1036,15 +1036,13 @@ class PythonDriver(LanguageDriver):
                         add(item, f"{stmt.name}.", class_cases)
         return units
 
-    def case_control(
+    def case_test_id(
         self,
         filepath: str,
         name: str,
         case_id: str,
-        root: Path | None = None,
-    ) -> tuple[list[str], str]:
-        node_id = f"{filepath}::{name.replace('.', '::')}"
-        return [node_id], node_id
+    ) -> str:
+        return f"{filepath}::{name.replace('.', '::')}"
 
     def asserts_expected(self, unit: TestUnit, expected: str) -> bool:
         tree = ast.parse(textwrap.dedent(unit.code))

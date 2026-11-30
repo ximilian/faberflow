@@ -387,6 +387,44 @@ class MutatingSuite:
         return PASSED
 
 
+def test_guarded_observations_survive_output_filtering(git_repo: Path) -> None:
+    (git_repo / "tests/test_params.py").write_text(
+        'import pytest\n@pytest.mark.parametrize("value", [1, 2], ids=["one value", "two values"])\n'
+        "def test_value(value): assert value == 1\n"
+        "def test_other(): assert True\n"
+        "@pytest.mark.skip\ndef test_skipped(): pass\n"
+    )
+    runner = TestRunner(
+        PY,
+        f"{shlex.quote(sys.executable)} -m pytest -q -rA -p no:cacheprovider {{targets}}",
+        30,
+        25,
+    )
+    guarded = run_guarded(
+        runner, git_repo, ["tests/test_params.py"], observe_tests=PY
+    )
+    assert guarded.observed.passed == {
+        "tests/test_params.py::test_value",
+        "tests/test_params.py::test_other",
+    }
+    assert guarded.observed.failed == {"tests/test_params.py::test_value"}
+    assert (
+        "PASSED tests/test_params.py::test_other" not in guarded.result.output
+    )
+    assert not guarded.result.raw_output
+
+
+def test_go_control_uses_named_subtest_verdicts_only() -> None:
+    observed = GO.observed_tests(
+        "=== RUN   TestA/later\n"
+        "    --- PASS: TestA/first (0.00s)\n"
+        "    --- FAIL: TestA/second (0.00s)\n"
+        "    --- SKIP: TestA/third (0.00s)\n"
+    )
+    assert observed.passed == {"TestA/first"}
+    assert observed.failed == {"TestA/second"}
+
+
 @pytest.fixture
 def candidate(git_repo: Path) -> Path:
     """A worktree with dirty, untracked, symlinked and ignored paths."""

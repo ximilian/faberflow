@@ -160,8 +160,10 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   tagged test, and the tests pass. Any failure sends the same task back with a precise reason and
   costs a build retry (`limits.max_build_retries`). A build that gets through is committed, and the
   final tests are run against the task's original stubs in a disposable worktree (the *stub
-  control*): a case that does not fail there passes without the implementation. That is evidence,
-  not a gate, because a plan may describe behaviour that already exists.
+  control*). It reports only named passing or failing executions. Skipped, unreported, or ambiguous
+  cases are **not observed**, even if the suite exits successfully. For named passes as well as
+  failures, use pytest `-rA`, Go `-v`, or Gradle test logging with `passed` events. The control is
+  evidence for the reviewer, not a gate.
 - **An independent review follows.** A read-only `task_review` agent sees the diff, the stub
   control, where each planned `expected` literal is asserted and mechanical test-quality notes
   (skipped or assertion-free tests). It rejects trivial passes, tests that only exercise stubs or

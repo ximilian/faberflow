@@ -20,15 +20,7 @@ def coverage_errors(
     baseline: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Planned cases without a tagged test, and tags naming no planned case."""
-    tagged: dict[str, list[str]] = {}
-    for rel, source in sources.items():
-        original = (baseline or {}).get(rel)
-        old = driver.test_units(original, rel) if original else {}
-        for name, unit in driver.test_units(source, rel).items():
-            if old.get(name) == unit:
-                continue
-            for case_id in unit.case_ids:
-                tagged.setdefault(case_id, []).append(f"{rel}::{name}")
+    tagged = tagged_tests(driver, sources, baseline)
     errors: list[str] = []
     missing = [c.case_id for c in plan.cases if c.case_id not in tagged]
     if missing:
@@ -39,12 +31,13 @@ def coverage_errors(
         )
     unknown = sorted(set(tagged) - plan.case_ids)
     if unknown:
+        details = []
+        for case_id in unknown:
+            locations = (f"{rel}::{name}" for rel, name, _ in tagged[case_id])
+            details.append(f"{case_id} ({', '.join(locations)})")
         errors.append(
             "tests are tagged with case id(s) that are not in the test plan: "
-            + ", ".join(
-                f"{case_id} ({', '.join(tagged[case_id])})"
-                for case_id in unknown
-            )
+            + ", ".join(details)
         )
     return errors
 
@@ -61,26 +54,35 @@ def untagged_tests(
 
 
 def tagged_tests(
-    driver: LanguageDriver, sources: Mapping[str, str]
+    driver: LanguageDriver,
+    sources: Mapping[str, str],
+    baseline: Mapping[str, str] | None = None,
 ) -> dict[str, list[tuple[str, str, TestUnit]]]:
     """Planned case id -> the (file, test name, unit) tagged with it."""
     found: dict[str, list[tuple[str, str, TestUnit]]] = {}
     for rel, source in sources.items():
+        original = (baseline or {}).get(rel)
+        old = driver.test_units(original, rel) if original else {}
         for name, unit in driver.test_units(source, rel).items():
+            if old.get(name) == unit:
+                continue
             for case_id in unit.case_ids:
                 found.setdefault(case_id, []).append((rel, name, unit))
     return found
 
 
 def expectation_notes(
-    driver: LanguageDriver, sources: Mapping[str, str], plan: TestPlan
+    driver: LanguageDriver,
+    sources: Mapping[str, str],
+    plan: TestPlan,
+    baseline: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Where each planned `expected` literal is asserted, for the reviewer.
 
     Only a single direct equality can be matched mechanically, so a case that
     is not matched is not a defect: it is a line the reviewer must read.
     """
-    tests = tagged_tests(driver, sources)
+    tests = tagged_tests(driver, sources, baseline)
     lines: list[str] = []
     for case in plan.cases:
         if not case.expected:

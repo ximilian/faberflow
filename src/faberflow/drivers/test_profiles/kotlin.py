@@ -1,20 +1,22 @@
 """Kotlin (Gradle/JUnit) test-runner output interpretation.
 
 The harness only sees the console of `./gradlew`. Gradle prints failing tests
-as `Class > method FAILED` followed by an indented exception line, and says
-nothing about passing ones, so "tests ran" is judged from the test tasks'
-outcomes (`NO-SOURCE` means nothing ran).
+as `Class > method FAILED` followed by an indented exception line. Individual
+passes are visible only when test logging enables them; task outcomes such
+as `NO-SOURCE` describe the suite, not a particular test.
 """
 
 from __future__ import annotations
 
 import re
 
-from faberflow.drivers.test_profiles.base import TestProfile
+from faberflow.drivers.test_profiles.base import ObservedTests, TestProfile
 from faberflow.state import TestOutcome
 
 # `com.x.FooTest > method(arg)[1] FAILED`; the exception follows, indented.
-_FAILED_LINE = re.compile(r"^(?P<cls>\S[^\n]*?) > (?P<name>.+?) FAILED$")
+_TEST_LINE = re.compile(
+    r"^(?P<cls>\S[^\n]*?) > (?P<name>.+?) (?P<status>FAILED|PASSED)$"
+)
 _TASK_LINE = re.compile(r"^> Task (?P<path>\S+)(?: (?P<status>[A-Z-]+))?$")
 _COMPILE = re.compile(
     r"^e: file:|^error: |Compilation error|Unresolved reference|"
@@ -58,12 +60,10 @@ def _failures(output: str) -> list[tuple[str, str]]:
     lines = output.splitlines()
     found: list[tuple[str, str]] = []
     for index, line in enumerate(lines):
-        match = _FAILED_LINE.match(line)
-        if match is None:
+        match = _TEST_LINE.match(line)
+        if match is None or match["status"] != "FAILED":
             continue
-        test_id = (
-            f"{_simple_class(match['cls'])} > {_strip_params(match['name'])}"
-        )
+        test_id = _test_id(match)
         headline = ""
         for follower in lines[index + 1 :]:
             if follower.strip() and not _FAILURE_BLOCK_END.match(follower):
@@ -73,6 +73,10 @@ def _failures(output: str) -> list[tuple[str, str]]:
                 break
         found.append((test_id, headline))
     return found
+
+
+def _test_id(match: re.Match[str]) -> str:
+    return f"{_simple_class(match['cls'])} > {_strip_params(match['name'])}"
 
 
 def _classify_message(message: str) -> TestOutcome:
@@ -139,6 +143,18 @@ class KotlinTestProfile(TestProfile):
 
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(test_id for test_id, _ in _failures(output))
+
+    def observed_tests(self, output: str) -> ObservedTests:
+        observed = ObservedTests()
+        for line in output.splitlines():
+            if match := _TEST_LINE.fullmatch(line):
+                ids = (
+                    observed.passed
+                    if match["status"] == "PASSED"
+                    else observed.failed
+                )
+                ids.add(_test_id(match))
+        return observed
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:

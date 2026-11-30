@@ -95,6 +95,16 @@ def test_failed_test_ids_are_stable() -> None:
     assert PROFILE.failed_test_ids(PASSED) == frozenset()
 
 
+def test_gradle_control_distinguishes_named_passes_from_task_success() -> None:
+    observed = PROFILE.observed_tests(
+        "com.demo.A$Inner > works(String)[1] PASSED\n"
+        "com.demo.A$Inner > broken() FAILED\n"
+        "com.demo.A$Inner > disabled() SKIPPED\n" + PASSED
+    )
+    assert observed.passed == {"A$Inner > works"}
+    assert observed.failed == {"A$Inner > broken"}
+
+
 def test_kotlin_defaults_in_new_projects() -> None:
     config = default_config("kotlin", "demo")
     assert config.language.test_command.startswith("./gradlew ")

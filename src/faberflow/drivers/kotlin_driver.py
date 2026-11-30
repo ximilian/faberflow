@@ -608,21 +608,15 @@ class KotlinDriver(LanguageDriver):
             for name, (decl, cases) in self._tests(kf).items()
         }
 
-    def case_control(
+    def case_test_id(
         self,
         filepath: str,
         name: str,
         case_id: str,
-        root: Path | None = None,
-    ) -> tuple[list[str], str]:
+    ) -> str:
         *classes, method = name.split(".")
         owner = "$".join(classes)
-        task = self._task(filepath, root) or "test"
-        return [
-            task,
-            "--tests",
-            f"*{owner}.{method}" if owner else f"*.{method}",
-        ], f"{owner} > {method}"
+        return f"{owner} > {method}"
 
     def asserts_expected(self, unit: TestUnit, expected: str) -> bool:
         planned = expected.strip()

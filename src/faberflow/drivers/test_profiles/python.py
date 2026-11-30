@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from faberflow.drivers.test_profiles.base import TestProfile
+from faberflow.drivers.test_profiles.base import ObservedTests, TestProfile
 from faberflow.state import TestOutcome
 
 _PY_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - (.*))?$", re.MULTILINE)
@@ -13,6 +13,12 @@ _PY_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - (.*))?$", re.MULTILINE)
 # space is always intact. Collection errors are reported as ERROR lines, so
 # they are ids too: a suite that fails to import is not "no failures".
 _PY_FAILED_ID = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
+# The source tag belongs to the function, not an individual parameter ID.
+_NODE = r"(?P<node>.+?\.py::[\w.:]+)(?:\[.*\])?"
+_NAMED_SUMMARY = re.compile(rf"^(?P<status>PASSED|FAILED) {_NODE}(?: - .*)?$")
+_NAMED_PROGRESS = re.compile(
+    rf"^{_NODE}\s+(?P<status>PASSED|FAILED)(?:\s+\[\s*\d+%\])?$"
+)
 _PY_E_LINE = re.compile(r"^E\s+(.*)$", re.MULTILINE)
 _PY_COMPILE = re.compile(
     r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError)\b|"
@@ -94,6 +100,21 @@ class PythonTestProfile(TestProfile):
 
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(_PY_FAILED_ID.findall(output))
+
+    def observed_tests(self, output: str) -> ObservedTests:
+        observed = ObservedTests()
+        for line in output.splitlines():
+            match = _NAMED_SUMMARY.fullmatch(line) or _NAMED_PROGRESS.fullmatch(
+                line.rstrip()
+            )
+            if match:
+                ids = (
+                    observed.passed
+                    if match["status"] == "PASSED"
+                    else observed.failed
+                )
+                ids.add(match["node"])
+        return observed
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:
