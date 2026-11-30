@@ -66,10 +66,12 @@ def py() -> PythonDriver:
 def test_python_case_tags_cover_markers_params_and_classes(
     py: PythonDriver,
 ) -> None:
-    assert py.test_case_ids(PY_TESTS, "tests/test_x.py") == {
-        "T1-sum": ["test_sum"],
-        "T2-one": ["test_param"],
-        "T3-class": ["TestGroup.test_inside"],
+    units = py.test_units(PY_TESTS, "tests/test_x.py")
+    assert {name: unit.case_ids for name, unit in units.items()} == {
+        "test_sum": {"T1-sum"},
+        "test_param": {"T2-one"},
+        "TestGroup.test_inside": {"T3-class"},
+        "test_helper_check": set(),
     }
     assert untagged_tests(py, {"tests/test_x.py": PY_TESTS}) == [
         "tests/test_x.py::test_helper_check"
@@ -190,10 +192,8 @@ def test_go_case_tags_are_subtest_and_table_names() -> None:
         "func TestPlain(t *testing.T) {}\n"
     )
     go = GoDriver()
-    assert go.test_case_ids(source, "calc/add_test.go") == {
-        "T1-sum": ["TestAdd"],
-        "T2-zero": ["TestAdd"],
-    }
+    units = go.test_units(source, "calc/add_test.go")
+    assert units["TestAdd"].case_ids == {"T1-sum", "T2-zero"}
     assert untagged_tests(go, {"calc/add_test.go": source}) == [
         "calc/add_test.go::TestPlain"
     ]
@@ -214,7 +214,7 @@ func TestCalc(t *testing.T) {
 }
 """
     plan = TestPlan(task_id="calc", cases=[_case("T1-first"), _case("T2-next")])
-    assert driver.test_case_ids(src, "calc_test.go").keys() == plan.case_ids
+    assert not coverage_errors(driver, {"calc_test.go": src}, plan)
 
 
 def _plan() -> ArchitecturePlan:

@@ -601,8 +601,6 @@ class KotlinDriver(LanguageDriver):
             name: TestUnit(
                 kf.text(decl.start, decl.end),
                 cases,
-                decl.start,
-                decl.end,
                 expected_literal=decl.expected or "",
             )
             for name, (decl, cases) in self._tests(kf).items()

@@ -1003,10 +1003,6 @@ class PythonDriver(LanguageDriver):
         lines = source.splitlines(keepends=True)
         units: dict[str, TestUnit] = {}
 
-        offsets = [0]
-        for line in lines:
-            offsets.append(offsets[-1] + len(line.encode()))
-
         def add(
             node: ast.FunctionDef | ast.AsyncFunctionDef,
             prefix: str = "",
@@ -1020,8 +1016,6 @@ class PythonDriver(LanguageDriver):
                 units[f"{prefix}{node.name}"] = TestUnit(
                     "".join(lines[first : node.end_lineno]),
                     inherited | _case_markers(node.decorator_list),
-                    offsets[first],
-                    offsets[node.end_lineno or node.lineno],
                 )
 
         for stmt in tree.body:

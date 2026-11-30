@@ -230,9 +230,6 @@ def test_case_ids_from_tags_and_names(kt: KotlinDriver) -> None:
         "T2-adds-two"
     }
     assert units["Nested.plain"].case_ids == {"T9-class-level"}
-    assert kt.test_case_ids(TESTS, "CounterTest.kt")["T1-adds-one"] == [
-        "CounterTest.adds"
-    ]
 
 
 def test_expected_literal_needs_a_single_direct_assertion(

@@ -257,9 +257,6 @@ class TestPlan(_Model):
             for number in range(1, count + 1)
         ]
 
-    def case(self, case_id: str) -> TestCase | None:
-        return next((c for c in self.cases if c.case_id == case_id), None)
-
 
 class TestPlanSet(_Model):
     """Structured answer of the test planner: one plan per task."""
@@ -492,9 +489,6 @@ class TDDTaskState(_Model):
     review: TaskReviewVerdict | None = None
     # Set when the builder gave up on a blocker outside its files.
     roadblock: Roadblock | None = None
-    # Files the last agent run actually edited.
-    last_files_edited: list[str] = Field(default_factory=list)
-    last_execution: AgentExecutionSummary | None = None
     # Per-case result of the final tests run against the original stubs.
     control_evidence: str = ""
 

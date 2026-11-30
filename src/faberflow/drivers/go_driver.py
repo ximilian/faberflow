@@ -705,8 +705,6 @@ class GoDriver(LanguageDriver):
             units[decl.name] = TestUnit(
                 code,
                 frozenset(c for c in decl.case_ids if GO_CASE_RE.fullmatch(c)),
-                decl.start,
-                decl.end,
                 expected_literal=decl.expected,
             )
         return units

@@ -55,7 +55,6 @@ from faberflow.scratchpad import (
     ScratchpadError,
 )
 from faberflow.state import (
-    AgentExecutionSummary,
     AgentStopCause,
     RecoveryKind,
     Roadblock,
@@ -377,12 +376,6 @@ def build_task_graph(
                 "summary": r.summary,
                 "outcome": r.outcome.value,
                 "stop_cause": r.stop_cause.value,
-                "execution": (
-                    r.execution.model_dump(mode="json")
-                    if r.execution is not None
-                    else None
-                ),
-                "files_edited": r.files_edited,
                 "roadblock": (
                     report.model_dump(mode="json")
                     if report is not None
@@ -421,19 +414,12 @@ def build_task_graph(
             )
             reason = f"{exc}. The agent made no edits; retry runs it again."
             return {"recovery": recovery, **_blocked(reason)}
-        raw_exec = done["execution"]
         raw_roadblock = done["roadblock"]
         return {
             "agent_runs": state.agent_runs + 1,
             "summary": done["summary"],
             "last_outcome": RunOutcome(done["outcome"]),
             "last_stop_cause": AgentStopCause(done["stop_cause"]),
-            "last_execution": (
-                AgentExecutionSummary.model_validate(raw_exec)
-                if raw_exec
-                else None
-            ),
-            "last_files_edited": done["files_edited"],
             "roadblock": (
                 Roadblock.model_validate(raw_roadblock)
                 if raw_roadblock

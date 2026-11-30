@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shutil
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from faberflow.drivers.test_profiles import TestProfile
@@ -54,9 +54,6 @@ class TestUnit:
 
     code: str
     case_ids: frozenset[str] = frozenset()
-    # Byte offsets, excluded from equality: moving a test is not a new test.
-    start: int = field(default=0, compare=False)
-    end: int = field(default=0, compare=False)
     expected_literal: str = ""
 
 
@@ -236,14 +233,6 @@ class LanguageDriver(ABC):
         a missing assertion, so none of these is a verdict by itself.
         """
         return []
-
-    def test_case_ids(self, source: str, filepath: str) -> dict[str, list[str]]:
-        """Planned case id -> names of the tests tagged with it."""
-        cases: dict[str, list[str]] = {}
-        for name, unit in self.test_units(source, filepath).items():
-            for case_id in unit.case_ids:
-                cases.setdefault(case_id, []).append(name)
-        return cases
 
     @abstractmethod
     def case_test_id(
