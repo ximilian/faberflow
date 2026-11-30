@@ -35,6 +35,7 @@ Run `faberflow help <topic>`:
 | `workflow` | Set up a project and implement a feature, step by step |
 | `gates` | Human gates and how to recover from blocked or paused steps |
 | `roadmap` | Run a milestone of several features |
+| `android` | Kotlin and Android projects (Gradle, JUnit, apt toolchain) |
 | `commands` | Every command, option and default |
 | `environment` | Environment variables, paths and the sandbox install |
 | `config` | The `.faberflow/config.yaml` reference |

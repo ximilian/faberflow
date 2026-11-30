@@ -7,7 +7,7 @@ the approval steps and recovery.
 ## 0. Prerequisites
 
 - Host: `git`, `uv` and the `workshop` CLI (`snap install workshop`); a Go toolchain only for Go
-  projects.
+  projects, a JDK only for Kotlin projects (`faberflow help android`).
 - A project repository on the base branch (`git.base_branch`, default `main`).
   Its test suite should be green, but Faberflow tolerates pre-existing
   failures: setup records a baseline before writing any stub, and only failures

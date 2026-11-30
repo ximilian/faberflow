@@ -13,8 +13,8 @@ Hard rules (invalid plans are sent back to you):
   boundaries; tasks that share a file run one after another.
 - `test_files` lists the test files the task will create; they must be unique per task, follow the
   language's test-file naming, and never appear in `mutates_modules`.
-- Build, dependency and CI configuration (`pyproject.toml`, `go.mod`, hidden directories, ...) is
-  human-owned: never list it in a task.
+- Build, dependency and CI configuration (`pyproject.toml`, `go.mod`, `build.gradle(.kts)`,
+  `AndroidManifest.xml`, hidden directories, ...) is human-owned: never list it in a task.
 - Every function, method, class, type or constant that a task's `PhaseRed` tests will import or
   call—whether shared between tasks or belonging to a single task—MUST appear as a symbol of a
   module contract, in a module that some task owns. `PhaseRed` can only write `test_files` and runs
@@ -38,7 +38,8 @@ Hard rules (invalid plans are sent back to you):
     use `Type.method` as `symbol` and put only the method declaration in `code`.
 - Stubbed modules are checked before the plan reaches the human: Python statically (syntax,
   undefined names, exports; imports are not executed, so import only names that exist), Go by
-  compiling.
+  compiling, Kotlin by parsing and by the "body is only `TODO()`" rule (stubs are compiled when
+  Red runs).
 - Provide explicit `signatures` and `mock_behaviors` per task so tests can be written against stubs.
 - `depends_on` lists earlier tasks (by `task_id`, listed before the dependant) whose merged code a
   task needs on disk to run (for example, a foundation/core task that creates shared modules/types

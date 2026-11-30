@@ -7,7 +7,9 @@
 | `~/.local/state/faberflow/<project>-<hash>/` | sandbox | Sandbox-local storage holding `state.db`; `.faberflow/state.db` is a symlink into it |
 | `.faberflow/vendor/` | host, sandbox (`/project/.faberflow/vendor/`) | Wheel of a Faberflow source checkout built by `bootstrap`; gitignored |
 | `~/.local/bin/faberflow` | sandbox | Executable installed by `uv tool install`; on the login shell's `PATH` |
-| `XDG_CACHE_HOME` | any | Cache location for the built Go `go/ast` helper |
+| `XDG_CACHE_HOME` | any | Cache location for the built Go `go/ast` helper and the Kotlin parser helper |
+| `FABERFLOW_KTAST_LIBS` | any | Directory with the pinned Kotlin compiler jars, to build the Kotlin helper offline |
+| `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `GRADLE_USER_HOME`, `GRADLE_OPTS` | sandbox | Forwarded to test commands (`faberflow help android`) |
 
 ## Project files
 

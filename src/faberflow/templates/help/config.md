@@ -4,7 +4,7 @@ Written by `faberflow init`; regenerate with `faberflow init --force`.
 
 ```yaml
 language:
-  name: python                       # or go (go test -count=1 {targets})
+  name: python                       # or go (go test -count=1 {targets}), kotlin (./gradlew, see `faberflow help android`)
   test_command: uv run python -m pytest -q -p no:cacheprovider {targets}   # the sandbox has no bare `python`
   formatter: null                    # optional argv override (stdin -> stdout)
   test_timeout_seconds: 600
@@ -52,7 +52,7 @@ git: {base_branch: main, branch_prefix: faberflow}
 sandbox: {name: faberflow, base: ubuntu@26.04, sdks: [uv], apt_packages: [git, ripgrep], mounts: []}
 ```
 
-`{targets}` expands to the task's test files (Python) or packages (Go) as separate argv entries; no
+`{targets}` expands to the task's test files (Python), packages (Go) or Gradle test tasks (Kotlin) as separate argv entries; no
 shell is involved. `.faberflow/project_style.md` is appended to every agent system prompt;
 `.faberflow/prompts/*.md` override the packaged prompt templates.
 

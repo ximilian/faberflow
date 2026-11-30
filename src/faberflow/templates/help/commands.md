@@ -10,7 +10,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 
 | Command | Option / argument | Default | Effect |
 | --- | --- | --- | --- |
-| `init` (host) | `-l, --language python\|go` | `go` if `go.mod` exists, else `python` | Language driver written to the config (test command, sandbox SDKs) |
+| `init` (host) | `-l, --language python\|go\|kotlin` | `go` if `go.mod` exists, `kotlin` if `settings.gradle(.kts)` exists, else `python` | Language driver written to the config (test command, sandbox SDKs) |
 | | `--name <name>` | directory name | Project name for the config and README |
 | | `--force` | off | Overwrite existing Faberflow files (config, style guide, prompts, docs, README); `.gitignore` entries are added either way |
 | `bootstrap` (host) | none | | Write `.workshop/<name>.yaml` if missing, launch/start the Workshop, apply `sandbox.mounts`, install `sandbox.apt_packages`, link `.faberflow/state.db` to sandbox storage, install Faberflow in the sandbox (`faberflow help environment`), report orphaned worktrees. Safe to repeat; re-run it to push a newer Faberflow into the sandbox |

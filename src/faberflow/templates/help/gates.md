@@ -33,7 +33,7 @@ otherwise returns one schema-shaped task that no agent can execute. A facade tas
 `__init__.py`) that does not depend on every task writing a module in its package is sent back
 too: its tests reach those implementations, so run in parallel it could only block on their
 stubs. A missing Go
-toolchain or `go.mod` stops planning with an error instead; fix it and resume. An architect run
+toolchain or `go.mod` (or, for Kotlin, a missing JDK or parser helper) stops planning with an error instead; fix it and resume. An architect run
 that spends its exploration budget (see `limits.max_planning_*` in `faberflow help config`) and
 answers with stand-in text gets one tool-less retry, fed the files it read, without using up a
 plan attempt. After three invalid plans the gate offers `retry` (with guidance) or `abort`; the
@@ -52,7 +52,7 @@ lists them:
 | --- | --- |
 | Red rejected / green attempts exhausted / syntax ceiling | Read the reason and inspect the worktree. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified), or `abort` |
 | Red rejected: tests reach not-implemented stubs of modules the task does not own | The tests exercise another task's work, which no change in this task can finish. `retry` asking for tests of the owned modules only, or merge the owning task's completed branch into the task worktree, commit, and `resume`. If the task really needs that work, the plan is missing a `depends_on` |
-| Red rejected: tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`), or a tag names a case the plan does not have. `retry` with guidance, or tag the tests yourself and `resume` |
+| Red rejected: tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`, Kotlin `@Tag("T1-…")`), or a tag names a case the plan does not have. `retry` with guidance, or tag the tests yourself and `resume` |
 | The builder amended a test away from the approved test plan | During Green the builder corrected a test with `amend_test` so that it no longer asserts the case's planned `expected` value. The blocker shows the diff and the amendment's checks. If the plan was wrong, `resume` keeps the amendment as the accepted test; `retry` discards it and runs Green again against the accepted tests |
 | Test amendment rejected / review allowance exhausted | An amendment failed its checks (changed another case, removed or skipped a test, emptied assertions, or passes against the original stubs) or the independent `amendment_review` rejected it. The accepted tests were restored and the attempt counted as a Green retry. If the test really is wrong, fix it in the worktree and `resume`: test changes you leave in place are accepted as-is |
 | PhaseGreen edited nothing twice, or the same failure repeated | If the tests still fail on the untouched stubs (`NotImplementedError`), the agent never reached the writing step: check its log for repeated fruitless searches, raise `llm.max_tool_iterations` or `limits.max_investigation_calls`, or implement the owned modules yourself and `resume`. Otherwise inspect the worktree against the acceptance criteria and the test plan, fix whichever is wrong (a test fix is accepted when you `resume`), or `retry` with guidance |
