@@ -965,15 +965,16 @@ def rule_merge_conflict(ev: Evidence) -> Iterator[Finding]:
     if master is not None and master.merge_conflict and master.recovery is None:
         conflict = master.merge_conflict
         task_record = master.tasks.get(conflict.task_id)
-        if task_record and task_record.branch:
+        if task_record and task_record.accepted_commit:
             remedy = (
-                f"Run `git merge {task_record.branch}` in the integration "
-                "worktree, resolve the conflict, commit, then choose resume."
+                f"Run `git merge {task_record.accepted_commit}` in the "
+                "integration worktree, resolve the conflict, commit, "
+                "then choose resume."
             )
         else:
             remedy = (
-                "Merge the task branch into the integration worktree, "
-                "resolve the conflict and commit, then choose resume."
+                "Resolve the reported conflict in the integration worktree "
+                "and commit, then choose resume."
             )
         yield Finding(
             rule="merge-conflict",

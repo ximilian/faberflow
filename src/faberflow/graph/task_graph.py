@@ -43,6 +43,7 @@ from faberflow.harness import (
     describe_test_run,
     run_guarded,
 )
+from faberflow.paths import PathSecurityError, resolve_in_root
 from faberflow.policy import AccessPolicy
 from faberflow.provider_errors import ProviderRequestError
 from faberflow.scratchpad import (
@@ -130,11 +131,13 @@ def builder_policy(state: TDDTaskState) -> AccessPolicy:
     return AccessPolicy.for_task("builder", state.task)
 
 
-def syntax_problems(rt: Runtime, worktree: Path) -> list[str]:
+def syntax_problems(
+    rt: Runtime, worktree: Path, changed: list[str]
+) -> list[str]:
     """Changed source files that no longer parse."""
     problems: list[str] = []
-    for rel in git.changed_files(worktree):
-        path = worktree / rel
+    for rel in changed:
+        path = resolve_in_root(worktree, rel, write=True)
         if not rt.driver.handles(rel) or not path.is_file():
             continue
         try:
@@ -178,7 +181,17 @@ def dependency_pause(state: TDDTaskState, reason: str) -> dict[str, Any]:
 
 def operation_id(state: TDDTaskState, node: str) -> str:
     """Stable across replays of the same node: the counter is checkpointed."""
-    return f"{state.session_id}:{state.task.task_id}:{node}:{state.agent_runs}"
+    prefix = f"{state.session_id}:{state.task.task_id}"
+    operation = f"{prefix}:{node}:{state.agent_runs}"
+    if node == "review_task":
+        return f"{operation}:{state.build_commit}"
+    return operation
+
+
+def candidate_is_current(state: TDDTaskState) -> bool:
+    worktree = Path(state.worktree_path)
+    head = git.head_commit(worktree)
+    return head == state.build_commit and not git.changed_paths(worktree)
 
 
 def build_task_graph(
@@ -219,7 +232,7 @@ def build_task_graph(
     def prepare_dependencies(state: TDDTaskState) -> dict[str, Any]:
         """Merge completed dependency branches before any task agent runs."""
         worktree = Path(state.worktree_path)
-        if not state.dependency_branches:
+        if not state.dependency_commits:
             return {
                 "start_commit": git.head_commit(worktree),
                 "route": "tdd_build",
@@ -239,7 +252,7 @@ def build_task_graph(
             )
         merging = ""
         try:
-            for merging in state.dependency_branches:
+            for merging in state.dependency_commits:
                 git.merge_branch(
                     worktree,
                     merging,
@@ -466,8 +479,9 @@ def build_task_graph(
                     if roadblock.attempts
                     else ""
                 )
-                + "\n\nFix it (in the task worktree or the repository) and "
-                "`resume`, or `retry` with guidance."
+                + "\n\nResolve the blocker and `resume`, or `retry` with "
+                "guidance. If a tracked file outside the task must change, "
+                "fix the base branch and start a fresh session."
             ),
         }
 
@@ -501,15 +515,43 @@ def build_task_graph(
 
     def verify_task(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)
+        if not state.start_commit:
+            return _blocked(
+                "Cannot verify the task: its start commit is unknown."
+            )
+        if not git.is_ancestor(worktree, state.start_commit):
+            return _blocked(
+                "The task no longer descends from its start commit."
+            )
         policy = builder_policy(state)
         changed = git.changed_paths(worktree)
-        unexpected = policy.unexpected(changed)
+        tree = git.candidate_tree(worktree)
+        candidate_paths = git.changed_files(worktree, state.start_commit, tree)
+        unexpected = policy.unexpected(set(changed) | set(candidate_paths))
         if unexpected:
             return _blocked(
                 "Changes outside the files this task owns: "
                 f"{', '.join(unexpected)}. Revert them and resume."
             )
-        problems = syntax_problems(rt, worktree)
+        try:
+            for rel in state.task.test_files:
+                path = resolve_in_root(worktree, rel, write=True)
+                if not path.is_file():
+                    return send_back(
+                        state, f"Missing declared test file: {rel}", "tests"
+                    )
+                if git.file_at(worktree, tree, rel) != path.read_text(
+                    encoding="utf-8"
+                ):
+                    return _blocked(
+                        f"Declared test {rel} is missing from the Git "
+                        "candidate or differs from its working copy. "
+                        "Check ignore rules "
+                        "and Git filters before resuming."
+                    )
+            problems = syntax_problems(rt, worktree, candidate_paths)
+        except PathSecurityError as exc:
+            return _blocked(str(exc))
         if problems:
             return send_back(
                 state,
@@ -550,14 +592,12 @@ def build_task_graph(
                 describe_test_run(result),
                 f"tests {result.outcome.value}",
             )
-        if not state.start_commit:
-            return _blocked(
-                "Cannot verify the task: its start commit is unknown. Fix "
-                "the worktree and resume."
+        try:
+            control = run_stub_control(
+                rt, state, runner, hook(state, "verify_task")
             )
-        control = run_stub_control(
-            rt, state, runner, hook(state, "verify_task")
-        )
+        except PathSecurityError as exc:
+            return _blocked(str(exc))
         paused = check_pause(state, control.guarded, "verify_task")
         if paused is not None:
             return paused
@@ -575,6 +615,13 @@ def build_task_graph(
             ),
             paths=changed,
         ) or git.head_commit(worktree)
+        if (
+            git.run_git(worktree, "rev-parse", f"{sha}^{{tree}}").strip()
+            != tree
+        ):
+            return _blocked(
+                "The task changed during verification. Inspect it and resume."
+            )
         return {
             "latest_test_result": result,
             "control_evidence": control.evidence,
@@ -597,6 +644,8 @@ def build_task_graph(
     def review_task(state: TDDTaskState) -> dict[str, Any]:
         """Independent read-only review; always runs before a task is done."""
         node: TaskAgentNode = "review_task"
+        if not candidate_is_current(state):
+            return {"route": "verify_task"}
         allowance = rt.config.recovery.max_reviews
         brief = review_brief(rt, state)
         if state.reviews_used >= allowance:
@@ -668,7 +717,12 @@ def build_task_graph(
                 **review_stalled("The task review returned no verdict.", brief),
             }
         if verdict.approved:
-            return {**update, "route": "finalize"}
+            return {
+                **update,
+                "route": "finalize"
+                if candidate_is_current(state)
+                else "verify_task",
+            }
         reasons = "\n".join(f"- {r}" for r in verdict.reasons)
         rt.audit(state.session_id).task(
             state.task.task_id,
@@ -760,7 +814,12 @@ def build_task_graph(
                 }
             if recovery.kind is RecoveryKind.REVIEW_EXHAUSTED:
                 if decision.action == "resume":
-                    return {**cleared, "route": "finalize"}
+                    return {
+                        **cleared,
+                        "route": "finalize"
+                        if candidate_is_current(state)
+                        else "verify_task",
+                    }
                 return {**cleared, "feedback": guidance, "route": "tdd_build"}
             if recovery.kind in ROADBLOCK_RECOVERY.values():
                 # The builder stopped early, so both answers mean "build
@@ -836,7 +895,7 @@ def build_task_graph(
     graph.add_conditional_edges(
         "review_task",
         by_route,
-        ["finalize", "tdd_build", HUMAN_BLOCKER_GATE],
+        ["finalize", "verify_task", "tdd_build", HUMAN_BLOCKER_GATE],
     )
     graph.add_conditional_edges(
         HUMAN_BLOCKER_GATE,

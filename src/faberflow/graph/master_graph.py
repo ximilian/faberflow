@@ -347,6 +347,9 @@ def child_record(
             "error": reason,
             "recovery": recovery,
             "summary": values.get("summary", ""),
+            "accepted_commit": (
+                values["build_commit"] if status is TaskStatus.COMPLETED else ""
+            ),
             "updated_at": utcnow(),
         }
     )
@@ -870,8 +873,9 @@ def build_master_graph(
                             None,
                         ),
                         base_commit=state.base_commit,
-                        dependency_branches=[
-                            state.tasks[dep].branch for dep in t.depends_on
+                        dependency_commits=[
+                            state.tasks[dep].accepted_commit
+                            for dep in t.depends_on
                         ],
                     ),
                 )
@@ -938,7 +942,7 @@ def build_master_graph(
                     test_plan=dispatch.test_plan,
                     worktree_path=str(worktree),
                     branch=branch,
-                    dependency_branches=dispatch.dependency_branches,
+                    dependency_commits=dispatch.dependency_commits,
                 )
             # A fresh context isolates the child thread from the parent's
             # checkpoint namespace.
@@ -1027,12 +1031,11 @@ def build_master_graph(
     def structural_merge_node(state: MasterState) -> dict[str, Any]:
         wt = Path(state.integration_path)
         task_id = state.current_merge
-        branch = state.tasks[task_id].branch
         message = f"merge({task_id}): integrate into {state.integration_branch}"
         merge_err = ""
         proc_ok = True
         try:
-            git.start_merge(wt, branch)
+            git.start_merge(wt, state.tasks[task_id].accepted_commit)
         except git.GitError as exc:
             proc_ok = False
             merge_err = exc.stderr.strip()
@@ -1115,9 +1118,13 @@ def build_master_graph(
                     "The failing tests belong to tasks that have not merged "
                     f"yet ({', '.join(owners)}), so reconciliation cannot "
                     "change them: it may only write modules of merged tasks. "
-                    "Merge those task branches into the integration "
-                    f"{'branch' if len(owners) > 1 else 'worktree'} first, "
-                    "then resume.\n"
+                    "Merge the accepted commits into the integration "
+                    "worktree first, then resume:\n"
+                    + "\n".join(
+                        f"git merge {state.tasks[owner].accepted_commit}"
+                        for owner in owners
+                    )
+                    + "\n"
                     + "\n".join(
                         f"- {test} -> {owner}" for test, owner in blocked
                     )
@@ -1286,8 +1293,8 @@ def build_master_graph(
                 ),
             }
         problem = ""
-        branch = (
-            state.tasks[state.current_merge].branch
+        accepted = (
+            state.tasks[state.current_merge].accepted_commit
             if state.current_merge
             else ""
         )
@@ -1296,9 +1303,9 @@ def build_master_graph(
                 "A merge is still in progress in the integration worktree; "
                 "commit or abort it."
             )
-        elif branch and not git.is_ancestor(wt, branch):
+        elif accepted and not git.is_ancestor(wt, accepted):
             problem = (
-                f"Branch {branch} is not merged into the integration "
+                f"Commit {accepted} is not merged into the integration "
                 "branch yet."
             )
         if problem:

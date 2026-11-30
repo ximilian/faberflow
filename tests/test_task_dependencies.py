@@ -635,16 +635,29 @@ def test_interface_violations_guard_contracts_and_public_api(
 
 
 def test_dependent_task_starts_from_its_dependencys_merged_code(
-    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     graphs = build_graphs(runtime, saver)
     _disjoint(fake_suite)
     _depend_mul_on_add(fake_suite)
     seen: dict[str, str] = {}
     original_builder = fake_suite.builder
+    merge_dependency = git.merge_branch
+
+    def advance_branch_before_merge(*args, **kwargs):
+        upstream = runtime.paths.task_worktree(SESSION, "t-add")
+        (upstream / "late.txt").write_text("not in the accepted commit\n")
+        git.commit_all(upstream, "late change")
+        return merge_dependency(*args, **kwargs)
+
+    monkeypatch.setattr(git, "merge_branch", advance_branch_before_merge)
 
     def spying_builder(task, contracts, plan, feedback, config, audit=None):
         worktree = Path(config["configurable"]["worktree_path"])
+        assert not (worktree / "late.txt").exists()
         seen[task.task_id] = (worktree / "calc/add.py").read_text()
         return original_builder(task, contracts, plan, feedback, config, audit)
 
@@ -661,6 +674,7 @@ def test_dependent_task_starts_from_its_dependencys_merged_code(
     assert reviewed < fake_suite.calls.index(builds[1])
     state = _state(graphs)
     assert state.merged == ["t-add", "t-mul"]
+    assert not (Path(state.integration_path) / "late.txt").exists()
     assert {r.status for r in state.tasks.values()} == {TaskStatus.COMPLETED}
 
 
@@ -710,7 +724,11 @@ def test_dependency_merge_conflict_can_be_resolved_after_restart(
 
     worktree = Path(record.worktree_path)
     git.run_git(
-        worktree, "merge", "--no-ff", state.tasks["t-mul"].branch, check=False
+        worktree,
+        "merge",
+        "--no-ff",
+        state.tasks["t-mul"].accepted_commit,
+        check=False,
     )
     assert git.merge_in_progress(worktree)
     (worktree / "calc/registry.py").write_text(

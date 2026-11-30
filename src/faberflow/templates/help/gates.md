@@ -53,14 +53,14 @@ lists them and shows the builder's scratchpad (progress, decisions, roadblocks) 
 | Blocker | What to do |
 | --- | --- |
 | Sent back to the builder N times and still failing | The reason names the last failed check (syntax, interface, case coverage, failing tests, or a review rejection) with its output. Inspect the worktree and the scratchpad. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified, with fresh budgets), or `abort` |
-| The builder reported an `environment` roadblock | Something outside the task's files stopped it, with no retry spent: typically a shared fixture or `conftest` that fails to import, a missing dependency or an unrunnable test command. The reason is the builder's own diagnosis and what it tried. Fix the repository (in the task worktree, or on the base branch and then reset the task), then `resume`, or `retry` with guidance. While it is pending, dependants of the task are not started |
+| The builder reported an `environment` roadblock | For a missing dependency or broken toolchain, repair the environment and `resume`, or `retry` with guidance. If a tracked file outside the task needs a fix (for example a shared `conftest`), commit it on the base branch and start a fresh session. Resetting the task keeps the session's original base commit. |
 | The builder reported a `plan` roadblock | The approved plan or a contract cannot be built as written (for example an expected value that contradicts its criterion). Decide: `retry` with guidance that settles it, fix the worktree and `resume`, or `abort` and restart the feature with a corrected plan. Other independent tasks keep running |
 | Tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`, Kotlin `@Tag("T1-…")`), or a tag names a case the plan does not have. The builder is told each time; if it keeps failing, `retry` with guidance, or tag the tests yourself and `resume` |
 | Files outside the task changed | Something wrote a file the task does not own (the reason names it). Revert it in the worktree and `resume` |
-| Task review could not conclude (allowance spent, no verdict, run failed) | The reason carries the evidence (diff, stub control, expected-value notes). `resume` accepts the work as it is; `retry` sends it back to the builder with your guidance |
+| Task review could not conclude (allowance spent, no verdict, run failed) | `resume` accepts the commit shown in the evidence. If the task worktree or its HEAD changed, it goes through verification and review again. `retry` sends it back to the builder with your guidance. |
 | Model output hit token limit (`output_truncated`) | The model exhausted `max_tokens` (often in reasoning tokens) before calling a tool or completing. Raise `llm.default.max_tokens` (or the agent's `max_tokens`) or `retry` with narrower guidance |
 | Test command could not start (or the Python toolchain/pytest is missing), or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification. A start failure stops the whole run with exit code 1 and no new tasks start; tasks that were still going stop before their next agent call (`halted`). After the fix, `faberflow run --resume` and pick *Resume all* |
-| Completed dependency branches cannot merge | In the dependant task worktree, run `git merge <dependency-branch>`, resolve the conflict and commit it. Then `resume` re-runs dependency setup; `abort` ends the task. No agent has run for this task yet. |
+| Accepted dependency commits cannot merge | In the dependant task worktree, run `git merge <commit>` with the SHA shown in the blocker, resolve the conflict and commit it. Then `resume` re-runs dependency setup; `abort` ends the task. No agent has run for this task yet. |
 | Agent run interrupted (timeout, crash) | Inspect the edits it left; `retry` authorizes exactly one new attempt |
 | Provider rejected the request before any tool ran (HTTP 4xx) | The gate shows the status and a redacted body excerpt. Only `retry` is offered: the worktree is unchanged, so the same call runs again without authorization. Fix the cause (model name, parameters, `llm.options`) first, or `abort` |
 
@@ -84,12 +84,12 @@ restarts from `business_analyst`.) An aborted task aborts the session.
 Competing edits to the same declaration, failing integration tests after three
 reconciliation attempts, or a paused verification stop here. The panel names the
 files and the integration worktree (`.faberflow/worktrees/<session>/_integration`).
-Resolve and commit there (merge the task branch), then `resume`. For an
+Resolve and commit there (merge the accepted task commit shown), then `resume`. For an
 interrupted agent choose `retry`.
 
 When the failing tests belong to a task still in the merge queue, the panel says
 so instead: reconciliation may only write modules of merged tasks, so those
-files are out of its reach. Merge the named task branches, then `resume`; no
+files are out of its reach. Merge the listed commits, then `resume`; no
 reconciliation attempt is spent on it.
 
 A plan whose stubs break an existing test never reaches this gate. Setup runs

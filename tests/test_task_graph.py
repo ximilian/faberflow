@@ -18,11 +18,17 @@ from faberflow.graph import (
     build_graphs,
     thread_config,
 )
+from faberflow.graph.task_evidence import run_stub_control
 from faberflow.graph.task_graph import (
     EXHAUSTED_CAUSE_NOTES,
     EXHAUSTED_NOTE,
 )
-from faberflow.paths import ProjectPaths, task_branch, task_thread_id
+from faberflow.paths import (
+    PathSecurityError,
+    ProjectPaths,
+    task_branch,
+    task_thread_id,
+)
 from faberflow.persistence import open_checkpointer
 from faberflow.provider_errors import ProviderRequestError
 from faberflow.scratchpad import Scratchpad
@@ -141,6 +147,109 @@ def test_the_scratchpad_lives_outside_the_worktree(
     assert "batch 1: tests for add written" in notes.sections()["progress"]
     assert not str(notes.path).startswith(state.worktree_path)
     assert git(Path(state.worktree_path), "status", "--porcelain").strip() == ""
+
+
+def test_ignored_declared_test_blocks_before_review(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    root = runtime.paths.root
+    with (root / ".gitignore").open("a") as ignored:
+        ignored.write("\ntests/test_add.py\n")
+    git(root, "add", ".gitignore")
+    git(root, "commit", "-qm", "ignore generated tests")
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    _run(graph, state, config)
+    paused = _state_of(graph, config)
+    assert paused.status is TaskStatus.BLOCKED
+    assert (
+        "tests/test_add.py is missing from the Git candidate"
+        in paused.blocker_reason
+    )
+    assert not fake_suite.review_briefs
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_human_acceptance_reverifies_changed_work(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite, commit: bool
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    original = fake_suite.task_review
+    fake_suite.task_review = lambda *a, **k: report()
+    _run(graph, state, config)
+    paused = _state_of(graph, config)
+    assert paused.recovery.kind is RecoveryKind.REVIEW_EXHAUSTED
+
+    worktree = Path(state.worktree_path)
+    with (worktree / "calc/add.py").open("a") as source:
+        source.write("\n# human edit\n")
+    if commit:
+        git(worktree, "commit", "-qam", "human edit")
+    fake_suite.task_review = original
+    _decide(graph, config, "resume")
+    final = _state_of(graph, config)
+    assert final.status is TaskStatus.COMPLETED
+    assert final.build_commit != paused.build_commit
+    assert "# human edit" in fake_suite.review_briefs[-1]
+
+
+def test_missing_declared_file_is_rejected_even_when_cases_are_covered(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    state.task.test_files.append("tests/test_second.py")
+    fake_suite.run_tests = False
+    _run(graph, state, config)
+    paused = _state_of(graph, config)
+    assert paused.status is TaskStatus.BLOCKED
+    assert "Missing declared test file: tests/test_second.py" in paused.feedback
+    assert not fake_suite.review_briefs
+
+
+def test_committed_out_of_scope_fix_blocks_on_resume(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    fake_suite.roadblocks["t-add"] = ("environment", "shared fixture")
+    _run(graph, state, config)
+    worktree = Path(state.worktree_path)
+    (worktree / "tests/conftest.py").write_text("# shared fixture\n")
+    git(worktree, "add", "tests/conftest.py")
+    git(worktree, "commit", "-qm", "human fix")
+    _decide(graph, config, "resume")
+    paused = _state_of(graph, config)
+    assert paused.status is TaskStatus.BLOCKED
+    assert (
+        "outside the files this task owns: tests/conftest.py"
+        in paused.blocker_reason
+    )
+    assert not fake_suite.review_briefs
+
+
+def test_stub_control_rejects_directory_alias_in_original_checkout(
+    runtime: Runtime,
+) -> None:
+    root = runtime.paths.root
+    (root / "alias").symlink_to("tests", target_is_directory=True)
+    git(root, "add", "alias")
+    git(root, "commit", "-qm", "test directory alias")
+    state, _config = _prepare(runtime, "add")
+    worktree = Path(state.worktree_path)
+    state.start_commit = git(worktree, "rev-parse", "HEAD").strip()
+    state.task.test_files = ["alias/test_example.py"]
+    (worktree / "alias").unlink()
+    (worktree / "alias").mkdir()
+    (worktree / "alias/test_example.py").write_text(
+        "def test_example(): pass\n"
+    )
+    with pytest.raises(PathSecurityError, match="symlink"):
+        run_stub_control(runtime, state, runtime.test_runner())
+    assert not runtime.paths.repair_worktree(
+        SESSION, state.task.task_id
+    ).exists()
 
 
 def test_stub_control_and_expected_values_reach_the_reviewer(

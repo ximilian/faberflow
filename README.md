@@ -168,6 +168,9 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   mocks, implementations shaped to the tests and scope creep. A rejection sends the builder back
   with the reasons; `recovery.max_reviews` bounds the reviews per attempt, after which a human
   decides (`resume` accepts the work, `retry` sends it back).
+  The evidence names the verified commit. Changes made while review is paused must go through
+  verification and review again. Dependencies and integration merge the accepted commit even if
+  the task branch moves later.
 - **Memory is a scratchpad, not a summary.** Each task has a bounded scratchpad (progress,
   decisions, roadblocks) next to the audit logs, never in the worktree. It is shown to the builder
   on every model turn, survives a crashed or exhausted run, is shown at the human gate and is what

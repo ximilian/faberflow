@@ -22,7 +22,7 @@ from faberflow.harness import (
     failed_test_ids,
     run_guarded,
 )
-from faberflow.paths import repair_branch
+from faberflow.paths import repair_branch, resolve_in_root
 from faberflow.state import TDDTaskState, TestOutcome
 from faberflow.test_cases import expectation_notes, tagged_tests
 from faberflow.tools import _atomic_write
@@ -34,9 +34,10 @@ def test_sources(state: TDDTaskState) -> dict[str, str]:
     """The task's test files as they are on disk."""
     worktree = Path(state.worktree_path)
     return {
-        rel: (worktree / rel).read_text(encoding="utf-8")
+        rel: resolve_in_root(worktree, rel, write=True).read_text(
+            encoding="utf-8"
+        )
         for rel in state.task.test_files
-        if (worktree / rel).is_file()
     }
 
 
@@ -66,7 +67,7 @@ def prepare_control_worktree(rt: Runtime, state: TDDTaskState) -> Path:
         state.start_commit,
     )
     for rel, source in test_sources(state).items():
-        _atomic_write(path / rel, source)
+        _atomic_write(resolve_in_root(path, rel, write=True), source)
     return path
 
 
@@ -83,8 +84,8 @@ def run_stub_control(
     audit: AuditHook | None = None,
 ) -> StubControl:
     """Run the final tests against the original stubs, case by case."""
-    control = prepare_control_worktree(rt, state)
     try:
+        control = prepare_control_worktree(rt, state)
         guarded = run_guarded(
             runner,
             control,
@@ -138,7 +139,7 @@ def task_diff(state: TDDTaskState) -> str:
         "--no-ext-diff",
         "--no-textconv",
         state.start_commit,
-        "HEAD",
+        state.build_commit,
         "--",
         *sorted(state.task.locked_paths),
     )
@@ -152,8 +153,14 @@ def task_diff(state: TDDTaskState) -> str:
 
 def review_brief(rt: Runtime, state: TDDTaskState) -> str:
     """The deterministic evidence a reviewer judges a finished task by."""
-    sources = test_sources(state)
+    sources = {
+        rel: git.run_git(
+            Path(state.worktree_path), "show", f"{state.build_commit}:{rel}"
+        )
+        for rel in state.task.test_files
+    }
     sections = [
+        f"Verified commit: `{state.build_commit}`",
         "### Diff since the task started\n```diff\n"
         + (task_diff(state) or "(no diff)")
         + "\n```",

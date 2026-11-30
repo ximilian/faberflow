@@ -481,10 +481,10 @@ def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
     task_id = conflict.task_id if conflict else state.current_merge
     task_record = state.tasks.get(task_id) if task_id else None
     worktree = state.integration_path
-    if task_record and task_record.branch:
+    if task_record and task_record.accepted_commit:
         howto = (
             f"cd {worktree}\n"
-            f"git merge {task_record.branch}\n"
+            f"git merge {task_record.accepted_commit}\n"
             "# resolve conflicts in the files above, then:\n"
             "git add <file>...\n"
             "git commit"
@@ -492,7 +492,7 @@ def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
     else:
         howto = (
             f"cd {worktree}\n"
-            "# merge the branch that owns the task named above, then:\n"
+            "# resolve the reported problem in this worktree, then:\n"
             "git add <file>...\n"
             "git commit"
         )

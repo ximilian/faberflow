@@ -415,6 +415,7 @@ class RecoveryKind(StrEnum):
 
 class TaskRecord(_Model):
     task_id: str
+    accepted_commit: str = ""
     status: TaskStatus = TaskStatus.PENDING
     branch: str = ""
     worktree_path: str = ""
@@ -471,7 +472,7 @@ class TDDTaskState(_Model):
     contracts: list[ModuleContract] = Field(default_factory=list)
     worktree_path: str
     branch: str
-    dependency_branches: list[str] = Field(default_factory=list)
+    dependency_commits: list[str] = Field(default_factory=list)
     # Worktree HEAD once dependencies are merged: the interface to preserve.
     start_commit: str = ""
     # The approved test plan the task's tests are checked against.
@@ -513,8 +514,8 @@ class TaskDispatch(_Model):
     contracts: list[ModuleContract] = Field(default_factory=list)
     test_plan: TestPlan | None = None
     base_commit: str
-    # Branches of completed `depends_on` tasks, merged into a fresh worktree.
-    dependency_branches: list[str] = Field(default_factory=list)
+    # Accepted dependency revisions to merge into the fresh worktree.
+    dependency_commits: list[str] = Field(default_factory=list)
 
 
 class MasterPhase(StrEnum):

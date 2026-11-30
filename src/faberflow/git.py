@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
+import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -125,6 +127,17 @@ def is_clean(cwd: Path) -> bool:
     return not run_git(cwd, "status", "--porcelain").strip()
 
 
+def candidate_tree(cwd: Path) -> str:
+    """The tree a commit would contain, without staging the builder's work."""
+    index = run_git(cwd, "rev-parse", "--git-path", "index").strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        candidate = Path(tmp) / "index"
+        shutil.copyfile(cwd / index, candidate)
+        env = {"GIT_INDEX_FILE": str(candidate)}
+        run_git(cwd, "add", "-A", env=env)
+        return run_git(cwd, "write-tree", env=env).strip()
+
+
 def commit_all(
     cwd: Path,
     message: str,
@@ -208,12 +221,12 @@ def changed_paths(cwd: Path) -> list[str]:
     return sorted(p for p in paths if p)
 
 
-def changed_files(cwd: Path, since: str | None = None) -> list[str]:
-    """Paths changed vs `since` (default: working tree vs HEAD)."""
-    if since is None:
-        return changed_paths(cwd)
-    tracked = run_git(cwd, "diff", "-z", "--name-only", since).split("\0")
-    return sorted({p for p in (*tracked, *changed_paths(cwd)) if p})
+def changed_files(cwd: Path, before: str, after: str) -> list[str]:
+    """Paths changed between Git trees, including both sides of renames."""
+    paths = run_git(
+        cwd, "diff", "-z", "--name-only", "--no-renames", before, after, "--"
+    )
+    return [p for p in paths.split("\0") if p]
 
 
 def merge_in_progress(cwd: Path) -> bool:

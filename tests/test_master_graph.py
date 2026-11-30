@@ -1272,10 +1272,15 @@ def test_structural_merge_succeeds_without_git_identity_and_surfaces_stderr(
         == "git merge failed without file conflicts: fatal: simulated"
     )
 
-    # Now perform the real structural merge without git identity configured.
+    # A branch that advances during the pause must not change the required
+    # merge target. Human resolution uses the revision the reviewer accepted.
+    task = paused.tasks[paused.current_merge]
+    task_tree = Path(task.worktree_path)
+    (task_tree / "unreviewed.txt").write_text("late edit\n")
+    ff_git.commit_all(task_tree, "late task commit")
     real_start_merge(
         Path(paused.integration_path),
-        paused.tasks[paused.current_merge].branch,
+        task.accepted_commit,
     )
     ff_git.commit_merge(
         Path(paused.integration_path), "merge(t-add): integrate"
@@ -1283,6 +1288,7 @@ def test_structural_merge_succeeds_without_git_identity_and_surfaces_stderr(
     assert _resume_conflict(graphs) == (GATE_INTEGRATION,)
     final = _state(graphs)
     assert final.merged == ["t-add", "t-mul"]
+    assert not (Path(final.integration_path) / "unreviewed.txt").exists()
 
 
 def _exhausted_architect(fake_suite: FakeSuite, files: list[str]) -> None:
