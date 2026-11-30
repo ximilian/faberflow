@@ -34,8 +34,23 @@ PROTECTED_NAMES = frozenset(
         "go.sum",
         "go.work",
         "Makefile",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "gradlew",
+        "gradlew.bat",
+        "libs.versions.toml",
+        "AndroidManifest.xml",
+        "proguard-rules.pro",
+        "local.properties",
     }
 )
+# Instrumented tests need a device, which the pipeline never provides; the
+# root `gradle/` directory holds the wrapper and the version catalog.
+PROTECTED_SOURCE_SETS = frozenset({"androidTest"})
+PROTECTED_ROOT_DIRS = frozenset({"gradle"})
 DOC_SUFFIXES = frozenset({".md"})
 # Text a starved model writes when the schema demands a string and it has
 # nothing left to say. Every field of such a plan is schema-valid, so nothing
@@ -54,7 +69,12 @@ _WORD = re.compile(r"[^0-9A-Za-z]+")
 def is_protected(rel: str) -> bool:
     path = PurePosixPath(rel)
     hidden = any(part.startswith(".") for part in path.parts)
-    return hidden or path.name in PROTECTED_NAMES
+    return (
+        hidden
+        or path.name in PROTECTED_NAMES
+        or bool(PROTECTED_SOURCE_SETS & set(path.parts[:-1]))
+        or (path.parts[0] in PROTECTED_ROOT_DIRS and len(path.parts) > 1)
+    )
 
 
 def _words(value: str) -> list[str]:

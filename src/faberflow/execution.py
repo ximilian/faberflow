@@ -57,6 +57,12 @@ SAFE_ENV = frozenset(
         "GONOSUMDB",
         "GOTOOLCHAIN",
         "CGO_ENABLED",
+        "JAVA_HOME",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "ANDROID_USER_HOME",
+        "GRADLE_USER_HOME",
+        "GRADLE_OPTS",
     }
 )
 

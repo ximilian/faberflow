@@ -570,7 +570,7 @@ def build_task_graph(
         guarded = run_guarded(
             runner,
             worktree,
-            rt.driver.test_targets(state.task.test_files),
+            rt.driver.test_targets(state.task.test_files, worktree),
             hook(state, "verify_red"),
         )
         paused = check_pause(state, guarded, "verify_red")
@@ -713,7 +713,7 @@ def build_task_graph(
         guarded = run_guarded(
             runner,
             worktree,
-            rt.driver.test_targets(state.task.test_files),
+            rt.driver.test_targets(state.task.test_files, worktree),
             hook(state, "verify_green"),
         )
         result = guarded.result
@@ -1101,7 +1101,7 @@ def build_task_graph(
                 continue
             if not reasons:
                 human, runs = amendment_controls(
-                    rt.driver, before, after, rel, plan, declared
+                    rt.driver, before, after, rel, plan, declared, wt
                 )
                 disagreements.extend(human)
                 controls.extend(runs)
@@ -1328,7 +1328,7 @@ def build_task_graph(
             else run_guarded(
                 runner,
                 worktree,
-                rt.driver.test_targets(state.task.test_files),
+                rt.driver.test_targets(state.task.test_files, worktree),
                 hook(state, "verify_refactor"),
             )
         )

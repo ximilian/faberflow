@@ -99,6 +99,7 @@ class _OfflineSuite:
 def _expected_errors() -> tuple[type[Exception], ...]:
     from faberflow.config import ConfigError
     from faberflow.drivers.go_driver import GoToolchainError
+    from faberflow.drivers.kotlin_helper import KotlinToolchainError
     from faberflow.git import GitError
     from faberflow.paths import InvalidIdentifierError
     from faberflow.persistence import ProjectBusyError, SharedStateError
@@ -116,6 +117,7 @@ def _expected_errors() -> tuple[type[Exception], ...]:
         GitError,
         InvalidIdentifierError,
         GoToolchainError,
+        KotlinToolchainError,
         ProjectBusyError,
         WorktreeSafetyError,
         RoadmapError,
@@ -213,7 +215,10 @@ def init(
         typer.Option(
             "--language",
             "-l",
-            help="python or go (default: detected from go.mod, else python).",
+            help=(
+                "python, go or kotlin (default: detected from go.mod or "
+                "settings.gradle(.kts), else python)."
+            ),
         ),
     ] = None,
     name: Annotated[

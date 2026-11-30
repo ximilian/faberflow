@@ -8,6 +8,7 @@ amendment from the tests' case tags, never from what a model says it did.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 
 from faberflow.drivers import LanguageDriver
 from faberflow.state import TestPlan
@@ -141,6 +142,7 @@ def amendment_controls(
     rel: str,
     plan: TestPlan,
     declared: set[str],
+    root: Path | None = None,
 ) -> tuple[list[str], list[tuple[str, list[str], str]]]:
     """For a scope-checked edit, identify human decisions and isolated runs."""
     decisions: list[str] = []
@@ -170,6 +172,6 @@ def amendment_controls(
                     f"{case_id}: cannot verify that {name} asserts "
                     f"the planned expected value `{case.expected}`"
                 )
-            targets, test_id = driver.case_control(rel, name, case_id)
+            targets, test_id = driver.case_control(rel, name, case_id, root)
             controls.append((case_id, targets, test_id))
     return decisions, controls

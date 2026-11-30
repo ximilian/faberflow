@@ -302,9 +302,17 @@ def default_config(
     return FaberflowConfig(
         project_name=project_name,
         language=LanguageConfig(
-            name=language, test_command=driver.default_test_command
+            name=language,
+            test_command=driver.default_test_command,
+            test_timeout_seconds=driver.default_test_timeout,
         ),
-        sandbox=SandboxConfig(sdks=list(driver.default_sdks)),
+        sandbox=SandboxConfig(
+            sdks=list(driver.default_sdks),
+            apt_packages=[
+                *SandboxConfig().apt_packages,
+                *driver.default_apt_packages,
+            ],
+        ),
     )
 
 
