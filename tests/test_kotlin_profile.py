@@ -95,11 +95,6 @@ def test_failed_test_ids_are_stable() -> None:
     assert PROFILE.failed_test_ids(PASSED) == frozenset()
 
 
-def test_not_implemented_sources() -> None:
-    assert PROFILE.not_implemented_sources(NOT_IMPLEMENTED) == {"Counter.kt"}
-    assert PROFILE.not_implemented_sources(ASSERTION) == frozenset()
-
-
 def test_kotlin_defaults_in_new_projects() -> None:
     config = default_config("kotlin", "demo")
     assert config.language.test_command.startswith("./gradlew ")

@@ -26,8 +26,8 @@ from faberflow.provider_errors import ProviderRequestError
 from faberflow.state import (
     ENUM_TYPES,
     STATE_TYPES,
-    SyntaxIssue,
-    TestAmendment,
+    Roadblock,
+    TaskReviewVerdict,
     TestCase,
     TestPlan,
 )
@@ -189,7 +189,7 @@ def test_audit_log_files_and_concurrency(tmp_path: Path) -> None:
         assert all(json.loads(line)["task_id"] == task for line in lines)
 
 
-OP = "s1:t-add:phase_green:0"
+OP = "s1:t-add:tdd_build:0"
 
 
 def _summary(result: str) -> dict:
@@ -366,10 +366,15 @@ def test_operation_events_trace_every_outcome(git_repo: Path) -> None:
 @pytest.mark.parametrize(
     "value",
     [
-        TestAmendment(
-            case_id="T1-capacity",
-            filepath="tests/test_mod.py",
-            reason="the done issue's overrun is not counted",
+        Roadblock(
+            kind="environment",
+            details="tests/conftest.py imports a removed module",
+            attempts="stubbed the import",
+        ),
+        TaskReviewVerdict(
+            approved=False,
+            summary="the tests only check that the function exists",
+            reasons=["test_capacity asserts `is not None`"],
         ),
         TestPlan(
             task_id="t1",
@@ -429,7 +434,7 @@ def test_records_are_models_aware_and_carry_the_invocation(
     log.task(
         "t-add",
         "node_end",
-        update={"issue": SyntaxIssue(filepath="a.py", message="ok")},
+        update={"roadblock": Roadblock(kind="plan", details="ok")},
     )
     (record,) = [
         json.loads(line)
@@ -438,5 +443,5 @@ def test_records_are_models_aware_and_carry_the_invocation(
         .splitlines()
     ]
     assert record["invocation"] == INVOCATION
-    assert record["update"]["issue"]["message"] == "ok"
+    assert record["update"]["roadblock"]["details"] == "ok"
     assert record["task_id"] == "t-add" and record["event"] == "node_end"

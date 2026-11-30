@@ -99,7 +99,20 @@ PLAN_OFFLINE_NOTE = (
     "the previous attempt ran out of exploration budget and answered with "
     "stand-in text; the files it read are included below"
 )
-ENVIRONMENT_RECOVERIES = (RecoveryKind.INFRA, RecoveryKind.HALTED)
+ENVIRONMENT_RECOVERIES = (
+    RecoveryKind.INFRA,
+    RecoveryKind.HALTED,
+    RecoveryKind.ENVIRONMENT_ROADBLOCK,
+)
+# Outcomes of a suite that could not run to a per-test verdict: no test id
+# was reported, so no later run can be compared with it.
+UNUSABLE_BASELINE = (TestOutcome.COMPILATION_ERROR, TestOutcome.RUNTIME_ERROR)
+LEGACY_TASK_FIELDS = frozenset({"red_retries", "green_retries", "phase"})
+LEGACY_TASK_ERROR = (
+    "This task was started by an earlier Faberflow that built tasks in "
+    "separate red/green phases, and its saved state cannot be resumed. Abort "
+    "the task (or start the feature again) to rebuild it."
+)
 
 
 def environment_blocked(records: dict[str, TaskRecord]) -> bool:
@@ -229,9 +242,10 @@ def baseline_diagnostics(
         "when an existing public-API test pins its `__all__`, and let the "
         "facade task update both `__init__.py` and that test). Keep contracts "
         "on other existing modules whose new methods, properties or types "
-        "`PhaseRed` tests will call. If a contract extends a module's public "
-        "API, the task that owns that module must also own the test asserting "
-        "it, and that task must merge before any other change to the module."
+        "the builder's tests will call. If a contract extends a module's "
+        "public API, the task that owns that module must also own the test "
+        "asserting it, and that task must merge before any other change to "
+        "the module."
     )
     return "\n".join(lines)
 
@@ -308,6 +322,15 @@ def child_record(
         thread_config(task_thread_id(session_id, record.task_id))
     )
     values: dict[str, Any] = snapshot.values or {}
+    if LEGACY_TASK_FIELDS & values.keys():
+        return record.model_copy(
+            update={
+                "status": TaskStatus.BLOCKED,
+                "error": LEGACY_TASK_ERROR,
+                "recovery": None,
+                "updated_at": utcnow(),
+            }
+        )
     if not values:
         return record.model_copy(
             update={
@@ -676,6 +699,30 @@ def build_master_graph(
             if paused is not None:
                 paused["recovery"].worktree = str(wt)
                 return paused
+            base = rt.config.git.base_branch
+            unreadable = (
+                before.result.outcome in UNUSABLE_BASELINE
+                and not failed_test_ids(before.result, rt.driver.test_profile)
+            )
+            if unreadable:
+                # Every task would fail the same way before writing a line,
+                # and its agent could not fix it (the broken file is not
+                # theirs), so stop before spending any tokens. The planning
+                # base is pinned, so the fix goes on the base branch and the
+                # session starts again.
+                return {
+                    "latest_test_result": before.result,
+                    "phase": MasterPhase.ABORTED,
+                    "error": (
+                        f"The existing test suite on {base} cannot run "
+                        f"({before.result.outcome.value}), so no task could "
+                        "verify its work. Fix the repository (for example a "
+                        "stale conftest or fixture that imports removed "
+                        f"code), commit it to {base} and start the session "
+                        f"again.\n\n{before.result.output}"
+                    ),
+                    "route": END,
+                }
             baseline = SuiteBaseline(
                 commit=state.planning_base,
                 outcome=before.result.outcome,
@@ -861,6 +908,7 @@ def build_master_graph(
             "software_architect",
             GATE_TASK_APPROVAL,
             GATE_MERGE_CONFLICT,
+            END,
         ):
             return state.route
         return dispatch_or_route(state)
@@ -887,6 +935,14 @@ def build_master_graph(
         )
         try:
             snapshot = task_graph.get_state(config)
+            if snapshot.values and LEGACY_TASK_FIELDS & snapshot.values.keys():
+                return {
+                    "tasks": {
+                        task_id: child_record(
+                            task_graph, dispatch.session_id, record
+                        )
+                    }
+                }
             if snapshot.values and snapshot.next == (HUMAN_BLOCKER_GATE,):
                 return {
                     "tasks": {
@@ -1503,6 +1559,7 @@ def build_master_graph(
         "software_architect",
         GATE_TASK_APPROVAL,
         GATE_MERGE_CONFLICT,
+        END,
     ]
     graph.add_edge(START, "context_resolver")
     graph.add_edge("context_resolver", "business_analyst")

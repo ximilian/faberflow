@@ -54,7 +54,6 @@ from tests.conftest import (
     RunnerFaults,
     git,
     invoke_tool,
-    report,
     script_architect,
 )
 
@@ -70,7 +69,7 @@ def saver(project: ProjectPaths) -> Iterator[SqliteSaver]:
 @pytest.fixture
 def runtime(project: ProjectPaths, fake_suite: FakeSuite) -> Runtime:
     config = load_config(project)
-    config.limits.max_green_retries = 2
+    config.limits.max_build_retries = 2
     return Runtime(project, config, fake_suite)  # type: ignore[arg-type]
 
 
@@ -242,38 +241,38 @@ def test_setup_replay_after_commit_does_not_duplicate(
     assert sum("pre-stub" in s for s in subjects) == 1
 
 
-def test_green_cannot_pass_by_rewriting_tests(
+def test_builder_cannot_step_outside_its_files(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
     graphs = build_graphs(runtime, saver)
     fake_suite.ops = ("add",)
+    original = fake_suite.builder
 
-    def cheating_green(
-        task, contracts, plan, notes, file_cache, feedback, config, audit=None
-    ):
+    def overreaching(task, contracts, plan, feedback, config, audit=None):
+        run = original(task, contracts, plan, feedback, config, audit)
         worktree = Path(config["configurable"]["worktree_path"])
-        with pytest.raises(WriteRestrictedError):
-            invoke_tool(
-                "write_whole_file",
-                config,
-                filepath=task.test_files[0],
-                content="def test_add():\n    assert True\n",
-            )
+        # The tools refuse files the plan did not give this task.
+        for rel in ("tests/test_other.py", "calc/mul.py", "pyproject.toml"):
+            with pytest.raises(WriteRestrictedError):
+                invoke_tool(
+                    "write_whole_file",
+                    config,
+                    filepath=rel,
+                    content="def test_add():\n    assert True\n",
+                )
         # Out-of-band edits are caught by the change check before any commit.
-        (worktree / task.test_files[0]).write_text(
-            "def test_add():\n    assert True\n"
-        )
-        return report("cheated")
+        (worktree / "calc" / "other.py").write_text("X = 1\n")
+        return run
 
-    fake_suite.phase_green = cheating_green  # type: ignore[method-assign]
+    fake_suite.builder = overreaching  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
     _approve_plan(graphs)
     assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_BLOCKED_TASKS,)
     record = _state(graphs).tasks["t-add"]
     assert record.status is TaskStatus.BLOCKED
-    assert "tests/test_add.py" in record.error
+    assert "calc/other.py" in record.error
     worktree = runtime.paths.task_worktree(SESSION, "t-add")
-    assert "green phase" not in git(worktree, "log", "--format=%s")
+    assert "tdd build" not in git(worktree, "log", "--format=%s")
 
 
 def test_writer_cannot_change_tests_and_approval_binds_commit(
@@ -321,7 +320,7 @@ def test_failed_task_prevents_completion(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
     graphs = build_graphs(runtime, saver)
-    fake_suite.green_failures["t-mul"] = 10
+    fake_suite.build_failures["t-mul"] = 10
     start_master(graphs, SESSION, "objective")
     _approve_plan(graphs)
     blocked = list_blocked_tasks(graphs, saver, SESSION)
@@ -381,7 +380,7 @@ def test_blocked_task_does_not_stop_siblings_and_resumes(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
     graphs = build_graphs(runtime, saver)
-    fake_suite.green_failures["t-mul"] = 10
+    fake_suite.build_failures["t-mul"] = 10
     start_master(graphs, SESSION, "objective")
     _approve_plan(graphs)
 
@@ -395,9 +394,9 @@ def test_blocked_task_does_not_stop_siblings_and_resumes(
     assert [(b.task_id, b.node, b.is_interrupt) for b in blocked] == [
         ("t-mul", "human_blocker_gate", True)
     ]
-    assert "PhaseGreen attempts" in blocked[0].reason
+    assert "sent back to the builder 2 times" in blocked[0].reason
 
-    fake_suite.green_failures["t-mul"] = 0
+    fake_suite.build_failures["t-mul"] = 0
     child = resume_task(
         graphs,
         blocked[0],
@@ -410,7 +409,7 @@ def test_blocked_task_does_not_stop_siblings_and_resumes(
         "retry",
         "use multiplication",
     )
-    assert "PhaseGreen attempts" in decision["reason"]
+    assert "sent back to the builder 2 times" in decision["reason"]
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_INTEGRATION,)
     assert _state(graphs).merged == ["t-add", "t-mul"]
@@ -423,26 +422,29 @@ def test_disjoint_tasks_run_in_parallel_and_a_blocked_one_recovers(
     fake_suite.ops = ("add", "mul", "sub", "pow")
     fake_suite.disjoint = True
     fake_suite.register_in_registry = False
-    fake_suite.green_failures["t-sub"] = 10
+    fake_suite.build_failures["t-sub"] = 10
     # The first wave can only pass this barrier if it really runs at once.
     first_wave = threading.Barrier(3, timeout=30)
     lock = threading.Lock()
     flight = {"now": 0, "peak": 0}
-    original_red = fake_suite.phase_red
+    waited: set[str] = set()
+    original_builder = fake_suite.builder
 
-    def red(task, *args, **kwargs):
+    def build(task, *args, **kwargs):
         with lock:
             flight["now"] += 1
             flight["peak"] = max(flight["peak"], flight["now"])
         try:
-            if task.task_id != "t-pow":
+            # Only a task's first build is part of the wave.
+            if task.task_id != "t-pow" and task.task_id not in waited:
+                waited.add(task.task_id)
                 first_wave.wait()
-            return original_red(task, *args, **kwargs)
+            return original_builder(task, *args, **kwargs)
         finally:
             with lock:
                 flight["now"] -= 1
 
-    fake_suite.phase_red = red  # type: ignore[method-assign]
+    fake_suite.builder = build  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
     _approve_plan(graphs)
 
@@ -464,7 +466,7 @@ def test_disjoint_tasks_run_in_parallel_and_a_blocked_one_recovers(
 
     blocked = list_blocked_tasks(graphs, saver, SESSION)
     assert [b.task_id for b in blocked] == ["t-sub"]
-    fake_suite.green_failures["t-sub"] = 0
+    fake_suite.build_failures["t-sub"] = 0
     resume_task(graphs, blocked[0], HumanDecision(action="retry"))
     assert tuple(continue_master(graphs, SESSION).next) == (GATE_INTEGRATION,)
     assert sorted(_state(graphs).merged) == ["t-add", "t-mul", "t-pow", "t-sub"]
@@ -474,7 +476,7 @@ def test_reset_worktree_redispatches_task(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
     graphs = build_graphs(runtime, saver)
-    fake_suite.green_failures["t-mul"] = 10
+    fake_suite.build_failures["t-mul"] = 10
     start_master(graphs, SESSION, "objective")
     _approve_plan(graphs)
     worktree = runtime.paths.task_worktree(SESSION, "t-mul")
@@ -488,7 +490,7 @@ def test_reset_worktree_redispatches_task(
     assert not worktree.exists()
     (reset,) = _of(_events(runtime), "task_reset")
     assert reset["task_id"] == "t-mul" and reset["dirty"] is True
-    assert "PhaseGreen attempts" in reset["error"]
+    assert "sent back to the builder 2 times" in reset["error"]
     assert (
         graphs.task.get_state(
             {"configurable": {"thread_id": f"{SESSION}:task:t-mul"}}
@@ -496,7 +498,7 @@ def test_reset_worktree_redispatches_task(
         == {}
     )
 
-    fake_suite.green_failures["t-mul"] = 0
+    fake_suite.build_failures["t-mul"] = 0
     snapshot = continue_master(graphs, SESSION)
     assert tuple(snapshot.next) == (GATE_INTEGRATION,)
     assert not (worktree / "junk.txt").exists()
@@ -652,7 +654,7 @@ def test_setup_runs_the_suite_before_committing_a_stub(
     )
     assert git(setup, "status", "--porcelain") == ""
     # No task ever started, so the failure was never blamed on one.
-    assert not [c for c in fake_suite.calls if c[0].startswith("phase_")]
+    assert not [c for c in fake_suite.calls if c[0] == "builder"]
 
 
 def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task(
@@ -685,7 +687,7 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "pin the registry API")
     original_architect = fake_suite.software_architect
-    original_red = fake_suite.phase_red
+    original_builder = fake_suite.builder
 
     def architect(
         objective,
@@ -722,8 +724,8 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
         ]
         return AgentRun(output=plan.model_copy(update={"tasks": tasks}))
 
-    def red(task, contracts, plan, feedback, config, audit=None):
-        run = original_red(task, contracts, plan, feedback, config, audit)
+    def build(task, contracts, plan, feedback, config, audit=None):
+        run = original_builder(task, contracts, plan, feedback, config, audit)
         if task.task_id == "t-mul":
             # The task updates the test it owns so it passes in its own
             # worktree; the unmerged base version stays in integration.
@@ -745,7 +747,7 @@ def test_reconciliation_pauses_when_the_failing_test_belongs_to_an_unmerged_task
         return run
 
     fake_suite.software_architect = architect  # type: ignore[method-assign]
-    fake_suite.phase_red = red  # type: ignore[method-assign]
+    fake_suite.builder = build  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
     _approve_plan(graphs)
 
@@ -1135,26 +1137,33 @@ def test_trail_ties_events_to_checkpoints_commits_and_decisions(
     assert {e["thread_id"] for e in _of(task, "node_end")} == {
         f"{SESSION}:task:t-add"
     }
-    red = next(e for e in _of(task, "node_start") if e["node"] == "verify_red")
-    red_end = next(
-        e for e in _of(task, "node_end") if e["node"] == "verify_red"
+    verify = next(
+        e for e in _of(task, "node_start") if e["node"] == "verify_task"
     )
-    assert red["head"] and red["head"] != red_end["head"]  # red commit made
+    verified = next(
+        e for e in _of(task, "node_end") if e["node"] == "verify_task"
+    )
+    assert verify["head"] and verify["head"] != verified["head"]  # commit made
     # Attempt counters travel with node_start so the live view can show them.
-    # The fixture lowers the green ceiling to 2, so the emitted limit follows.
-    assert red["retries"]["green"] == [0, 2]
-    assert red["retries"]["red"] == [0, 3]
-    assert "plan" not in red["retries"]
-    assert red_end["update"]["route"] == "phase_green"
-    run = next(e for e in _of(task, "test_run") if e["source"] == "verify_red")
-    assert "tests/test_add.py" in run["raw_output"]
-    assert run["outcome"] != "passed" and run["targets"] == [
+    # The fixture lowers the build ceiling to 2, so the emitted limit follows.
+    assert verify["retries"]["build"] == [0, 2]
+    assert verify["retries"]["review"] == [0, 2]
+    assert "plan" not in verify["retries"]
+    assert verified["update"]["route"] == "review_task"
+    run = next(e for e in _of(task, "test_run") if e["source"] == "verify_task")
+    assert "1 passed" in run["raw_output"]
+    assert run["outcome"] == "passed" and run["targets"] == [
         "tests/test_add.py"
     ]
     worktree = runtime.paths.task_worktree(SESSION, "t-add")
     assert run["operation"] in git(worktree, "log", "--format=%B")
-    (tool,) = [e for e in _of(task, "tool_call") if e["source"] == "phase_red"]
-    assert tool["operation"].startswith(f"{SESSION}:t-add:phase_red:")
+    tools = [e for e in _of(task, "tool_call") if e["source"] == "tdd_build"]
+    assert tools
+    assert all(
+        e["operation"].startswith(f"{SESSION}:t-add:tdd_build:") for e in tools
+    )
+    # The builder's own test runs are attributed to it, not to verification.
+    assert any(e["source"] == "tdd_build" for e in _of(task, "test_run"))
 
     values = master_snapshot(graphs, SESSION).values
     assert values["latest_test_result"].raw_output == ""
@@ -1598,3 +1607,85 @@ def test_invalid_test_plans_are_retried_then_block_approval(
     continue_master(graphs, SESSION)
     assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_TASK_APPROVAL,)
     assert not _state(graphs).tasks
+
+
+def test_an_unusable_baseline_suite_aborts_before_any_task_starts(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """Every task would fail on a conftest none of them owns."""
+    root = runtime.paths.root
+    (root / "tests" / "conftest.py").write_text("import removed_module\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "stale conftest")
+    graphs = build_graphs(runtime, saver)
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    state = _state(graphs)
+    assert state.phase is MasterPhase.ABORTED
+    assert tuple(master_snapshot(graphs, SESSION).next) == ()
+    assert "cannot run (compilation_error)" in state.error
+    assert "conftest" in state.error and "removed_module" in state.error
+    assert "commit it to main" in state.error
+    # No agent ran, no stub was committed, nothing was left half-done.
+    assert [c for c in fake_suite.calls if c[0] == "builder"] == []
+    setup = runtime.paths.setup_worktree(SESSION)
+    assert "pre-stub" not in git(setup, "log", "--format=%s")
+    assert git(setup, "status", "--porcelain") == ""
+    assert state.setup_baseline is None
+
+
+def test_a_baseline_with_one_broken_test_module_is_still_comparable(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A collection error that names its test has ids: later runs can diff."""
+    root = runtime.paths.root
+    (root / "tests" / "test_old.py").write_text("import removed_module\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "old broken test")
+    graphs = build_graphs(runtime, saver)
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    state = _state(graphs)
+    assert state.phase is not MasterPhase.ABORTED
+    assert state.setup_baseline is not None
+    assert state.setup_baseline.outcome is TestOutcome.COMPILATION_ERROR
+    assert state.setup_baseline.failing == ["tests/test_old.py"]
+    assert [c for c in fake_suite.calls if c[0] == "builder"] != []
+
+
+def test_a_task_thread_from_the_red_green_pipeline_is_refused(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from faberflow.graph.master_graph import LEGACY_TASK_ERROR
+
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    original = graphs.task.get_state
+
+    def legacy(config, *args, **kwargs):
+        if config["configurable"]["thread_id"].endswith(":t-add"):
+            return SimpleNamespace(
+                values={"red_retries": 1, "phase": "green"},
+                next=("verify_green",),
+                tasks=(),
+            )
+        return original(config, *args, **kwargs)
+
+    monkeypatch.setattr(graphs.task, "get_state", legacy)
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    record = _state(graphs).tasks["t-add"]
+    assert record.status is TaskStatus.BLOCKED
+    assert record.error == LEGACY_TASK_ERROR
+    assert "separate red/green phases" in record.error
+    assert record.recovery is None
+    # Nothing ran on the old thread's behalf.
+    assert [c for c in fake_suite.calls if c[0] == "builder"] == []

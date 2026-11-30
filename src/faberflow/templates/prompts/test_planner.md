@@ -15,6 +15,12 @@ Rules:
   text) whenever the outcome has one; compute it carefully, because a wrong expected value becomes
   a wrong test. Leave it empty when the outcome has no single literal.
 - Use `kind: error` for cases that assert a failure (an exception, an error return).
+- Group the cases of a task into `batch`es numbered from 1 without gaps: the builder writes, passes
+  and refactors one batch before starting the next. Put three to five related cases in a batch,
+  foundations and happy paths before edge and error cases. A task with fewer than six cases may
+  use a single batch.
+- The builder's tests and a reviewer are held to your `expected` literals: make them concrete
+  values (`"3600"`, `"SchemaVersionError"`), never a bare `"True"` or a restatement of the `then`.
 - Plan only behaviour reachable through the task's owned modules and contracted symbols. Keep the
   cases minimal: one per behaviour, no duplicates, no tests of other tasks' modules.
 - Your tools are read-only; use them only to check existing behaviour the cases depend on.

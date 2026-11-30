@@ -475,9 +475,8 @@ def rule_stuck_retries(ev: Evidence) -> Iterator[Finding]:
         spent = [
             f"{name} {used}/{cap}"
             for name, used, cap in (
-                ("red", state.red_retries, limits.max_red_retries),
-                ("green", state.green_retries, limits.max_green_retries),
-                ("syntax", state.syntax_retries, limits.max_syntax_retries),
+                ("build", state.build_retries, limits.max_build_retries),
+                ("review", state.reviews_used, ev.config.recovery.max_reviews),
             )
             if used >= cap
         ]
@@ -778,37 +777,68 @@ def rule_run_deadline(ev: Evidence) -> Iterator[Finding]:
         )
 
 
-def rule_amendment_rejected(ev: Evidence) -> Iterator[Finding]:
-    """The independent reviewer rejected the builder's test amendment."""
+def rule_review_rejected(ev: Evidence) -> Iterator[Finding]:
+    """The independent reviewer rejected the builder's finished task."""
     for task_id, state in _unfinished(ev):
-        verdict = state.amendment_review
+        verdict = state.review
         if verdict is None or verdict.approved:
             continue
         reasons = "; ".join(_clip(r) for r in verdict.reasons[:3])
         yield Finding(
-            rule="amendment-rejected",
+            rule="review-rejected",
             severity="warning",
             task_id=task_id,
             title=(
-                f"Test amendment rejected by review: "
-                f"{_clip(verdict.summary, 100)}"
+                f"Task review rejected the work: {_clip(verdict.summary, 100)}"
             ),
             evidence=_refs(
                 [
                     e
                     for e in _by(ev, "structured_output")
                     if e.task_id == task_id
-                    and e.record.get("schema") == "AmendmentVerdict"
+                    and e.record.get("schema") == "TaskReviewVerdict"
                 ][-1:]
             ),
             remedy=(
-                f"{reasons + ' ' if reasons else ''}The accepted tests were "
-                "restored. If the test really is wrong, fix it in the task "
-                "worktree and resume: human test changes are accepted as-is."
+                f"{reasons + ' ' if reasons else ''}The builder is sent back "
+                "with these reasons. If the reviewer is wrong, resume to "
+                "accept the work as it is."
             ),
             command=(
                 "faberflow run --resume" if _resumable(ev, task_id) else None
             ),
+            worktree=_worktree(ev, task_id),
+        )
+
+
+def rule_roadblock(ev: Evidence) -> Iterator[Finding]:
+    """The builder stopped on a blocker outside the files it owns."""
+    kinds = (
+        RecoveryKind.ENVIRONMENT_ROADBLOCK,
+        RecoveryKind.PLAN_ROADBLOCK,
+    )
+    for task_id, state in _unfinished(ev):
+        recovery = state.recovery
+        if recovery is None or recovery.kind not in kinds:
+            continue
+        found = state.roadblock
+        yield Finding(
+            rule="roadblock",
+            severity="error",
+            task_id=task_id,
+            title=(
+                f"The builder reported a {found.kind if found else 'blocking'}"
+                f" roadblock: {_clip(found.details, 160) if found else ''}"
+            ).rstrip(": "),
+            evidence=_refs(
+                [e for e in _by(ev, "roadblock") if e.task_id == task_id][-1:]
+            ),
+            remedy=(
+                "Fix the repository (a stale fixture, a missing dependency) "
+                "or the plan, then resume; retry with guidance if the builder "
+                "should work around it. The scratchpad holds what it tried."
+            ),
+            command="faberflow run --resume",
             worktree=_worktree(ev, task_id),
         )
 
@@ -1071,7 +1101,8 @@ RULES: tuple[Rule, ...] = (
     rule_run_deadline,
     rule_repeated_reads,
     rule_planning_exhausted,
-    rule_amendment_rejected,
+    rule_review_rejected,
+    rule_roadblock,
     rule_output_truncated,
     rule_contract_violation,
     rule_write_restricted,
@@ -1159,10 +1190,10 @@ def _excerpt(event: LogEvent) -> str:
         case "tool_call":
             tool = record.get("tool")
             # Successful read_file outputs hold raw repository files; export
-            # only the receipt unless the call failed or amended a test.
+            # only the receipt unless the call failed.
             body = (
                 record.get("output", "")
-                if record.get("error") or tool == "amend_test"
+                if record.get("error")
                 else record.get("receipt", "")
             )
             return f"{tool}: {body}" if body else ""
@@ -1217,9 +1248,8 @@ def _header(ev: Evidence) -> list[str]:
         f"- Log scope: {scope}",
         f"- Language: {ev.config.language.name}",
         f"- Models: {_models(ev.config)}",
-        f"- Limits: red={limits.max_red_retries} "
-        f"green={limits.max_green_retries} "
-        f"syntax={limits.max_syntax_retries} "
+        f"- Limits: build={limits.max_build_retries} "
+        f"review={ev.config.recovery.max_reviews} "
         f"reconcile={limits.max_reconcile_retries}",
     ]
 
@@ -1253,18 +1283,17 @@ def _tasks_section(ev: Evidence) -> list[str]:
             parts.append(f"recovery={record.recovery}")
         if state is not None:
             parts += [
-                f"phase={state.phase}",
-                f"retries red/green/syntax="
-                f"{state.red_retries}/{state.green_retries}/{state.syntax_retries}",
+                f"retries build/review="
+                f"{state.build_retries}/{state.reviews_used}",
                 f"stop_cause={state.last_stop_cause}",
                 f"mutates={', '.join(state.task.mutates_modules)}",
                 f"tests={', '.join(state.task.test_files)}",
             ]
-            if state.amendment_review is not None:
-                review = state.amendment_review
+            if state.review is not None:
+                review = state.review
                 verdict = "approved" if review.approved else "rejected"
                 summary = _clip(review.summary, 120)
-                parts.append(f"amendment_review={verdict}:{summary}")
+                parts.append(f"review={verdict}:{summary}")
             if state.blocker_reason:
                 parts.append(f"blocker={_clip(state.blocker_reason, 300)}")
         lines.append(f"- `{task_id}`: " + "; ".join(parts))

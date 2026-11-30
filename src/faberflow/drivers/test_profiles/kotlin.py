@@ -17,7 +17,7 @@ from faberflow.state import TestOutcome
 _FAILED_LINE = re.compile(r"^(?P<cls>\S[^\n]*?) > (?P<name>.+?) FAILED$")
 _TASK_LINE = re.compile(r"^> Task (?P<path>\S+)(?: (?P<status>[A-Z-]+))?$")
 _COMPILE = re.compile(
-    r"^e: |^error: |Compilation error|Unresolved reference|"
+    r"^e: file:|^error: |Compilation error|Unresolved reference|"
     r"Execution failed for task '[^']*compile\w*'|"
     r"> Task \S*compile\w* FAILED",
     re.MULTILINE,
@@ -33,6 +33,7 @@ _INFRA = re.compile(
     r"Could not install Gradle distribution|"
     r"Could not find or load main class org\.gradle|"
     r"gradlew: (?:No such file|Permission denied|not found)|"
+    r"daemon has terminated unexpectedly|"
     r"Connection (?:refused|timed out|reset)|UnknownHostException|"
     r"Could not create service of type|Unable to start the daemon|"
     r"Plugin \[id: '[^']+'\] was not found|"
@@ -138,14 +139,6 @@ class KotlinTestProfile(TestProfile):
 
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(test_id for test_id, _ in _failures(output))
-
-    def not_implemented_sources(self, output: str) -> frozenset[str]:
-        sources: set[str] = set()
-        for line in output.splitlines():
-            if "NotImplementedError" not in line:
-                continue
-            sources.update(re.findall(r"\bat (\S+\.kts?):\d+", line))
-        return frozenset(sources)
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:

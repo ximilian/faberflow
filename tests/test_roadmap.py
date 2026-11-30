@@ -679,8 +679,9 @@ def test_cli_roadmap_run_resume_unblocks_the_active_feature(
     assert gate_paused.exit_code == 0, gate_paused.output
     assert "Re-run faberflow roadmap run to continue." in gate_paused.output
 
-    runner_faults.infra_on = {2}
-    fake_suite.green_failures["t-add"] = 10
+    fake_suite.run_tests = False
+    runner_faults.infra_on = {1}
+    fake_suite.build_failures["t-add"] = 10
     _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
     paused = cli.invoke(app, ["roadmap", "run"])
     assert paused.exit_code == 1, paused.output
@@ -704,7 +705,7 @@ def test_cli_roadmap_run_resume_unblocks_the_active_feature(
     assert doc.exit_code == 0, doc.output
     assert "faberflow roadmap run --resume" in doc.output
 
-    fake_suite.green_failures["t-add"] = 0
+    fake_suite.build_failures["t-add"] = 0
     _scripted_questionary(
         monkeypatch,
         {

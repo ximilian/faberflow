@@ -112,6 +112,7 @@ class Runtime:
         worktree: Path | str,
         policy: AccessPolicy,
         dependency_root: Path | str | None = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> RunnableConfig:
         shared = dependency_root
         if (
@@ -126,6 +127,7 @@ class Runtime:
                 FORMATTER_KEY: self.config.language.formatter,
                 POLICY_KEY: policy,
                 DEPENDENCY_ROOT_KEY: str(shared) if shared else None,
+                **(extra or {}),
             }
         }
 
@@ -202,14 +204,13 @@ def _retry_fields(rt: Runtime, state: Any) -> dict[str, list[int]]:
 
     Emitted on `node_start`, so a counter means "attempts spent before this
     node". The full mapping is always sent, zeros included, so a counter that
-    reset (e.g. `syntax_retries` after a clean parse) replaces a stale value
+    reset (e.g. after a human decision) replaces a stale value
     instead of leaving it on screen. The renderer hides the zeros.
     """
     limits = rt.limits
     pairs = {
-        "red": ("red_retries", limits.max_red_retries),
-        "green": ("green_retries", limits.max_green_retries),
-        "syntax": ("syntax_retries", limits.max_syntax_retries),
+        "build": ("build_retries", limits.max_build_retries),
+        "review": ("reviews_used", rt.config.recovery.max_reviews),
         "plan": ("plan_attempts", MAX_PLAN_ATTEMPTS),
         "reconcile": ("reconcile_retries", limits.max_reconcile_retries),
     }

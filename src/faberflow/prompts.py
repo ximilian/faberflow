@@ -11,13 +11,24 @@ PROMPT_NAMES = (
     "software_architect",
     "test_planner",
     "builder",
+    "reconciliation",
+    "technical_writer",
+    "task_review",
+)
+
+
+# Prompts of agents that no longer exist (the red/green pipeline, and the
+# failure reviewer and test repairer before it). Faberflow rewrites its own
+# prompt files on install, so leftovers are removed rather than left to look
+# live.
+RETIRED_PROMPTS = (
     "phase_red",
     "phase_green",
     "syntax_recovery",
     "phase_refactor",
-    "reconciliation",
-    "technical_writer",
     "amendment_review",
+    "failure_review",
+    "test_repair",
 )
 
 

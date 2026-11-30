@@ -42,20 +42,22 @@ the existing suite is sent back with the approved plan attached, to be revised r
 
 ## 2. Blocked tasks (TDD runs unattended until then)
 
-Each task goes red, green, refactor in its own worktree
-(`.faberflow/worktrees/<session>/<task>`). Watch it with `faberflow status`. The live progress line
-shows the attempts already spent against their ceilings (`↻ g2/5 · s1/3`), so a task approaching a
+One builder agent owns each task in its own worktree
+(`.faberflow/worktrees/<session>/<task>`): it writes the tests, implements the modules and
+refactors in one run, then deterministic checks and an independent review decide whether the work
+is done. Watch it with `faberflow status`. The live progress line shows the attempts already spent
+against their ceilings (`↻ b2/3 · r1/2`: builds sent back, reviews used), so a task approaching a
 limit is visible before it blocks. When the table shows blocked tasks, `faberflow run --resume`
-lists them:
+lists them and shows the builder's scratchpad (progress, decisions, roadblocks) beside the reason:
 
 | Blocker | What to do |
 | --- | --- |
-| Red rejected / green attempts exhausted / syntax ceiling | Read the reason and inspect the worktree. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified), or `abort` |
-| Red rejected: tests reach not-implemented stubs of modules the task does not own | The tests exercise another task's work, which no change in this task can finish. `retry` asking for tests of the owned modules only, or merge the owning task's completed branch into the task worktree, commit, and `resume`. If the task really needs that work, the plan is missing a `depends_on` |
-| Red rejected: tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`, Kotlin `@Tag("T1-…")`), or a tag names a case the plan does not have. `retry` with guidance, or tag the tests yourself and `resume` |
-| The builder amended a test away from the approved test plan | During Green the builder corrected a test with `amend_test` so that it no longer asserts the case's planned `expected` value. The blocker shows the diff and the amendment's checks. If the plan was wrong, `resume` keeps the amendment as the accepted test; `retry` discards it and runs Green again against the accepted tests |
-| Test amendment rejected / review allowance exhausted | An amendment failed its checks (changed another case, removed or skipped a test, emptied assertions, or passes against the original stubs) or the independent `amendment_review` rejected it. The accepted tests were restored and the attempt counted as a Green retry. If the test really is wrong, fix it in the worktree and `resume`: test changes you leave in place are accepted as-is |
-| PhaseGreen edited nothing twice, or the same failure repeated | If the tests still fail on the untouched stubs (`NotImplementedError`), the agent never reached the writing step: check its log for repeated fruitless searches, raise `llm.max_tool_iterations` or `limits.max_investigation_calls`, or implement the owned modules yourself and `resume`. Otherwise inspect the worktree against the acceptance criteria and the test plan, fix whichever is wrong (a test fix is accepted when you `resume`), or `retry` with guidance |
+| Sent back to the builder N times and still failing | The reason names the last failed check (syntax, interface, case coverage, failing tests, or a review rejection) with its output. Inspect the worktree and the scratchpad. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified, with fresh budgets), or `abort` |
+| The builder reported an `environment` roadblock | Something outside the task's files stopped it, with no retry spent: typically a shared fixture or `conftest` that fails to import, a missing dependency or an unrunnable test command. The reason is the builder's own diagnosis and what it tried. Fix the repository (in the task worktree, or on the base branch and then reset the task), then `resume`, or `retry` with guidance. While it is pending, dependants of the task are not started |
+| The builder reported a `plan` roadblock | The approved plan or a contract cannot be built as written (for example an expected value that contradicts its criterion). Decide: `retry` with guidance that settles it, fix the worktree and `resume`, or `abort` and restart the feature with a corrected plan. Other independent tasks keep running |
+| Tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`, Kotlin `@Tag("T1-…")`), or a tag names a case the plan does not have. The builder is told each time; if it keeps failing, `retry` with guidance, or tag the tests yourself and `resume` |
+| Files outside the task changed | Something wrote a file the task does not own (the reason names it). Revert it in the worktree and `resume` |
+| Task review could not conclude (allowance spent, no verdict, run failed) | The reason carries the evidence (diff, stub control, expected-value notes). `resume` accepts the work as it is; `retry` sends it back to the builder with your guidance |
 | Model output hit token limit (`output_truncated`) | The model exhausted `max_tokens` (often in reasoning tokens) before calling a tool or completing. Raise `llm.default.max_tokens` (or the agent's `max_tokens`) or `retry` with narrower guidance |
 | Test command could not start (or the Python toolchain/pytest is missing), or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification. A start failure stops the whole run with exit code 1 and no new tasks start; tasks that were still going stop before their next agent call (`halted`). After the fix, `faberflow run --resume` and pick *Resume all* |
 | Completed dependency branches cannot merge | In the dependant task worktree, run `git merge <dependency-branch>`, resolve the conflict and commit it. Then `resume` re-runs dependency setup; `abort` ends the task. No agent has run for this task yet. |
@@ -64,10 +66,6 @@ lists them:
 
 When a run stops with blocked tasks, `faberflow doctor -s <session>` reads the logs and state and
 reports likely causes with a fix for each (read-only, no LLM).
-
-Selecting an amendment blocker shows the diff and case evidence before asking for a decision.
-Shared edits, ambiguous assertions and inconclusive case-specific controls need a human decision.
-If the candidate changes while paused, its previous control and approval cannot be reused.
 
 A task whose `depends_on` tasks have not completed stays pending. If a dependency fails or is aborted,
 its dependants never start and the session aborts at reconciliation.

@@ -33,11 +33,11 @@ from faberflow.agents.runner import (
 )
 from faberflow.agents.suite import task_brief
 from faberflow.paths import ProjectPaths
-from faberflow.policy import AccessPolicy
 from faberflow.prompts import PROMPT_NAMES, PromptLibrary
 from faberflow.sanitize import RECEIPT_KEY
-from faberflow.state import AgentStopCause, RunOutcome, TestAmendment
-from faberflow.tools import Role, tools_for
+from faberflow.scratchpad import Scratchpad
+from faberflow.state import AgentStopCause, RunOutcome
+from faberflow.tools import SCRATCHPAD_KEY, Role, tools_for
 from tests.conftest import AgentReport, add_task, contract, plan_for
 
 
@@ -119,9 +119,9 @@ def test_agent_loop_executes_tools_with_receipts(
     events: list[tuple[str, dict]] = []
     agent = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="sys",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=10,
         audit=lambda e, f: events.append((e, f)),
     )
@@ -185,9 +185,9 @@ def test_written_file_content_reaches_the_trail(
     events: list[tuple[str, dict]] = []
     ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)), AgentReport)
@@ -236,9 +236,9 @@ def test_duplicate_tool_calls_in_same_turn_are_deduplicated(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_red",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path, writable=("test_a.py",)), AgentReport)
@@ -284,9 +284,9 @@ def test_cross_turn_duplicate_read_file_is_deduplicated_until_edit(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_red",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=6,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path, writable=("test_a.py",)), AgentReport)
@@ -323,9 +323,9 @@ def test_repeated_duplicate_reads_end_the_run_with_a_stall_diagnosis(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_red",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=20,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path), AgentReport)
@@ -362,9 +362,9 @@ def test_a_turn_that_edits_resets_the_stall_counter(
     )
     run = ToolCallingAgent(
         model,
-        name="phase_red",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=10,
     ).run("go", tool_config_for(tmp_path, writable=("test_a.py",)), AgentReport)
 
@@ -399,9 +399,9 @@ def test_a_degenerate_turn_ends_the_run_without_executing_it(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path), AgentReport)
@@ -441,9 +441,9 @@ def test_agent_nudges_once_on_length_truncation_then_exhausts(
     )
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
     assert run.outcome is RunOutcome.COMPLETED
@@ -459,9 +459,9 @@ def test_agent_nudges_once_on_length_truncation_then_exhausts(
     )
     run2 = ToolCallingAgent(
         model2,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
     assert run2.outcome is RunOutcome.EXHAUSTED
@@ -504,9 +504,9 @@ def test_investigation_limit_warns_then_stops_and_noop_write_does_not_reset(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=10,
         budget=budget,
         audit=lambda e, f: events.append((e, f)),
@@ -581,9 +581,9 @@ def test_investigation_limit_ignores_failed_reads_and_grants_write_only_turn(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_red",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=10,
         budget=budget,
         audit=lambda e, f: events.append((e, f)),
@@ -612,9 +612,9 @@ def test_investigation_limit_ignores_failed_reads_and_grants_write_only_turn(
     refused_events: list[tuple[str, dict]] = []
     refused = ToolCallingAgent(
         model_refused,
-        name="phase_red",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=10,
         budget=budget,
         audit=lambda e, f: refused_events.append((e, f)),
@@ -630,57 +630,107 @@ def test_investigation_limit_ignores_failed_reads_and_grants_write_only_turn(
     ]
 
 
-TAGGED_TEST = (
-    "import pytest\n\n\n"
-    '@pytest.mark.case("T1-x")\n'
-    "def test_x():\n    assert 1 + 1 == {}\n"
-)
+def _scratchpad_messages(seen: list[BaseMessage]) -> list[str]:
+    return [
+        str(m.content)
+        for m in seen
+        if str(m.content).startswith("# Scratchpad")
+    ]
 
 
-def test_amend_test_is_recorded_as_an_amendment(tmp_path: Path) -> None:
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "test_x.py").write_text(TAGGED_TEST.format(3))
+def test_the_scratchpad_is_shown_fresh_on_every_turn(
+    tmp_path: Path, tool_config_for
+) -> None:
+    notes = Scratchpad(tmp_path / "logs" / "t.scratchpad.md")
     model = ScriptedChatModel(
         responses=[
             _call(
-                "amend_test",
-                "a1",
-                case_id="T1-x",
-                filepath="tests/test_x.py",
-                content=TAGGED_TEST.format(2),
-                reason="1 + 1 is 2",
+                "update_scratchpad",
+                "u1",
+                section="progress",
+                content="batch 1: green",
             ),
-            AIMessage(content="amended"),
+            _call("read_file", "r1", filepath="a.py"),
+            AIMessage(content="done"),
         ],
         structured=RuntimeError("no structured call expected"),
     )
-    config = {
-        "configurable": {
-            "worktree_path": str(tmp_path),
-            "language": "python",
-            "access_policy": AccessPolicy(
-                "phase_green",
-                amendable=frozenset({"tests/test_x.py"}),
-                case_ids=frozenset({"T1-x"}),
-            ),
-        }
-    }
+    (tmp_path / "a.py").write_text("X = 1\n")
+    config = tool_config_for(tmp_path)
+    config["configurable"][SCRATCHPAD_KEY] = str(notes.path)
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
-        max_iterations=5,
+        tools=tools_for(Role.BUILDER),
+        max_iterations=6,
     ).run("go", config)
 
     assert run.stop_cause is AgentStopCause.COMPLETED
-    assert run.amendments == [
-        TestAmendment(
-            case_id="T1-x", filepath="tests/test_x.py", reason="1 + 1 is 2"
+    shown = [_scratchpad_messages(seen) for seen in model.seen]
+    assert all(len(turn) == 1 for turn in shown)
+    assert "(empty)" in shown[0][0] and "batch 1" not in shown[0][0]
+    # Every later turn carries the update, whatever the history budget drops.
+    assert all("batch 1: green" in turn[0] for turn in shown[1:])
+
+
+def test_an_agent_without_a_scratchpad_sees_none(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(responses=[AIMessage(content="done")])
+    ToolCallingAgent(
+        model,
+        name="builder",
+        system_prompt="s",
+        tools=tools_for(Role.BUILDER),
+        max_iterations=2,
+    ).run("go", tool_config_for(tmp_path))
+    assert _scratchpad_messages(model.seen[0]) == []
+
+
+def test_bookkeeping_tools_do_not_count_as_investigation(
+    tmp_path: Path, tool_config_for
+) -> None:
+    """A red-green loop of test runs and notes must not look like stalling."""
+    notes = Scratchpad(tmp_path / "t.scratchpad.md")
+    budget = ExecutionBudget.for_coding(
+        max_iterations=12,
+        max_tool_calls=30,
+        max_investigation_calls=2,
+        investigation_warn_at=1,
+        max_active_seconds=None,
+    )
+    calls: list[list[str] | None] = []
+    responses = [
+        _call("run_tests", f"t{n}")
+        if n % 2
+        else _call(
+            "update_scratchpad",
+            f"u{n}",
+            section="progress",
+            content=f"step {n}",
         )
+        for n in range(6)
     ]
-    assert run.files_edited == ["tests/test_x.py"]
-    assert "== 2" in (tmp_path / "tests" / "test_x.py").read_text()
+    model = ScriptedChatModel(responses=[*responses, AIMessage(content="ok")])
+    config = tool_config_for(tmp_path)
+    config["configurable"][SCRATCHPAD_KEY] = str(notes.path)
+    config["configurable"]["run_tests"] = lambda files: (
+        calls.append(files) or "Outcome: passed"
+    )
+    run = ToolCallingAgent(
+        model,
+        name="builder",
+        system_prompt="s",
+        tools=tools_for(Role.BUILDER),
+        max_iterations=12,
+        budget=budget,
+    ).run("go", config)
+
+    assert run.stop_cause is AgentStopCause.COMPLETED
+    assert run.outcome is RunOutcome.COMPLETED
+    assert len(calls) == 3
+    assert run.files_edited == []
 
 
 def test_run_deadline_stops_loop_cleanly(
@@ -704,9 +754,9 @@ def test_run_deadline_stops_loop_cleanly(
     )
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=10,
         budget=budget,
         clock=lambda: next(ticks, 10.0),
@@ -744,9 +794,9 @@ def test_tool_calls_exceeding_per_turn_cap_are_rejected(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path), AgentReport)
@@ -781,7 +831,7 @@ def test_agent_stops_at_max_iterations_and_cleans_dangling_calls(
         model,
         name="x",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=2,
     )
     run = agent.run("go", tool_config_for(tmp_path), AgentReport)
@@ -802,9 +852,9 @@ def test_coding_run_without_schema_never_asks_for_a_report(
     )
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
     assert run.output is None
@@ -828,9 +878,9 @@ def test_exhausted_coding_run_is_summarised_from_its_tool_calls(
     events: list[tuple[str, dict]] = []
     run = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=2,
         audit=lambda e, f: events.append((e, f)),
     ).run("go", tool_config_for(tmp_path, writable=("new.py",)))
@@ -919,7 +969,7 @@ def test_structured_output_retries_once_when_first_attempt_returns_none() -> (
     )
     agent = ToolCallingAgent(
         model,
-        name="phase_red",
+        name="builder",
         system_prompt="s",
         tools=[],
         max_iterations=3,
@@ -952,18 +1002,33 @@ def test_prompt_library_injects_style_and_prefers_overrides(
             "## Project Style Guidelines (mandatory)\n\nUse tabs never."
             in library.system_prompt(name)
         )
-    (project.prompts_dir / "phase_red.md").write_text("CUSTOM RED")
-    assert library.system_prompt("phase_red").startswith("CUSTOM RED")
+    (project.prompts_dir / "builder.md").write_text("CUSTOM BUILDER")
+    assert library.system_prompt("builder").startswith("CUSTOM BUILDER")
 
 
-def test_phase_green_prompt_names_the_amendment_tool(
+def test_builder_prompt_names_every_tool_it_depends_on(
     project: ProjectPaths,
 ) -> None:
-    """The tool is useless if the prompt never tells the agent it exists."""
-    prompt = PromptLibrary(project).system_prompt("phase_green")
-    assert "amend_test" in prompt
-    # The guard against weakening tests is stated alongside the permission.
-    assert "never use" in prompt
+    """A tool is useless if the prompt never tells the agent it exists."""
+    prompt = PromptLibrary(project).system_prompt("builder")
+    for tool in tools_for(Role.BUILDER):
+        # Reading and listing are obvious; the rest need a rule of use.
+        if tool.name not in ("read_file", "inspect_ast_exports"):
+            assert tool.name in prompt, tool.name
+    # The two exits are stated alongside the permission to keep going.
+    assert "report_roadblock" in prompt and "Do not skip, disable" in prompt
+
+
+def test_the_prompts_no_longer_describe_the_red_green_split() -> None:
+    assert set(PROMPT_NAMES) == {
+        "business_analyst",
+        "software_architect",
+        "test_planner",
+        "builder",
+        "reconciliation",
+        "technical_writer",
+        "task_review",
+    }
 
 
 def test_task_brief_contains_contract_and_locks() -> None:
@@ -974,38 +1039,56 @@ def test_task_brief_contains_contract_and_locks() -> None:
     assert "`add`" in brief and "`mul`" not in brief
 
 
-def test_phase_green_injects_the_whole_cached_test_file(
+def test_builder_instruction_carries_the_task_and_the_feedback(
     project: ProjectPaths, tool_config_for
 ) -> None:
-    """A test past the old 12k cap must still reach the agent verbatim."""
     from faberflow.agents import LLMAgentSuite
     from faberflow.config import LimitsConfig, LLMConfig
     from faberflow.providers.langchain_engine import LangChainEngine
 
     task = add_task("t-add", "add")
-    # The failing assertion sits well past the removed 12_000-char cap.
-    padding = "\n".join(f"# filler {n}" for n in range(1_200))
-    content = f"{padding}\n\ndef test_late():\n    assert add(2, 3) == 5\n"
-    assert len(content) > 12_000
-    model = ScriptedChatModel(responses=[AIMessage(content="done")])
+    model = ScriptedChatModel(
+        responses=[AIMessage(content="done"), AIMessage(content="done")]
+    )
     suite = LLMAgentSuite(
         _Engines(LangChainEngine(model)),
         PromptLibrary(project),
         LLMConfig(),
         LimitsConfig(),
     )
-    suite.phase_green(
-        task,
-        [],
-        None,
-        "",
-        {"tests/test_add.py": content},
-        "assert 0 == 5",
-        tool_config_for(project.root),
+    cfg = tool_config_for(project.root)
+    suite.builder(task, [contract("add")], plan_for(task), "", cfg)
+    first = model.seen[-1][1].content
+    assert "`T1-add` (AC1, unit)" in first and "calc/add.py" in first
+    assert "sent back" not in first
+
+    suite.builder(task, [], plan_for(task), "assert 0 == 5", cfg)
+    again = model.seen[-1][1].content
+    assert "## Your previous build was sent back" in again
+    assert "assert 0 == 5" in again
+
+
+def test_the_builder_gets_its_own_larger_budget(project: ProjectPaths) -> None:
+    from faberflow.agents import LLMAgentSuite
+    from faberflow.config import AgentName, LimitsConfig, LLMConfig
+
+    limits = LimitsConfig(
+        max_build_iterations=77,
+        max_build_tool_calls=222,
+        max_build_active_seconds=999.0,
     )
-    sent = model.seen[-1][1].content
-    assert "def test_late():" in sent
-    assert "assert add(2, 3) == 5" in sent
+    suite = LLMAgentSuite(
+        _Engines(None),  # type: ignore[arg-type]
+        PromptLibrary(project),
+        LLMConfig(),
+        limits,
+    )
+    builder = suite._budget_for(AgentName.BUILDER)
+    assert (builder.max_iterations, builder.max_tool_calls) == (77, 222)
+    assert builder.max_active_seconds == 999.0
+    assert builder.require_mutation_progress
+    reconcile = suite._budget_for(AgentName.RECONCILIATION)
+    assert reconcile.max_tool_calls == limits.max_coding_tool_calls
 
 
 def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
@@ -1016,7 +1099,7 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
         ArchitecturePlan,
         ProjectContext,
         Requirements,
-        SyntaxIssue,
+        TaskReviewVerdict,
     )
 
     task = add_task("t-add", "add")
@@ -1024,11 +1107,13 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
         overview="o", contracts=[contract("add")], tasks=[task]
     )
     requirements = Requirements(summary="s")
+    approved = TaskReviewVerdict(approved=True, summary="real work")
     model = ScriptedChatModel(
         responses=[AIMessage(content="done") for _ in range(10)],
         structured={
             Requirements: requirements,
             ArchitecturePlan: plan,
+            TaskReviewVerdict: approved,
         },
     )
     suite = LLMAgentSuite(
@@ -1051,40 +1136,17 @@ def test_llm_agent_suite_roles(project: ProjectPaths, tool_config_for) -> None:
     assert "Reviewer feedback" in model.seen[-2][1].content
     assert "# Contract rules (Python)" in model.seen[-2][1].content
     # Coding agents end with their final message: no structured call.
-    red = suite.phase_red(
+    built = suite.builder(
         task, [contract("add")], plan_for(task), "rejected: passes", cfg
     )
-    assert red.output is None and red.summary == "done"
-    assert "REJECTED" in model.seen[-1][1].content
+    assert built.output is None and built.summary == "done"
+    assert "sent back" in model.seen[-1][1].content
     assert "`T1-add` (AC1, unit)" in model.seen[-1][1].content
-    # Both turns share the builder persona before their phase rules.
     assert model.seen[-1][0].content.startswith("You are the **Builder**")
-    suite.phase_green(
-        task,
-        [],
-        plan_for(task),
-        "Your closing note:\nred notes",
-        {"tests/test_add.py": "def test(): ..."},
-        "assert 0 == 5",
-        cfg,
-    )
-    green_prompt = model.seen[-1][1].content
-    assert "assert 0 == 5" in green_prompt
-    assert "tests/test_add.py" in green_prompt
-    assert "## Your Red turn" in green_prompt and "red notes" in green_prompt
-    assert "## Green turn" in model.seen[-1][0].content
-    suite.syntax_recovery(
-        task,
-        SyntaxIssue(filepath="calc/add.py", message="invalid syntax (line 2)"),
-        2,
-        3,
-        cfg,
-    )
-    assert (
-        "attempt 2/3" in model.seen[-1][1].content
-        and "invalid syntax (line 2)" in model.seen[-1][1].content
-    )
-    suite.phase_refactor(task, cfg)
+    verdict = suite.task_review(task, plan_for(task), "stub control", cfg)
+    assert verdict.output == approved
+    assert "stub control" in model.seen[-1][1].content
+    assert model.seen[-1][0].content.startswith("You are the **Task Reviewer**")
     suite.reconciliation([task], "FAILED x", cfg)
     assert "FAILED x" in model.seen[-1][1].content
     suite.technical_writer(plan, requirements, cfg)
@@ -1164,8 +1226,8 @@ def test_openai_provider_builds_chat_model(
         }
     )
     with EngineRegistry(config) as registry:
-        engine = registry.for_agent(AgentName.PHASE_GREEN)
-        assert registry.for_agent(AgentName.PHASE_RED) is engine
+        engine = registry.for_agent(AgentName.BUILDER)
+        assert registry.for_agent(AgentName.TASK_REVIEW) is engine
         assert engine.llm.model_name == "m"  # type: ignore[attr-defined]
         assert engine.llm.seed == 3  # type: ignore[attr-defined]
         assert engine.structured_method is None  # type: ignore[attr-defined]
@@ -1186,7 +1248,7 @@ def _agent_with_answer(
         model,
         name="architect",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_RED),
+        tools=tools_for(Role.BUILDER),
         max_iterations=3,
     )
     return agent, model
@@ -1352,9 +1414,9 @@ def test_agent_tracks_openrouter_cost_and_structured_raw_usage(
     events: list[tuple[str, dict[str, Any]]] = []
     agent = ToolCallingAgent(
         model,
-        name="phase_green",
+        name="builder",
         system_prompt="s",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=5,
         audit=lambda e, f: events.append((e, f)),
     )

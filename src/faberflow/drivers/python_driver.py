@@ -983,34 +983,19 @@ class PythonDriver(LanguageDriver):
     ) -> list[str]:
         return sorted({f for f in files if f.endswith(".py")})
 
-    def test_repair_violations(
-        self, before_source: str, after_source: str, filepath: str
-    ) -> list[str]:
-        self.check_syntax(after_source, filepath)
-        before_tree = ast.parse(before_source, filename=filepath)
-        after_tree = ast.parse(after_source, filename=filepath)
-        before_tests = _python_test_cases(before_tree)
-        after_tests = _python_test_cases(after_tree)
-        violations: list[str] = []
-        removed = sorted(set(before_tests) - set(after_tests))
-        if removed:
-            violations.append(
-                f"{filepath}: removed or renamed test case(s): "
-                + ", ".join(removed)
-            )
-        for name, (skip_markers, has_check) in sorted(after_tests.items()):
-            prev_skips, prev_check = before_tests.get(name, (set(), False))
-            new_skips = sorted(skip_markers - prev_skips)
-            if new_skips:
-                violations.append(
-                    f"{filepath}: {name} added skip/xfail marker(s): "
-                    + ", ".join(new_skips)
+    def test_quality_notes(self, source: str, filepath: str) -> list[str]:
+        self.check_syntax(source, filepath)
+        cases = _python_test_cases(ast.parse(source, filename=filepath))
+        notes: list[str] = []
+        for name, (skips, has_check) in sorted(cases.items()):
+            if skips:
+                notes.append(
+                    f"{filepath}::{name} is skipped or expected to fail "
+                    f"({', '.join(sorted(skips))})"
                 )
-            if prev_check and not has_check:
-                violations.append(
-                    f"{filepath}: {name} removed all assertions/checks"
-                )
-        return violations
+            if not has_check:
+                notes.append(f"{filepath}::{name} has no real assertion")
+        return notes
 
     def test_units(self, source: str, filepath: str) -> dict[str, TestUnit]:
         self.check_syntax(source, filepath)

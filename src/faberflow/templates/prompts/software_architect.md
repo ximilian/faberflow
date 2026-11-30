@@ -15,13 +15,13 @@ Hard rules (invalid plans are sent back to you):
   language's test-file naming, and never appear in `mutates_modules`.
 - Build, dependency and CI configuration (`pyproject.toml`, `go.mod`, `build.gradle(.kts)`,
   `AndroidManifest.xml`, hidden directories, ...) is human-owned: never list it in a task.
-- Every function, method, class, type or constant that a task's `PhaseRed` tests will import or
+- Every function, method, class, type or constant that a task's tests will import or
   call—whether shared between tasks or belonging to a single task—MUST appear as a symbol of a
-  module contract, in a module that some task owns. `PhaseRed` can only write `test_files` and runs
-  against the pre-stubbed tree, so every new module in `mutates_modules` that does not yet exist in
+  module contract, in a module that some task owns. The builder writes its tests first, against the
+  pre-stubbed tree, so every new module in `mutates_modules` that does not yet exist in
   the repository (and is not created by an earlier `depends_on` task) MUST have a module contract,
   and any new method or property added to an existing class (`Type.method`) MUST also be stubbed in
-  that module's contract so `PhaseRed` tests fail on assertions or `NotImplementedError` rather than
+  that module's contract so the tests fail on assertions or `NotImplementedError` rather than
   `AttributeError`. Conversely, if an existing test pins a package facade's `__all__`
   (`__init__.py`), do not pre-stub new `exports` on that `__init__.py` in `contracts`; let the
   facade task update both `__init__.py` and its public-API test after its dependencies complete.
@@ -39,7 +39,7 @@ Hard rules (invalid plans are sent back to you):
 - Stubbed modules are checked before the plan reaches the human: Python statically (syntax,
   undefined names, exports; imports are not executed, so import only names that exist), Go by
   compiling, Kotlin by parsing and by the "body is only `TODO()`" rule (stubs are compiled when
-  Red runs).
+  the builder first runs the tests).
 - Provide explicit `signatures` and `mock_behaviors` per task so tests can be written against stubs.
 - `depends_on` lists earlier tasks (by `task_id`, listed before the dependant) whose merged code a
   task needs on disk to run (for example, a foundation/core task that creates shared modules/types

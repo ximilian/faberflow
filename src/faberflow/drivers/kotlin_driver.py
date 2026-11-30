@@ -53,7 +53,6 @@ _STATEMENT_KINDS: dict[str, str | None] = {
 _TEST_ANNOTATIONS = frozenset(
     {"Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate"}
 )
-_SKIP_ANNOTATIONS = frozenset({"Disabled", "Ignore"})
 # A stub body only reports that the code is not written yet.
 _NOT_IMPLEMENTED_BODY = re.compile(
     r"(?:TODO\(.*\)|throw\s+NotImplementedError\(.*\))\s*;?", re.DOTALL
@@ -608,33 +607,6 @@ class KotlinDriver(LanguageDriver):
             )
             for name, (decl, cases) in self._tests(kf).items()
         }
-
-    def test_repair_violations(
-        self, before_source: str, after_source: str, filepath: str
-    ) -> list[str]:
-        after_kf = self._parse(after_source, filepath)
-        before_kf = self._parse(before_source, filepath)
-        before = self._tests(before_kf)
-        after = self._tests(after_kf)
-        violations: list[str] = []
-        removed = sorted(set(before) - set(after))
-        if removed:
-            violations.append(
-                f"{filepath}: removed or renamed test function(s): "
-                + ", ".join(removed)
-            )
-        for name, (decl, _) in sorted(after.items()):
-            old = before.get(name)
-            skipped = {a["name"] for a in decl.annotations} & _SKIP_ANNOTATIONS
-            was_skipped = bool(
-                old
-                and {a["name"] for a in old[0].annotations} & _SKIP_ANNOTATIONS
-            )
-            if skipped and not was_skipped:
-                violations.append(f"{filepath}: {name} was disabled")
-            if old and old[0].body_text.strip() and not decl.body_text.strip():
-                violations.append(f"{filepath}: {name} has an empty body")
-        return violations
 
     def case_control(
         self,

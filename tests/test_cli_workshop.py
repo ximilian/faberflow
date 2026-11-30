@@ -26,6 +26,7 @@ from faberflow.git import describe_revision
 from faberflow.graph.runtime import HaltRegistry
 from faberflow.helptopics import OVERVIEW, TOPICS, topic_text
 from faberflow.paths import ProjectPaths
+from faberflow.prompts import PROMPT_NAMES
 from faberflow.session import BlockedTask
 from faberflow.state import (
     ArchitecturePlan,
@@ -65,7 +66,7 @@ def test_init_scaffolds_everything(
     assert config.project_name == "demo" and config.language.name == "python"
     assert paths.style_file.is_file() and paths.architecture_doc.is_file()
     assert "# demo" in paths.readme.read_text()
-    assert len(list(paths.prompts_dir.glob("*.md"))) == 11
+    assert {p.stem for p in paths.prompts_dir.glob("*.md")} == set(PROMPT_NAMES)
     gitignore = (git_repo / ".gitignore").read_text()
     assert (
         ".faberflow/state.db*" in gitignore
@@ -476,9 +477,13 @@ def test_install_only_touches_the_installed_faberflow(
         "faberflow.workshop.find_source_checkout",
         lambda: tmp_path / "faberflow-src",
     )
-    stale_prompt = project.prompts_dir / "phase_green.md"
+    stale_prompt = project.prompts_dir / "builder.md"
     stale_prompt.parent.mkdir(parents=True, exist_ok=True)
     stale_prompt.write_text("stale prompt\n")
+    retired = project.prompts_dir / "phase_green.md"
+    retired.write_text("prompt of a retired agent\n")
+    older = project.prompts_dir / "test_repair.md"
+    older.write_text("prompt of an agent retired earlier\n")
     client = FakeWorkshop(project.root, status="Ready")
     messages: list[str] = []
     install_into_sandbox(
@@ -492,10 +497,16 @@ def test_install_only_touches_the_installed_faberflow(
         f"faberflow {format_version()} is available in the sandbox" in m
         for m in messages
     )
-    assert any(
-        "refreshed prompt templates: phase_green.md" in m for m in messages
-    )
+    assert any("refreshed prompt templates: builder.md" in m for m in messages)
     assert "write_whole_file" in stale_prompt.read_text()
+    assert any(
+        "removed prompt templates of retired agents: phase_green.md, "
+        "test_repair.md" in m
+        for m in messages
+    )
+    assert not retired.exists() and not older.exists()
+    # Prompts of live agents are never touched by the clean-up.
+    assert (project.prompts_dir / "task_review.md").is_file()
 
 
 def test_sandbox_uri_and_cli_command(
@@ -614,9 +625,9 @@ def test_status_gc_and_reset_commands(
     )
     from faberflow.state import HumanDecision
 
-    fake_suite.green_failures["t-mul"] = 10
+    fake_suite.build_failures["t-mul"] = 10
     config = load_config(project)
-    config.limits.max_green_retries = 1
+    config.limits.max_build_retries = 1
     with open_checkpointer(project.state_db) as saver:
         graphs = build_graphs(Runtime(project, config, fake_suite), saver)
         start_master(graphs, "cli-s", "objective")
@@ -747,7 +758,7 @@ def test_run_command_end_to_end(
     monkeypatch.setattr(
         "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
     )
-    fake_suite.green_failures["t-mul"] = 10
+    fake_suite.build_failures["t-mul"] = 10
     asked = _scripted_questionary(
         monkeypatch,
         {
@@ -766,7 +777,7 @@ def test_run_command_end_to_end(
     assert "faberflow doctor -s cli-run" in result.output
     assert project.read_current_session() == "cli-run"
 
-    fake_suite.green_failures["t-mul"] = 0
+    fake_suite.build_failures["t-mul"] = 0
     result = runner.invoke(app, ["run", "--resume"])
     assert result.exit_code == 0, result.output
     assert "Session cli-run finished" in result.output
@@ -777,8 +788,8 @@ def test_run_command_end_to_end(
     assert asked == [
         "Approve the task plan?",
         "Select a blocked task:",
-        # The repeated-failure guard blocks before the green retry ceiling.
-        "Action for t-mul (red=0 green=3 syntax=0):",
+        # The build retry ceiling blocks the task.
+        "Action for t-mul (build=3 review=0):",
         "Approve integration?",
     ]
 
@@ -796,7 +807,7 @@ def test_cancelling_retry_guidance_does_not_resume_task(
     monkeypatch.setattr(
         "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
     )
-    fake_suite.green_failures["t-mul"] = 10
+    fake_suite.build_failures["t-mul"] = 10
     _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
     result = runner.invoke(
         app, ["run", "-s", "cli-cancel", "-o", "Add operations"]
@@ -838,7 +849,8 @@ def test_task_infra_pause_offers_only_reverification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _cli_suite(monkeypatch, project, fake_suite)
-    runner_faults.infra_on = {2}
+    fake_suite.run_tests = False
+    runner_faults.infra_on = {1}
     offered: list[str] = []
     asked = _scripted_questionary(
         monkeypatch,
@@ -861,7 +873,7 @@ def test_task_infra_pause_offers_only_reverification(
     assert result.exit_code == 0, result.output
     assert "Session cli-infra finished" in result.output
     assert offered == ["resume", "abort"]
-    assert asked[2] == "Action for t-add (red=0 green=0 syntax=0):"
+    assert asked[2] == "Action for t-add (build=0 review=0):"
 
 
 def test_resume_all_continues_every_environment_blocked_task(
@@ -871,6 +883,7 @@ def test_resume_all_continues_every_environment_blocked_task(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _cli_suite(monkeypatch, project, fake_suite)
+    fake_suite.run_tests = False
     fake_suite.ops = ("add", "mul")
     fake_suite.disjoint = True
     fake_suite.register_in_registry = False
@@ -885,15 +898,15 @@ def test_resume_all_continues_every_environment_blocked_task(
         halted.set()
 
     monkeypatch.setattr(HaltRegistry, "halt", signalling_halt)
-    original_red = fake_suite.phase_red
+    original_builder = fake_suite.builder
 
-    def red(task, contracts, plan, feedback, config, audit=None):
+    def build(task, contracts, plan, feedback, config, audit=None):
         if task.task_id == "t-mul":
             # Let t-add fail first so t-mul stops at its next agent call.
             assert halted.wait(30)
-        return original_red(task, contracts, plan, feedback, config, audit)
+        return original_builder(task, contracts, plan, feedback, config, audit)
 
-    fake_suite.phase_red = red
+    fake_suite.builder = build
     asked_choices: list[str] = []
     _scripted_questionary(
         monkeypatch,
@@ -1033,12 +1046,21 @@ def test_planning_failure_gate_offers_retry(
         (True, RecoveryKind.INFRA, ["resume", "abort"]),
         (True, RecoveryKind.TEST_MUTATION, ["resume", "retry", "abort"]),
         (True, RecoveryKind.UNCERTAIN_OPERATION, ["retry", "abort"]),
+        (True, RecoveryKind.PROVIDER_REJECTED, ["retry", "abort"]),
+        # A roadblock or an inconclusive review is a human's call either way.
+        (
+            True,
+            RecoveryKind.ENVIRONMENT_ROADBLOCK,
+            ["resume", "retry", "abort"],
+        ),
+        (True, RecoveryKind.PLAN_ROADBLOCK, ["resume", "retry", "abort"]),
+        (True, RecoveryKind.REVIEW_EXHAUSTED, ["resume", "retry", "abort"]),
     ],
 )
 def test_blocked_task_actions(
     interrupt: bool, recovery: RecoveryKind | None, actions: list[str]
 ) -> None:
-    blocked = BlockedTask("t", "s:task:t", "n", interrupt, "", "", "", recovery)
+    blocked = BlockedTask("t", "s:task:t", "n", interrupt, "", "", recovery)
     assert blocked.actions == actions
 
 
@@ -1046,7 +1068,7 @@ def test_blocked_choice_title_is_single_line() -> None:
     reason = "Automatic test repair was rejected.\n\nIndependent review:\n" + (
         "x" * 200
     )
-    blocked = BlockedTask("t", "s:task:t", "gate", True, reason, "", "")
+    blocked = BlockedTask("t", "s:task:t", "gate", True, reason, "")
     (choice,) = cli._blocked_choices([blocked], [])
     assert "\n" not in choice.title
     assert choice.title.startswith(

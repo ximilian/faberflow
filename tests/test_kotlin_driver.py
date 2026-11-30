@@ -269,26 +269,6 @@ def test_case_control_targets_one_test(
     assert test_id == "A$Inner > t"
 
 
-def test_test_repair_violations(kt: KotlinDriver) -> None:
-    assert kt.test_repair_violations(TESTS, TESTS, "CounterTest.kt") == []
-    removed = TESTS.replace(
-        "    fun `T2-adds-two returns two`() {", "    fun other() {"
-    )
-    assert (
-        "removed or renamed"
-        in kt.test_repair_violations(TESTS, removed, "CounterTest.kt")[0]
-    )
-    disabled = TESTS.replace(
-        '    @Tag("T1-adds-one")', '    @Tag("T1-adds-one")\n    @Disabled'
-    )
-    assert any(
-        "disabled" in v
-        for v in kt.test_repair_violations(TESTS, disabled, "CounterTest.kt")
-    )
-    with pytest.raises(ASTParseError):
-        kt.test_repair_violations(TESTS, "class {", "CounterTest.kt")
-
-
 def test_structural_merge_of_disjoint_additions(kt: KotlinDriver) -> None:
     base = "package p\n\nimport a.A\n\nfun a(): Int = 1\n"
     ours = base.replace("import a.A", "import a.A\nimport b.B") + (

@@ -10,10 +10,9 @@ from faberflow.drivers import GoDriver, PythonDriver
 from faberflow.policy import case_plan_errors
 from faberflow.state import ArchitecturePlan, TestCase, TestPlan
 from faberflow.test_cases import (
-    amendment_controls,
-    changed_cases,
     coverage_errors,
-    scope_errors,
+    expectation_notes,
+    tagged_tests,
     untagged_tests,
 )
 from tests.conftest import add_task, plan_for
@@ -45,13 +44,16 @@ def test_helper_check():
 """
 
 
-def _case(case_id: str, criterion: str = "AC1", **extra: str) -> TestCase:
+def _case(
+    case_id: str, criterion: str = "AC1", *, batch: int = 1, **extra: str
+) -> TestCase:
     return TestCase(
         case_id=case_id,
         criterion=criterion,
         given="g",
         when="w",
         then="t",
+        batch=batch,
         **extra,
     )
 
@@ -85,29 +87,44 @@ def test_coverage_reports_missing_and_unknown_cases(py: PythonDriver) -> None:
     assert "T3-class (tests/test_x.py::TestGroup.test_inside)" in errors[1]
 
 
-def test_scope_allows_only_the_named_case(py: PythonDriver) -> None:
-    edited = PY_TESTS.replace("1 + 2 == 3", "1 + 2 == 4")
-    assert changed_cases(py, PY_TESTS, edited, "t.py") == {"T1-sum"}
-    assert scope_errors(py, PY_TESTS, edited, "t.py", {"T1-sum"}) == []
-    assert scope_errors(py, PY_TESTS, edited, "t.py", {"T2-one"}) == [
-        "t.py: test_sum changed but is not tagged with T2-one"
+def test_tagged_tests_group_units_by_case(py: PythonDriver) -> None:
+    found = tagged_tests(py, {"tests/test_x.py": PY_TESTS})
+    assert set(found) == {"T1-sum", "T2-one", "T3-class"}
+    rel, name, unit = found["T1-sum"][0]
+    assert (rel, name) == ("tests/test_x.py", "test_sum")
+    assert unit.case_ids == {"T1-sum"}
+    assert tagged_tests(py, {}) == {}
+
+
+def test_expectation_notes_say_where_the_planned_literal_is_asserted(
+    py: PythonDriver,
+) -> None:
+    plan = TestPlan(
+        task_id="t1",
+        cases=[
+            _case("T1-sum", expected="3"),
+            # Not a single literal equality: the reviewer must read it.
+            _case("T3-class", expected="True"),
+            _case("T9-missing", expected="1"),
+            _case("T2-one"),
+        ],
+    )
+    notes = expectation_notes(py, {"tests/test_x.py": PY_TESTS}, plan)
+    assert notes == [
+        "- T1-sum: expected `3`; tests/test_x.py::test_sum asserts it "
+        "literally",
+        "- T3-class: expected `True`; tests/test_x.py::TestGroup.test_inside "
+        "not matched mechanically; read the assertion",
+        "- T9-missing: expected `1`; no tagged test",
     ]
-    # An untagged test changed: no case can authorize it.
-    helper = PY_TESTS.replace("2 > 1", "3 > 1")
-    assert scope_errors(py, PY_TESTS, helper, "t.py", {"T1-sum"})
 
 
-def test_scope_rejects_deleted_tests_and_dropped_tags(py: PythonDriver) -> None:
-    dropped = PY_TESTS.replace('@pytest.mark.case("T1-sum")\n', "")
-    assert any(
-        "dropped case tag(s) T1-sum" in e
-        for e in scope_errors(py, PY_TESTS, dropped, "t.py", {"T1-sum"})
-    )
-    deleted = PY_TESTS.replace("def test_helper_check", "def helper_check")
-    assert any(
-        "removed test test_helper_check" in e
-        for e in scope_errors(py, PY_TESTS, deleted, "t.py", {"T1-sum"})
-    )
+def test_expectation_notes_flag_a_value_the_test_does_not_assert(
+    py: PythonDriver,
+) -> None:
+    plan = TestPlan(task_id="t1", cases=[_case("T1-sum", expected="4")])
+    notes = expectation_notes(py, {"tests/test_x.py": PY_TESTS}, plan)
+    assert "not matched mechanically" in notes[0]
 
 
 def test_case_marker_setup_skips_projects_that_register_it(
@@ -182,32 +199,8 @@ def test_go_case_tags_are_subtest_and_table_names() -> None:
     ]
 
 
-def test_shared_fixture_change_is_not_an_isolated_case(
-    py: PythonDriver,
-) -> None:
-    plan = TestPlan(task_id="calc", cases=[_case("T1-sum")])
-    before = "EXPECTED = 5\n" + PY_TESTS
-    human, controls = amendment_controls(
-        py,
-        before,
-        before.replace("EXPECTED = 5", "EXPECTED = 6"),
-        "t.py",
-        plan,
-        {"T1-sum"},
-    )
-    assert human and not controls
-
-
-def test_new_tag_cannot_authorize_an_existing_test(py: PythonDriver) -> None:
-    both = PY_TESTS.replace(
-        "def test_helper_check",
-        '@pytest.mark.case("T1-sum")\ndef test_helper_check',
-    )
-    assert scope_errors(py, PY_TESTS, both, "t.py", {"T1-sum"})
-
-
 @pytest.mark.go
-def test_go_table_needs_human_and_comments_do_not_count():
+def test_go_table_tags_count_and_comments_do_not():
     driver = GoDriver()
     src = """package calc
 import "testing"
@@ -222,15 +215,6 @@ func TestCalc(t *testing.T) {
 """
     plan = TestPlan(task_id="calc", cases=[_case("T1-first"), _case("T2-next")])
     assert driver.test_case_ids(src, "calc_test.go").keys() == plan.case_ids
-    human, controls = amendment_controls(
-        driver,
-        src,
-        src.replace("want:2", "want:3"),
-        "calc_test.go",
-        plan,
-        {"T1-first"},
-    )
-    assert human and not controls
 
 
 def _plan() -> ArchitecturePlan:
@@ -286,3 +270,30 @@ def test_case_ids_follow_the_tag_convention(case_id: str) -> None:
 def test_test_plan_rejects_duplicate_case_ids() -> None:
     with pytest.raises(ValueError, match="duplicate case ids"):
         TestPlan(task_id="t", cases=[_case("T1-a"), _case("T1-a")])
+
+
+def test_cases_are_grouped_into_build_batches() -> None:
+    plan = TestPlan(
+        task_id="t",
+        cases=[
+            _case("T1-a", batch=1),
+            _case("T2-b", batch=2),
+            _case("T3-c", batch=1),
+        ],
+    )
+    assert [[c.case_id for c in batch] for batch in plan.batches] == [
+        ["T1-a", "T3-c"],
+        ["T2-b"],
+    ]
+
+
+def test_a_plan_without_batches_is_one_batch() -> None:
+    plan = TestPlan(task_id="t", cases=[_case("T1-a"), _case("T2-b")])
+    assert len(plan.batches) == 1 and len(plan.batches[0]) == 2
+
+
+def test_batches_must_be_numbered_without_gaps() -> None:
+    with pytest.raises(ValueError, match="numbered from 1 without gaps"):
+        TestPlan(task_id="t", cases=[_case("T1-a"), _case("T2-b", batch=3)])
+    with pytest.raises(ValueError):
+        _case("T1-a", batch=0)

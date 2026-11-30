@@ -693,39 +693,6 @@ class GoDriver(LanguageDriver):
                 targets.add("." if parent == "." else f"./{parent}")
         return sorted(targets)
 
-    def test_repair_violations(
-        self, before_source: str, after_source: str, filepath: str
-    ) -> list[str]:
-        self.check_syntax(after_source, filepath)
-        before_gf = self._parse(before_source, filepath)
-        after_gf = self._parse(after_source, filepath)
-        before_funcs = {
-            d.name: before_gf.text(d.header_end, d.end)
-            for d in before_gf.decls
-            if d.kind == "func" and d.name.startswith("Test")
-        }
-        after_funcs = {
-            d.name: after_gf.text(d.header_end, d.end)
-            for d in after_gf.decls
-            if d.kind == "func" and d.name.startswith("Test")
-        }
-        violations: list[str] = []
-        removed = sorted(set(before_funcs) - set(after_funcs))
-        if removed:
-            violations.append(
-                f"{filepath}: removed or renamed test function(s): "
-                + ", ".join(removed)
-            )
-        skip_re = re.compile(r"\b\w+\.Skip(?:Now|f)?\s*\(")
-        for name, body in sorted(after_funcs.items()):
-            prev_body = before_funcs.get(name, "")
-            if skip_re.search(body) and not skip_re.search(prev_body):
-                violations.append(f"{filepath}: {name} added t.Skip")
-            inner = body.strip().removeprefix("{").removesuffix("}").strip()
-            if prev_body.strip() and not inner:
-                violations.append(f"{filepath}: {name} has an empty body")
-        return violations
-
     def test_units(self, source: str, filepath: str) -> dict[str, TestUnit]:
         gf = self._parse(source, filepath)
         units: dict[str, TestUnit] = {}

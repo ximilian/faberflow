@@ -13,11 +13,10 @@ import pytest
 from faberflow import harness
 from faberflow.drivers import GoTestProfile, PythonTestProfile
 from faberflow.harness import (
+    OUTSIDE_FILES_HINT,
     TestRunner,
     build_command,
-    evaluate_red,
-    failure_signature,
-    foreign_stubs,
+    describe_test_run,
     run_guarded,
 )
 from faberflow.state import TestOutcome, TestResult
@@ -170,55 +169,75 @@ def test_classify_go(code: int, output: str, expected: TestOutcome) -> None:
     assert GO.classify(code, output) is expected
 
 
-@pytest.mark.parametrize(
-    ("outcome", "accepted"),
-    [
-        (TestOutcome.PASSED, False),
-        (TestOutcome.COMPILATION_ERROR, False),
-        (TestOutcome.UNDEFINED_NAME, False),
-        (TestOutcome.RUNTIME_ERROR, False),
-        (TestOutcome.NO_TESTS, False),
-        (TestOutcome.TIMEOUT, False),
-        (TestOutcome.OUTPUT_LIMIT, False),
-        (TestOutcome.INFRA_ERROR, False),
-        (TestOutcome.ASSERTION_FAILURE, True),
-        (TestOutcome.NOT_IMPLEMENTED, True),
-    ],
-)
-def test_red_protocol(outcome: TestOutcome, accepted: bool) -> None:
-    result = TestResult(
-        command=["x"],
-        exit_code=0 if outcome is TestOutcome.PASSED else 1,
-        outcome=outcome,
-        output="",
-    )
-    assert evaluate_red(result).accepted is accepted
-
-
-def test_undefined_name_verdict_names_the_symbol_and_location() -> None:
-    """The rejection must say which name is missing, not just "no compile"."""
+def test_test_run_report_names_the_missing_symbol_and_location() -> None:
+    """The report must say which name is missing, not just "no compile"."""
     output = (
         "FAILED tests/test_trends.py::TestSignature::test_annotations\n"
         "tests/test_trends.py:551: NameError\n"
         "E       NameError: name 'TrendPoint' is not defined\n"
     )
-    result = _result(output, TestOutcome.UNDEFINED_NAME)
+    report = describe_test_run(_result(output, TestOutcome.UNDEFINED_NAME))
 
-    verdict = evaluate_red(result)
-
-    assert verdict.accepted is False
-    assert "TrendPoint" in verdict.reason
-    assert "tests/test_trends.py:551" in verdict.reason
-    assert "import" in verdict.reason
+    assert report.startswith("Outcome: undefined_name")
+    assert "TrendPoint" in report
+    assert "tests/test_trends.py:551" in report
+    assert "add the import" in report
 
 
-def test_undefined_name_verdict_without_location_names_the_symbol() -> None:
-    result = _result(PY_NAME, TestOutcome.UNDEFINED_NAME)
+def test_test_run_report_without_location_names_the_symbol() -> None:
+    report = describe_test_run(_result(PY_NAME, TestOutcome.UNDEFINED_NAME))
 
-    verdict = evaluate_red(result)
+    assert "'add'" in report
 
-    assert verdict.accepted is False
-    assert "'add'" in verdict.reason
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        TestOutcome.COMPILATION_ERROR,
+        TestOutcome.RUNTIME_ERROR,
+        TestOutcome.TIMEOUT,
+        TestOutcome.OUTPUT_LIMIT,
+    ],
+)
+def test_test_run_report_points_at_files_the_builder_cannot_edit(
+    outcome: TestOutcome,
+) -> None:
+    """A fixture that fails to import breaks every run, whoever wrote tests."""
+    report = describe_test_run(
+        _result("ImportError while loading conftest", outcome)
+    )
+
+    assert f"Outcome: {outcome.value}" in report
+    assert OUTSIDE_FILES_HINT in report
+    assert "report_roadblock" in report
+    assert "ImportError while loading conftest" in report
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        TestOutcome.PASSED,
+        TestOutcome.ASSERTION_FAILURE,
+        TestOutcome.NOT_IMPLEMENTED,
+        TestOutcome.NO_TESTS,
+    ],
+)
+def test_test_run_report_does_not_blame_the_environment_for_test_failures(
+    outcome: TestOutcome,
+) -> None:
+    report = describe_test_run(_result("1 failed", outcome))
+
+    assert OUTSIDE_FILES_HINT not in report
+    assert "report_roadblock" not in report
+
+
+def test_test_run_report_says_an_infra_error_is_not_the_code() -> None:
+    report = describe_test_run(
+        _result("test command could not start", TestOutcome.INFRA_ERROR)
+    )
+
+    assert "says nothing about your code" in report
+    assert "kind `environment`" in report
 
 
 def test_build_command_expands_targets_without_shell() -> None:
@@ -517,38 +536,6 @@ def _result(output: str, outcome: TestOutcome) -> TestResult:
     )
 
 
-def test_failure_signature_is_stable_for_the_same_failure() -> None:
-    first = _result(PY_ASSERT, TestOutcome.ASSERTION_FAILURE)
-    # Same failing test and assertion, different incidental output.
-    second = _result(
-        PY_ASSERT.replace("F     ", "F  ").replace("[100%]", "[ 50%]"),
-        TestOutcome.ASSERTION_FAILURE,
-    )
-    assert failure_signature(first, PY) == failure_signature(second, PY)
-
-
-def test_failure_signature_changes_with_the_failing_test() -> None:
-    first = _result(PY_ASSERT, TestOutcome.ASSERTION_FAILURE)
-    other = _result(
-        PY_ASSERT.replace("test_add", "test_mul"),
-        TestOutcome.ASSERTION_FAILURE,
-    )
-    assert failure_signature(first, PY) != failure_signature(other, PY)
-
-
-def test_failure_signature_changes_with_the_assertion() -> None:
-    first = _result(PY_ASSERT, TestOutcome.ASSERTION_FAILURE)
-    other = _result(
-        PY_ASSERT.replace("assert 0 == 5", "assert 1 == 5"),
-        TestOutcome.ASSERTION_FAILURE,
-    )
-    assert failure_signature(first, PY) != failure_signature(other, PY)
-
-
-def test_failure_signature_is_empty_for_a_pass() -> None:
-    assert failure_signature(_result("", TestOutcome.PASSED), PY) == ""
-
-
 def test_python_profile_reads_failed_test_ids_from_truncated_summaries() -> (
     None
 ):
@@ -573,42 +560,3 @@ def test_go_profile_reads_failed_test_ids_including_subtests() -> None:
     assert GO.failed_test_ids(output) == frozenset(
         {"TestAdd", "TestAdd/negative", "TestDiv"}
     )
-
-
-# Shape of a facade test reaching a sibling task's stub (tui-jira log).
-PY_FOREIGN_STUB = """F                                                                        [100%]
-=================================== FAILURES ===================================
-_____________ test_default_date_window_is_reachable_and_documented _____________
->       window = namespace["default_date_window"](CLOCK)
-tests/test_ui_history_public_api.py:197: 
->       raise NotImplementedError
-E       NotImplementedError
-src/pkg/history_data.py:68: NotImplementedError
-___________________________________ test_add ___________________________________
->       raise NotImplementedError
-E       NotImplementedError
-src/pkg/__init__.py:3: NotImplementedError
-=========================== short test summary info ============================
-FAILED tests/test_ui_history_public_api.py::test_default_date_window_is_reachable_and_documented
-FAILED tests/test_ui_history_public_api.py::test_add
-2 failed in 0.01s
-"""
-
-
-def test_python_profile_reads_the_sources_of_reached_stubs() -> None:
-    assert PY.not_implemented_sources(PY_FOREIGN_STUB) == frozenset(
-        {"src/pkg/history_data.py", "src/pkg/__init__.py"}
-    )
-    assert PY.not_implemented_sources(PY_ASSERT) == frozenset()
-    assert GO.not_implemented_sources(PY_FOREIGN_STUB) == frozenset()
-
-
-def test_foreign_stubs_names_only_unowned_contract_modules() -> None:
-    result = _result(PY_FOREIGN_STUB, TestOutcome.NOT_IMPLEMENTED)
-    contracts = ["src/pkg/history_data.py", "src/pkg/__init__.py"]
-    assert foreign_stubs(result, PY, ["src/pkg/__init__.py"], contracts) == [
-        "src/pkg/history_data.py"
-    ]
-    # A stub outside the plan's contracts is not another task's work.
-    assert foreign_stubs(result, PY, ["src/pkg/__init__.py"], []) == []
-    assert foreign_stubs(result, PY, contracts, contracts) == []

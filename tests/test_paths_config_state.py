@@ -66,6 +66,90 @@ def test_retired_config_keys_are_rejected(tmp_path: Path, body: str) -> None:
         parse_config(path)
 
 
+LEGACY_CONFIG = """\
+version: 1
+llm:
+  agents:
+    phase_red: {model: m-red}
+    phase_green: {model: m-green}
+    syntax_recovery: {model: m-small}
+    phase_refactor: {model: m-small}
+    amendment_review: {model: m-review}
+limits:
+  max_red_retries: 3
+  max_green_retries: 5
+  max_syntax_retries: 3
+  max_reconcile_retries: 4
+recovery:
+  amendment_approval: human
+  max_amendment_reviews: 3
+  review_max_turns: 5
+"""
+
+
+def test_a_config_for_the_red_green_pipeline_is_migrated_with_warnings(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(LEGACY_CONFIG)
+    with pytest.warns(FutureWarning) as caught:
+        config = parse_config(path)
+
+    # The green turn's model becomes the builder's; the red turn's is ignored.
+    assert config.llm.for_agent(AgentName.BUILDER).model == "m-green"
+    assert config.llm.for_agent(AgentName.TASK_REVIEW).model == "m-review"
+    assert set(config.llm.agents) == {AgentName.BUILDER, AgentName.TASK_REVIEW}
+    # Limits that still exist keep their values; the rest fall back to defaults.
+    assert config.limits.max_reconcile_retries == 4
+    assert config.limits.max_build_retries == 3
+    assert config.recovery.review_max_turns == 5
+    assert config.recovery.max_reviews == 2
+    text = "\n".join(str(w.message) for w in caught)
+    for note in (
+        "llm.agents.phase_green is now llm.agents.builder",
+        "llm.agents.phase_red ignored: builder is set",
+        "llm.agents.syntax_recovery removed",
+        "llm.agents.phase_refactor removed",
+        "llm.agents.amendment_review is now llm.agents.task_review",
+        "limits.max_red_retries removed",
+        "recovery.max_amendment_reviews removed",
+    ):
+        assert note in text
+
+
+def test_a_current_config_raises_no_migration_warning(tmp_path: Path) -> None:
+    import warnings
+
+    path = tmp_path / "config.yaml"
+    path.write_text(dump_config(default_config("python", "demo")))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        parse_config(path)
+
+
+def test_the_builder_limits_are_larger_than_the_single_purpose_ones() -> None:
+    limits = FaberflowConfig().limits
+    assert limits.max_build_tool_calls > limits.max_coding_tool_calls
+    assert limits.max_build_active_seconds > limits.max_coding_active_seconds
+    assert (
+        limits.max_build_iterations > FaberflowConfig().llm.max_tool_iterations
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "limits:\n  max_red_retries: 3\n",
+        "recovery:\n  amendment_approval: human\n",
+    ],
+)
+def test_retired_keys_are_not_fields_any_more(body: str) -> None:
+    import yaml
+
+    with pytest.raises(ValueError):
+        FaberflowConfig.model_validate(yaml.safe_load(body))
+
+
 def test_branch_names() -> None:
     assert task_branch("s1", "t1") == "faberflow/s1/tasks/t1"
     assert repair_branch("s1", "t1") == "faberflow/s1/repair/t1"
@@ -144,16 +228,20 @@ def test_llm_default_and_per_agent_resolution() -> None:
         },
         agents={
             # Same provider: unset fields are inherited from the default.
-            "phase_green": {"model": "openai/gpt-5"},
+            "builder": {"model": "openai/gpt-5"},
             # Other provider: nothing is inherited.
             "software_architect": {"provider": "copilot", "model": "gpt-5"},
         },
     )
-    default = llm.for_agent(AgentName.PHASE_RED)
+    default = llm.for_agent(AgentName.TASK_REVIEW)
     assert default == llm.default
-    green = llm.for_agent(AgentName.PHASE_GREEN)
-    assert (green.provider, green.model) == ("openrouter", "openai/gpt-5")
-    assert (green.temperature, green.seed, green.max_tokens) == (0.2, 5, 16384)
+    builder = llm.for_agent(AgentName.BUILDER)
+    assert (builder.provider, builder.model) == ("openrouter", "openai/gpt-5")
+    assert (builder.temperature, builder.seed, builder.max_tokens) == (
+        0.2,
+        5,
+        16384,
+    )
     architect = llm.for_agent(AgentName.SOFTWARE_ARCHITECT)
     assert (
         architect.provider,
@@ -173,7 +261,7 @@ def test_llm_default_and_per_agent_resolution() -> None:
     ("raw", "match"),
     [
         (
-            {"agents": {"phase_red": {"provider": "copilot"}}},
+            {"agents": {"builder": {"provider": "copilot"}}},
             "needs a model",
         ),
         (
@@ -193,7 +281,7 @@ def test_llm_default_and_per_agent_resolution() -> None:
         (
             {
                 "agents": {
-                    "phase_red": {
+                    "builder": {
                         "provider": "copilot",
                         "model": "m",
                         "temperature": 0.1,

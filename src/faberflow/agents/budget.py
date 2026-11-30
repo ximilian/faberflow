@@ -1,9 +1,9 @@
 """Shared execution budget and stop-cause tracking across agent engines.
 
-Coding roles must make tangible progress (a content-changing edit or a test
-amendment) within a bounded investigation window instead of reading
-or searching indefinitely. Read-only planning and review roles are bounded by
-time, total tool executions, and turns without requiring writes.
+Coding roles must make tangible progress (a content-changing edit) within a
+bounded investigation window instead of reading or searching indefinitely.
+Read-only planning and review roles are bounded by time, total tool
+executions, and turns without requiring writes.
 """
 
 from __future__ import annotations
@@ -30,6 +30,11 @@ TOOL_LIMIT_NOTE = "Stopped at the tool-call limit."
 
 INVESTIGATIVE_TOOLS = frozenset(
     {"read_file", "search_codebase", "inspect_ast_exports"}
+)
+# The builder's bookkeeping and test runs are neither investigation nor
+# progress: counting them would make a normal red-green loop look stuck.
+NEUTRAL_TOOLS = frozenset(
+    {"run_tests", "read_scratchpad", "update_scratchpad", "report_roadblock"}
 )
 
 
@@ -205,6 +210,8 @@ class BudgetTracker:
             self.read_calls += 1
         elif name == "search_codebase":
             self.search_calls += 1
+        if name in NEUTRAL_TOOLS:
+            return
 
         if mutated and not is_error:
             self.effective_writes += 1

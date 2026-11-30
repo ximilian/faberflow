@@ -50,7 +50,7 @@ def test_openrouter_provider_configures_gateway(
         }
     )
     with EngineRegistry(config) as registry:
-        engine = registry.for_agent(AgentName.PHASE_GREEN)
+        engine = registry.for_agent(AgentName.BUILDER)
     assert isinstance(engine, LangChainEngine)
     llm: Any = engine.llm
     assert llm.model_name == "anthropic/claude-sonnet-4.5"
@@ -73,7 +73,7 @@ def test_openrouter_without_options_sends_no_routing(
         {"default": {"provider": "openrouter", "model": "a/b"}}
     )
     with EngineRegistry(config) as registry:
-        engine = registry.for_agent(AgentName.PHASE_RED)
+        engine = registry.for_agent(AgentName.BUILDER)
     assert isinstance(engine, LangChainEngine)
     assert engine.llm.extra_body == {"usage": {"include": True}}  # type: ignore[attr-defined]
 
@@ -85,11 +85,11 @@ def test_openrouter_passes_reasoning_effort(
     config = LLMConfig.model_validate(
         {
             "default": {"provider": "openrouter", "model": "a/b"},
-            "agents": {"phase_green": {"reasoning_effort": "low"}},
+            "agents": {"builder": {"reasoning_effort": "low"}},
         }
     )
     with EngineRegistry(config) as registry:
-        engine = registry.for_agent(AgentName.PHASE_GREEN)
+        engine = registry.for_agent(AgentName.BUILDER)
     assert isinstance(engine, LangChainEngine)
     assert engine.llm.extra_body == {  # type: ignore[attr-defined]
         "usage": {"include": True},
@@ -237,8 +237,8 @@ def _spec(
     role: Role | None, events: list[str], max_iterations: int = 25
 ) -> AgentSpec:
     return AgentSpec(
-        name="phase_red",
-        system_prompt="You are the red phase.",
+        name="builder",
+        system_prompt="You are the builder.",
         tools=tools_for(role) if role else [],
         max_iterations=max_iterations,
         audit=lambda event, _fields: events.append(event),
@@ -259,7 +259,7 @@ def test_copilot_engine_runs_tools_and_structured_output(
 
     engine, client = _engine(script)
     run = engine.run(
-        _spec(Role.PHASE_RED, events),
+        _spec(Role.BUILDER, events),
         "do the work",
         tool_config_for(tmp_path, writable=()),
         AgentReport,
@@ -288,10 +288,10 @@ def test_copilot_engine_runs_tools_and_structured_output(
     assert options["model"] == "gpt-5"
     assert options["system_message"] == {
         "mode": "replace",
-        "content": "You are the red phase.",
+        "content": "You are the builder.",
     }
     assert options["infinite_sessions"] == {"enabled": False}
-    names = {t.name for t in tools_for(Role.PHASE_RED)}
+    names = {t.name for t in tools_for(Role.BUILDER)}
     assert set(options["available_tools"]) == names
     assert all(t.skip_permission for t in options["tools"])
     assert session.prompts == ["do the work"]
@@ -315,7 +315,7 @@ def test_copilot_tools_keep_faberflow_write_policy(
 
     engine, _ = _engine(script)
     run = engine.run(
-        _spec(Role.PHASE_RED, []),
+        _spec(Role.BUILDER, []),
         "go",
         tool_config_for(tmp_path, writable=("tests/test_a.py",)),
         AgentReport,
@@ -467,8 +467,8 @@ def test_copilot_provider_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with EngineRegistry(config) as registry:
         registry.preflight()
-        first = registry.for_agent(AgentName.PHASE_RED)
-        assert registry.for_agent(AgentName.PHASE_GREEN) is first
+        first = registry.for_agent(AgentName.BUILDER)
+        assert registry.for_agent(AgentName.TASK_REVIEW) is first
         assert isinstance(first, CopilotEngine)
         assert first.deadline_seconds == 45
 
@@ -497,7 +497,7 @@ def test_copilot_engine_captures_assistant_usage_events(
         return _reply('{"summary": "ok"}')
 
     spec = AgentSpec(
-        name="phase_green",
+        name="builder",
         system_prompt="sys",
         tools=[],
         max_iterations=5,
@@ -542,9 +542,9 @@ def test_copilot_engine_enforces_investigation_limit_and_defect_stop(
         investigation_warn_at=1,
     )
     spec = AgentSpec(
-        name="phase_green",
+        name="builder",
         system_prompt="sys",
-        tools=tools_for(Role.PHASE_GREEN),
+        tools=tools_for(Role.BUILDER),
         max_iterations=10,
         budget=budget,
     )

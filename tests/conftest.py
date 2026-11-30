@@ -19,16 +19,14 @@ from faberflow.paths import ProjectPaths
 from faberflow.policy import AccessPolicy
 from faberflow.scaffold import scaffold
 from faberflow.state import (
-    AmendmentVerdict,
     ArchitecturePlan,
     ModuleContract,
     ProjectContext,
     Requirements,
     RunOutcome,
     SymbolStub,
-    SyntaxIssue,
+    TaskReviewVerdict,
     TechnicalTask,
-    TestAmendment,
     TestCase,
     TestOutcome,
     TestPlan,
@@ -166,8 +164,8 @@ def plan_for(task: TechnicalTask) -> TestPlan:
     )
 
 
-def red_test(op: str, body: str | None = None) -> str:
-    """The fake builder's Red test, tagged with its planned case."""
+def case_test(op: str, body: str | None = None) -> str:
+    """The fake builder's test, tagged with its planned case."""
     body = body or f"assert {op}(2, 3) == {EXPECTED[op]}"
     return (
         f"import pytest\n\nfrom calc.{op} import {op}\n\n\n"
@@ -187,15 +185,22 @@ class FakeSuite:
         self.calls: list[tuple[str, str]] = []
         self.previous_plans: list[ArchitecturePlan | None] = []
         self.offline_inspected: list[str] = []
-        self.red_mode: dict[str, str] = {}  # task_id -> "passing" | "valid"
-        self.green_failures: dict[str, int] = {}
+        # task_id -> "valid" | "passing" (asserts nothing) | "untagged"
+        self.test_mode: dict[str, str] = {}
+        # task_id -> builds whose implementation is wrong before it is right
+        self.build_failures: dict[str, int] = {}
+        # task_id -> builds that leave a module that no longer parses
         self.break_syntax: dict[str, int] = {}
-        self.fix_syntax = True
         self.register_in_registry = not disjoint
-        self.amendment_verdicts: list[bool] = []
-        # task_id -> whole-file test content Green submits through amend_test.
-        self.amend: dict[str, str] = {}
-        self.green_notes: list[str] = []
+        # Scripted reviewer answers, consumed in order (default: approve).
+        self.review_verdicts: list[bool] = []
+        # task_id -> (kind, details) the builder reports instead of building.
+        self.roadblocks: dict[str, tuple[str, str]] = {}
+        # Feedback each builder run received, as (task_id, feedback).
+        self.feedbacks: list[tuple[str, str]] = []
+        self.review_briefs: list[str] = []
+        self.test_reports: list[str] = []
+        self.run_tests = True
 
     def business_analyst(
         self, objective: str, context: ProjectContext, audit=None
@@ -259,84 +264,77 @@ class FakeSuite:
             output=TestPlanSet(plans=[plan_for(t) for t in plan.tasks])
         )
 
-    def phase_red(
-        self, task, contracts, test_plan, feedback, config, audit=None
-    ):
-        self.calls.append(("phase_red", task.task_id))
+    def builder(self, task, contracts, test_plan, feedback, config, audit=None):
+        """Tests first, then the implementation, as one run."""
+        self.calls.append(("builder", task.task_id))
+        self.feedbacks.append((task.task_id, feedback))
         op = task.task_id.removeprefix("t-")
-        mode = self.red_mode.get(task.task_id, "valid")
+        worktree = Path(config["configurable"]["worktree_path"])
+        roadblock = self.roadblocks.pop(task.task_id, None)
+        if roadblock is not None:
+            invoke_tool(
+                "report_roadblock",
+                config,
+                kind=roadblock[0],
+                details=roadblock[1],
+                attempts="read the fixture, tried a local override",
+            )
+            return report("blocked by something outside my files")
+        mode = self.test_mode.get(task.task_id, "valid")
         if mode == "untagged":
             content = (
                 f"from calc.{op} import {op}\n\n\ndef test_{op}():\n"
                 f"    assert {op}(2, 3) == {EXPECTED[op]}\n"
             )
         else:
-            content = red_test(op, "assert True" if mode == "passing" else None)
+            content = case_test(
+                op, "assert True" if mode == "passing" else None
+            )
         invoke_tool(
             "write_whole_file",
             config,
             filepath=task.test_files[0],
             content=content,
         )
+        invoke_tool(
+            "update_scratchpad",
+            config,
+            section="progress",
+            content=f"batch 1: tests for {op} written",
+        )
         if audit:
             audit("tool_call", {"tool": "write_whole_file"})
-        return report("tests written")
-
-    def phase_green(
-        self,
-        task,
-        contracts,
-        test_plan,
-        red_notes,
-        file_cache,
-        feedback,
-        config,
-        audit=None,
-    ):
-        self.calls.append(("phase_green", task.task_id))
-        self.green_notes.append(red_notes)
-        op = task.task_id.removeprefix("t-")
-        worktree = Path(config["configurable"]["worktree_path"])
-        amended = self.amend.pop(task.task_id, None)
-        if amended is not None:
-            invoke_tool(
-                "amend_test",
-                config,
-                case_id=case_id(op),
-                filepath=task.test_files[0],
-                content=amended,
-                reason="the expected value contradicts the criteria",
-            )
-            amendments = [
-                TestAmendment(
-                    case_id=case_id(op),
-                    filepath=task.test_files[0],
-                    reason="the expected value contradicts the criteria",
-                )
-            ]
-        else:
-            amendments = []
         if self.break_syntax.get(task.task_id, 0) > 0:
             self.break_syntax[task.task_id] -= 1
             (worktree / f"calc/{op}.py").write_text(
                 f"def {op}(a, b) -> int:\n    return (a\n"
             )
-            run = report("broke syntax", [f"calc/{op}.py"])
-            run.amendments = amendments
-            return run
-        if self.green_failures.get(task.task_id, 0) > 0:
-            self.green_failures[task.task_id] -= 1
+            return report("broke syntax", [task.test_files[0], f"calc/{op}.py"])
+        if self.build_failures.get(task.task_id, 0) > 0:
+            self.build_failures[task.task_id] -= 1
             impl = "0"
         else:
             impl = IMPLEMENTATIONS[op]
-        invoke_tool(
-            "replace_ast_node",
-            config,
-            filepath=f"calc/{op}.py",
-            target_identifier=op,
-            new_code=f"def {op}(a: int, b: int) -> int:\n    return {impl}\n",
+        implementation = (
+            f"def {op}(a: int, b: int) -> int:\n    return {impl}\n"
         )
-        edited = [f"calc/{op}.py"]
+        if "does not parse" in feedback:
+            # The AST tools cannot read a broken module: rewrite it whole.
+            invoke_tool(
+                "write_whole_file",
+                config,
+                filepath=f"calc/{op}.py",
+                content=implementation,
+            )
+        else:
+            invoke_tool(
+                "replace_ast_node",
+                config,
+                filepath=f"calc/{op}.py",
+                target_identifier=op,
+                new_code=implementation,
+            )
+        edited = [task.test_files[0], f"calc/{op}.py"]
         if self.register_in_registry and impl != "0":
             registry = (worktree / "calc/registry.py").read_text()
             if f"def register_{op}" not in registry:
@@ -347,33 +345,9 @@ class FakeSuite:
                     new_code=f'def register_{op}() -> str:\n    return "{op}"\n',
                 )
                 edited.append("calc/registry.py")
-        run = report("implemented", edited)
-        run.amendments = amendments
-        return run
-
-    def syntax_recovery(
-        self,
-        task,
-        issue: SyntaxIssue,
-        attempt,
-        max_attempts,
-        config,
-        audit=None,
-    ):
-        self.calls.append(
-            ("syntax_recovery", f"{task.task_id}:{attempt}:{issue.filepath}")
-        )
-        if self.fix_syntax:
-            op = task.task_id.removeprefix("t-")
-            worktree = Path(config["configurable"]["worktree_path"])
-            (worktree / f"calc/{op}.py").write_text(
-                f"def {op}(a: int, b: int) -> int:\n    return {IMPLEMENTATIONS[op]}\n"
-            )
-        return report("fixed syntax")
-
-    def phase_refactor(self, task, config, audit=None):
-        self.calls.append(("phase_refactor", task.task_id))
-        return report("nothing to refactor")
+        if self.run_tests:
+            self.test_reports.append(invoke_tool("run_tests", config))
+        return report("implemented", edited)
 
     def reconciliation(self, tasks, test_output, config, audit=None):
         self.calls.append(
@@ -391,17 +365,16 @@ class FakeSuite:
         )
         return report("docs updated")
 
-    def amendment_review(
+    def task_review(
         self, task, test_plan, evidence_brief, config, audit=None
-    ) -> AgentRun[AmendmentVerdict]:
-        self.calls.append(("amendment_review", task.task_id))
-        approved = (
-            self.amendment_verdicts.pop(0) if self.amendment_verdicts else True
-        )
+    ) -> AgentRun[TaskReviewVerdict]:
+        self.calls.append(("task_review", task.task_id))
+        self.review_briefs.append(evidence_brief)
+        approved = self.review_verdicts.pop(0) if self.review_verdicts else True
         return AgentRun(
-            output=AmendmentVerdict(
+            output=TaskReviewVerdict(
                 approved=approved,
-                summary="scripted amendment review",
+                summary="scripted task review",
                 reasons=[] if approved else ["weakens the case"],
             )
         )

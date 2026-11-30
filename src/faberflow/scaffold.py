@@ -9,7 +9,7 @@ from string import Template
 from faberflow.config import LanguageName, default_config, dump_config
 from faberflow.drivers import driver_class
 from faberflow.paths import ProjectPaths
-from faberflow.prompts import PROMPT_NAMES, packaged_template
+from faberflow.prompts import PROMPT_NAMES, RETIRED_PROMPTS, packaged_template
 
 GITIGNORE_ENTRIES = (
     ".faberflow/state.db*",
@@ -110,3 +110,14 @@ def refresh_prompts(paths: ProjectPaths) -> list[Path]:
             target.write_text(expected, encoding="utf-8")
             updated.append(target)
     return updated
+
+
+def retire_prompts(paths: ProjectPaths) -> list[Path]:
+    """Delete prompt files of agents that no longer exist."""
+    removed: list[Path] = []
+    for prompt in RETIRED_PROMPTS:
+        target = paths.prompts_dir / f"{prompt}.md"
+        if target.is_file():
+            target.unlink()
+            removed.append(target)
+    return removed

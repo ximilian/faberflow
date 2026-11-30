@@ -16,5 +16,5 @@
   declared in the same contract or already exist in the module. Nested types use `Outer.Inner`.
 - Keep Android framework types (`Context`, `View`, `Activity`) out of logic that is meant to be unit
   tested: put that logic behind plain Kotlin classes and pass dependencies through constructors.
-- Stubs are not compiled before approval; a compile problem in a stub surfaces when Red runs the
-  tests. Gradle build files, `AndroidManifest.xml`, `gradle/` and `src/androidTest` are human-owned.
+- Stubs are not compiled before approval; a compile problem in a stub surfaces when the builder
+  first runs the tests. Gradle build files, `AndroidManifest.xml`, `gradle/` and `src/androidTest` are human-owned.

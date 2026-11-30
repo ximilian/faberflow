@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -92,20 +93,16 @@ class AgentName(StrEnum):
     BUSINESS_ANALYST = "business_analyst"
     SOFTWARE_ARCHITECT = "software_architect"
     TEST_PLANNER = "test_planner"
-    PHASE_RED = "phase_red"
-    PHASE_GREEN = "phase_green"
-    SYNTAX_RECOVERY = "syntax_recovery"
-    PHASE_REFACTOR = "phase_refactor"
+    BUILDER = "builder"
     RECONCILIATION = "reconciliation"
     TECHNICAL_WRITER = "technical_writer"
-    AMENDMENT_REVIEW = "amendment_review"
+    TASK_REVIEW = "task_review"
 
 
 class RecoveryConfig(_Strict):
-    """Bounds for the independent review of test amendments."""
+    """Bounds for the independent review of a finished task."""
 
-    max_amendment_reviews: int = Field(default=2, ge=1, le=6)
-    amendment_approval: Literal["reviewer", "human"] = "reviewer"
+    max_reviews: int = Field(default=2, ge=1, le=6)
     review_max_active_seconds: float = Field(default=90.0, gt=0)
     review_max_tool_calls: int = Field(default=8, ge=1, le=50)
     review_max_turns: int = Field(default=8, ge=1, le=50)
@@ -211,11 +208,15 @@ class LLMConfig(_Strict):
 
 class LimitsConfig(_Strict):
     max_fan_out: int = Field(default=3, ge=1, le=3)
-    max_red_retries: int = Field(default=3, ge=1)
-    max_green_retries: int = Field(default=5, ge=1)
-    max_syntax_retries: int = Field(default=3, ge=1)
+    # Builds that the deterministic checks or the reviewer may send back.
+    max_build_retries: int = Field(default=3, ge=1)
     max_reconcile_retries: int = Field(default=3, ge=1)
     max_coding_tool_calls: int = Field(default=60, ge=1, le=500)
+    # The builder owns a whole task (tests, code, refactor) in one run, so it
+    # gets its own, larger ceilings than the single-purpose coding agents.
+    max_build_iterations: int = Field(default=80, ge=1, le=400)
+    max_build_tool_calls: int = Field(default=150, ge=1, le=1000)
+    max_build_active_seconds: float = Field(default=1500.0, gt=0)
     max_investigation_calls: int = Field(default=12, ge=1, le=200)
     investigation_warn_at: int = Field(default=8, ge=1, le=200)
     max_coding_active_seconds: float = Field(default=300.0, gt=0)
@@ -323,11 +324,65 @@ def load_config(paths: ProjectPaths) -> FaberflowConfig:
     return parse_config(path)
 
 
+# Keys of the retired red/green pipeline. Strict validation would reject them,
+# so a config written for it is migrated (with a warning) instead of breaking.
+# TODO: remove one release after the single-builder pipeline ships.
+_LEGACY_AGENTS = {
+    "phase_green": "builder",
+    "phase_red": "builder",
+    "amendment_review": "task_review",
+}
+_DROPPED_AGENTS = ("syntax_recovery", "phase_refactor")
+_DROPPED_LIMITS = ("max_red_retries", "max_green_retries", "max_syntax_retries")
+_DROPPED_RECOVERY = ("max_amendment_reviews", "amendment_approval")
+
+
+def migrate_legacy_config(
+    raw: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Map retired config keys to their single-builder equivalents."""
+    notes: list[str] = []
+    llm = raw.get("llm")
+    agents = llm.get("agents") if isinstance(llm, dict) else None
+    if isinstance(agents, dict):
+        for old, new in _LEGACY_AGENTS.items():
+            if old not in agents:
+                continue
+            override = agents.pop(old)
+            if new in agents:
+                notes.append(f"llm.agents.{old} ignored: {new} is set")
+            else:
+                agents[new] = override
+                notes.append(f"llm.agents.{old} is now llm.agents.{new}")
+        for old in _DROPPED_AGENTS:
+            if old in agents:
+                del agents[old]
+                notes.append(f"llm.agents.{old} removed: the builder does it")
+    for section, names in (
+        ("limits", _DROPPED_LIMITS),
+        ("recovery", _DROPPED_RECOVERY),
+    ):
+        values = raw.get(section)
+        if not isinstance(values, dict):
+            continue
+        for name in names:
+            if name in values:
+                del values[name]
+                notes.append(f"{section}.{name} removed: no longer used")
+        if not values:
+            del raw[section]
+    return raw, notes
+
+
 def parse_config(path: Path) -> FaberflowConfig:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in {path}: {exc}") from exc
+    if isinstance(raw, dict):
+        raw, notes = migrate_legacy_config(raw)
+        for note in notes:
+            warnings.warn(f"{path}: {note}", FutureWarning, stacklevel=2)
     try:
         return FaberflowConfig.model_validate(raw)
     except ValidationError as exc:

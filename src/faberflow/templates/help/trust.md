@@ -4,10 +4,10 @@ Workshop is the only isolation boundary: Faberflow, its state and the tests it r
 sandbox and its user. Inside it:
 
 - **Agent tools** are restricted by a trusted, per-role `AccessPolicy` built from the approved plan:
-  the architect and test planner are read-only, PhaseRed writes only its declared test files,
-  PhaseGreen/refactor only its `mutates_modules` (PhaseGreen may also change a test, but only
-  through `amend_test` for one planned case, and the amendment is verified against the original
-  stubs and independently reviewed before it counts), reconciliation only the merged tasks' modules, the technical writer only
+  the architect and test planner are read-only, the builder writes only its declared test files
+  and its `mutates_modules` (it cannot finish a task by itself: deterministic checks, a stub
+  control and an independent read-only review decide, and a roadblock hands control to a human),
+  reconciliation only the merged tasks' modules, the technical writer only
   `README.md` and `docs/**/*.md`. Build/dependency/CI configuration and hidden paths are
   human-owned. Missing policies deny writes.
 - **Actual changes** are checked with `git status` before every commit, so out-of-band edits block
@@ -23,3 +23,7 @@ sandbox and its user. Inside it:
 - One mutating command (`run`, `gc`, `reset-worktree`, `roadmap run`) may hold the project lock at
   a time.
 - The base branch is never written: stubs go on the session setup branch after approval.
+- **The builder's memory and reports** (scratchpad, roadblock) are written through its own tools to
+  paths the graph chooses, outside the worktree; the model supplies content only, sections are
+  size-bounded, and the scratchpad is treated as the builder's own untrusted notes when it is shown
+  to the reviewer or at the gate.

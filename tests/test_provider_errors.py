@@ -13,7 +13,7 @@ from faberflow.provider_errors import (
     redact_body,
 )
 
-OP = "phase_green:task-1:attempt"
+OP = "tdd_build:task-1:attempt"
 
 
 class _FakeAPIError(Exception):

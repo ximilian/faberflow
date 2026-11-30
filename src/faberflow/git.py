@@ -6,7 +6,6 @@ import hashlib
 import os
 import stat
 import subprocess
-import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -156,39 +155,6 @@ def commit_all(
     return head_commit(cwd)
 
 
-def snapshot_test_commit(cwd: Path, paths: list[str], message: str) -> str:
-    """Freeze the candidate tests without moving the live branch or index."""
-    parent = head_commit(cwd)
-    with tempfile.TemporaryDirectory() as tmp:
-        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        run_git(cwd, "read-tree", parent, env=env)
-        run_git(cwd, "add", "-A", "--", *paths, env=env)
-        tree = run_git(cwd, "write-tree", env=env).strip()
-    sha = run_git(
-        cwd,
-        "commit-tree",
-        tree,
-        "-p",
-        parent,
-        "-m",
-        message,
-        env=_identity_env(cwd),
-    ).strip()
-    # Keep the object reachable across long pauses, local to this worktree.
-    run_git(
-        cwd, *_NO_HOOKS, "update-ref", "refs/worktree/faberflow-amendment", sha
-    )
-    return sha
-
-
-def adopt_test_commit(cwd: Path, sha: str, paths: list[str]) -> None:
-    """Publish the exact reviewed tree. Do not stage from a mutable worktree."""
-    if head_commit(cwd) != sha:  # replay after the ref was updated
-        parent = resolve_commit(cwd, f"{sha}^")
-        run_git(cwd, *_NO_HOOKS, "update-ref", "HEAD", sha, parent)
-    run_git(cwd, "reset", "-q", sha, "--", *paths)
-
-
 def start_merge(cwd: Path, branch: str) -> None:
     run_git(
         cwd,
@@ -248,11 +214,6 @@ def changed_files(cwd: Path, since: str | None = None) -> list[str]:
         return changed_paths(cwd)
     tracked = run_git(cwd, "diff", "-z", "--name-only", since).split("\0")
     return sorted({p for p in (*tracked, *changed_paths(cwd)) if p})
-
-
-def hard_reset(cwd: Path, commit: str) -> None:
-    run_git(cwd, "reset", "-q", "--hard", commit)
-    run_git(cwd, "clean", "-q", "-fd")
 
 
 def merge_in_progress(cwd: Path) -> bool:

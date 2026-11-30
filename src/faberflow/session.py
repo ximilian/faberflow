@@ -37,6 +37,7 @@ from faberflow.roadmap import (
     feature_progress,
     load_roadmap,
 )
+from faberflow.scratchpad import Scratchpad
 from faberflow.state import (
     HumanDecision,
     MasterPhase,
@@ -59,7 +60,6 @@ class BlockedTask:
     node: str
     is_interrupt: bool
     reason: str
-    phase: str
     retries: str
     recovery: RecoveryKind | None = None
 
@@ -79,6 +79,15 @@ class BlockedTask:
         ):
             return ["retry", "abort"]
         return ["resume", "retry", "abort"]
+
+
+def scratchpad_text(graphs: Graphs, blocked: BlockedTask) -> str:
+    """What the builder wrote down about a blocked task, if anything."""
+    parsed = parse_task_thread_id(blocked.thread_id)
+    if parsed is None:
+        return ""
+    path = graphs.runtime.paths.task_scratchpad(*parsed)
+    return Scratchpad(path).render() if path.is_file() else ""
 
 
 def _error_of(snapshot: StateSnapshot) -> str:
@@ -140,11 +149,9 @@ def list_blocked_tasks(
                 reason=values.get("blocker_reason")
                 or _error_of(snapshot)
                 or "paused",
-                phase=str(values.get("phase", "")),
                 retries=(
-                    f"red={values.get('red_retries', 0)} "
-                    f"green={values.get('green_retries', 0)} "
-                    f"syntax={values.get('syntax_retries', 0)}"
+                    f"build={values.get('build_retries', 0)} "
+                    f"review={values.get('reviews_used', 0)}"
                 ),
                 recovery=(
                     TaskRecovery.model_validate(recovery).kind

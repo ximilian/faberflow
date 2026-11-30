@@ -789,11 +789,17 @@ def _blocked_choices(
 def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
     import questionary
 
+    from faberflow.session import scratchpad_text
     from faberflow.state import HumanDecision
 
     console.print(
         Panel(Text(choice.reason), title=f"Blocked: {choice.task_id}")
     )
+    notes = scratchpad_text(graphs, choice)
+    if notes:
+        console.print(
+            Panel(Text(notes), title=f"Builder's scratchpad: {choice.task_id}")
+        )
     action = questionary.select(
         f"Action for {choice.task_id} ({choice.retries}):",
         choices=choice.actions,
@@ -927,8 +933,7 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
         "Task",
         "Status",
         "Node",
-        "Phase",
-        "Retries r/g/s",
+        "Retries b/r",
         *(("Usage",) if show_usage else ()),
         "Blocker / error",
     ]
@@ -938,15 +943,11 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
         snapshot = graphs.task.get_state(
             thread_config(task_thread_id(state.session_id, task_id))
         )
-        node, phase, retries = "-", "-", "-"
-        if snapshot.values:
+        node, retries = "-", "-"
+        if snapshot.values and "build_retries" in snapshot.values:
             child = TDDTaskState.model_validate(snapshot.values)
             node = snapshot.next[0] if snapshot.next else "done"
-            phase = str(child.phase)
-            retries = (
-                f"{child.red_retries}/{child.green_retries}"
-                f"/{child.syntax_retries}"
-            )
+            retries = f"{child.build_retries}/{child.reviews_used}"
         style = _STATUS_STYLE.get(record.status, "")
         usage_col: tuple[str, ...] = ()
         if show_usage:
@@ -958,7 +959,6 @@ def _print_tasks(graphs: Graphs, state: MasterState) -> None:
             task_id,
             f"[{style}]{record.status}[/]",
             node,
-            phase,
             retries,
             *usage_col,
             (record.error or "")[:120],

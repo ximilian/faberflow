@@ -46,9 +46,9 @@ dependencies are cached. Use `language.pass_env` for further variables (e.g. pro
   or start the backticked name with the id: ``fun `T1-empty-input returns zero`()`` (works with JUnit 4
   and Robolectric).
 - A single `assertEquals("literal", actual)` as a direct statement lets Faberflow verify the planned
-  expected value; other assertion styles escalate amendments to a human.
+  expected value; other assertion styles are not matched mechanically, so the reviewer reads them.
 - Stubs are `TODO()` bodies, which fail with `kotlin.NotImplementedError` (reported as "not
   implemented"). They are not compiled before plan approval, so a stub that does not compile shows up
-  as a compilation error in Red.
+  as a compilation error when the builder first runs the tests.
 
 See `faberflow help config` and `faberflow help gates` for the rest.

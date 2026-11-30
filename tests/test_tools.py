@@ -8,8 +8,12 @@ from langchain_core.runnables import RunnableConfig
 
 from faberflow.drivers import ASTParseError
 from faberflow.policy import AccessPolicy
+from faberflow.scratchpad import MAX_SECTION_CHARS, Scratchpad
+from faberflow.state import TechnicalTask
 from faberflow.tools import (
     ALL_TOOLS,
+    RUN_TESTS_KEY,
+    SCRATCHPAD_KEY,
     TOOL_ACCESS,
     PathSecurityError,
     Role,
@@ -168,7 +172,7 @@ def test_runtime_tool_config_defaults_dependency_root_for_task_worktrees(
     (site / "app.py").write_text("class App:\n    _notifications = ()\n")
     task_wt = tmp_path / "task-wt"
     task_wt.mkdir()
-    policy = AccessPolicy.for_paths("phase_red", ("tests/test_ui.py",))
+    policy = AccessPolicy.for_paths("builder", ("tests/test_ui.py",))
 
     root_cfg = runtime.tool_config(root, policy)
     assert root_cfg["configurable"]["dependency_root"] is None
@@ -425,62 +429,40 @@ def test_search_skips_runtime_paths(worktree: Path, tool_config_for) -> None:
 EXPECTED_MATRIX = {
     "read_file": {
         Role.ARCHITECT,
-        Role.PHASE_RED,
-        Role.PHASE_GREEN,
-        Role.SYNTAX_RECOVERY,
+        Role.BUILDER,
         Role.RECONCILIATION,
         Role.TECH_WRITER,
-        Role.AMENDMENT_REVIEW,
+        Role.TASK_REVIEW,
         Role.TEST_PLANNER,
     },
     "search_codebase": {
         Role.ARCHITECT,
-        Role.PHASE_RED,
-        Role.PHASE_GREEN,
+        Role.BUILDER,
         Role.RECONCILIATION,
-        Role.AMENDMENT_REVIEW,
+        Role.TASK_REVIEW,
         Role.TEST_PLANNER,
     },
     "inspect_ast_exports": {
         Role.ARCHITECT,
-        Role.PHASE_RED,
-        Role.PHASE_GREEN,
+        Role.BUILDER,
         Role.RECONCILIATION,
-        Role.AMENDMENT_REVIEW,
+        Role.TASK_REVIEW,
         Role.TEST_PLANNER,
     },
-    "replace_ast_node": {
-        Role.PHASE_GREEN,
-        Role.SYNTAX_RECOVERY,
-        Role.RECONCILIATION,
-    },
-    "insert_ast_node": {
-        Role.PHASE_GREEN,
-        Role.SYNTAX_RECOVERY,
-        Role.RECONCILIATION,
-    },
-    "upsert_module_statement": {
-        Role.PHASE_GREEN,
-        Role.SYNTAX_RECOVERY,
-        Role.RECONCILIATION,
-    },
-    "add_import": {
-        Role.PHASE_GREEN,
-        Role.SYNTAX_RECOVERY,
-        Role.RECONCILIATION,
-    },
+    "replace_ast_node": {Role.BUILDER, Role.RECONCILIATION},
+    "insert_ast_node": {Role.BUILDER, Role.RECONCILIATION},
+    "upsert_module_statement": {Role.BUILDER, Role.RECONCILIATION},
+    "add_import": {Role.BUILDER, Role.RECONCILIATION},
     "write_whole_file": {
-        Role.PHASE_RED,
-        Role.PHASE_GREEN,
-        # AST tools cannot parse the broken file it must repair.
-        Role.SYNTAX_RECOVERY,
+        Role.BUILDER,
         Role.RECONCILIATION,
         Role.TECH_WRITER,
     },
-    "amend_test": {
-        # Only the builder's Green turn may change a test, case by case.
-        Role.PHASE_GREEN,
-    },
+    # Bound to one task's tests and scratchpad: only its builder has them.
+    "run_tests": {Role.BUILDER},
+    "read_scratchpad": {Role.BUILDER},
+    "update_scratchpad": {Role.BUILDER},
+    "report_roadblock": {Role.BUILDER},
 }
 
 
@@ -507,108 +489,168 @@ def test_tool_schemas_hide_runnable_config(tool_name: str) -> None:
     assert "config" not in ALL_TOOLS[tool_name].args
 
 
-TWO_CASES = (
-    "import pytest\n\n\n"
-    '@pytest.mark.case("T1-one")\n'
-    "def test_one():\n    assert 1 == {one}\n\n\n"
-    '@pytest.mark.case("T2-two")\n'
-    "def test_two():\n    assert 2 == {two}\n"
-)
-
-
 @pytest.fixture
-def amend_cfg(worktree: Path) -> RunnableConfig:
+def builder_cfg(worktree: Path, tmp_path: Path) -> RunnableConfig:
     (worktree / "tests").mkdir(exist_ok=True)
-    (worktree / "tests" / "test_cases.py").write_text(
-        TWO_CASES.format(one=1, two=3)
-    )
+    calls: list[list[str] | None] = []
+
+    def run(files: list[str] | None) -> str:
+        calls.append(files)
+        return "Outcome: passed"
+
     return {
         "configurable": {
             "worktree_path": str(worktree),
             "language": "python",
-            "access_policy": AccessPolicy(
-                "phase_green",
-                frozenset({"pkg/mod.py"}),
-                amendable=frozenset({"tests/test_cases.py"}),
-                case_ids=frozenset({"T1-one", "T2-two"}),
+            "access_policy": AccessPolicy.for_task(
+                "builder",
+                TechnicalTask(
+                    task_id="t-one",
+                    title="One",
+                    description="Implement the one module",
+                    mutates_modules=["pkg/mod.py"],
+                    test_files=["tests/test_mod.py"],
+                ),
             ),
+            SCRATCHPAD_KEY: str(tmp_path / "logs" / "t-one.scratchpad.md"),
+            RUN_TESTS_KEY: run,
+            "calls": calls,
         }
     }
 
 
-def test_amend_test_rewrites_only_the_named_case(
-    amend_cfg, worktree: Path
+def test_the_builder_writes_both_its_tests_and_its_modules(
+    builder_cfg, worktree: Path
+) -> None:
+    invoke_tool(
+        "write_whole_file",
+        builder_cfg,
+        filepath="tests/test_mod.py",
+        content="def test_one():\n    assert 1 == 1\n",
+    )
+    invoke_tool(
+        "write_whole_file",
+        builder_cfg,
+        filepath="pkg/mod.py",
+        content="def foo(x: int) -> int:\n    return x + 1\n",
+    )
+    assert (worktree / "tests" / "test_mod.py").is_file()
+    assert "x + 1" in (worktree / "pkg" / "mod.py").read_text()
+
+
+def test_the_builder_cannot_write_other_files(builder_cfg) -> None:
+    for path in ("pkg/other.py", "tests/test_other.py", "pyproject.toml"):
+        with pytest.raises(WriteRestrictedError):
+            invoke_tool(
+                "write_whole_file",
+                builder_cfg,
+                filepath=path,
+                content="x = 1\n",
+            )
+
+
+def test_run_tests_calls_the_graph_supplied_runner(builder_cfg) -> None:
+    assert invoke_tool("run_tests", builder_cfg) == "Outcome: passed"
+    invoke_tool("run_tests", builder_cfg, files=["tests/test_mod.py"])
+    assert builder_cfg["configurable"]["calls"] == [
+        None,
+        ["tests/test_mod.py"],
+    ]
+
+
+def test_run_tests_needs_a_graph_supplied_runner(cfg) -> None:
+    with pytest.raises(PathSecurityError):
+        invoke_tool("run_tests", cfg)
+
+
+def test_scratchpad_tools_round_trip_and_persist(
+    builder_cfg, tmp_path: Path
 ) -> None:
     out = invoke_tool(
-        "amend_test",
-        amend_cfg,
-        case_id="T2-two",
-        filepath="tests/test_cases.py",
-        content=TWO_CASES.format(one=1, two=2),
-        reason="2 == 2",
+        "update_scratchpad",
+        builder_cfg,
+        section="progress",
+        content="batch 1: red",
     )
-    assert out.startswith("Amended T2-two in tests/test_cases.py")
-    text = (worktree / "tests" / "test_cases.py").read_text()
-    assert "assert 2 == 2" in text
+    assert out.startswith("Updated progress")
+    invoke_tool(
+        "update_scratchpad",
+        builder_cfg,
+        section="progress",
+        content="batch 1: green",
+    )
+    shown = invoke_tool("read_scratchpad", builder_cfg)
+    assert "batch 1: red\nbatch 1: green" in shown
+    assert (tmp_path / "logs" / "t-one.scratchpad.md").is_file()
+
+    invoke_tool(
+        "update_scratchpad",
+        builder_cfg,
+        section="progress",
+        content="batch 1: done",
+        mode="replace",
+    )
+    assert "batch 1: red" not in invoke_tool("read_scratchpad", builder_cfg)
 
 
 @pytest.mark.parametrize(
-    ("case_id", "content", "match"),
+    ("section", "mode", "match"),
     [
-        # Another case's test changed under T2's name.
-        ("T2-two", TWO_CASES.format(one=9, two=3), "not tagged with T2-two"),
-        # Dropping a case tag removes a planned case.
-        (
-            "T2-two",
-            TWO_CASES.format(one=1, two=2).replace(
-                '@pytest.mark.case("T2-two")\n', ""
-            ),
-            "dropped case tag",
-        ),
-        # Deleting a test is never an amendment.
-        (
-            "T1-one",
-            TWO_CASES.format(one=1, two=3).split("\n\n\n@pytest.mark.case")[0]
-            + "\n",
-            "removed test test_two",
-        ),
-        # Unknown case ids are refused before the file is read.
-        ("T9-nope", TWO_CASES.format(one=1, two=2), "may not amend"),
+        ("tests", "append", "unknown section"),
+        ("progress", "overwrite", "mode must be"),
     ],
 )
-def test_amend_test_refuses_out_of_scope_changes(
-    amend_cfg, worktree: Path, case_id: str, content: str, match: str
+def test_scratchpad_update_rejects_bad_arguments(
+    builder_cfg, section: str, mode: str, match: str
 ) -> None:
-    before = (worktree / "tests" / "test_cases.py").read_text()
     with pytest.raises(Exception, match=match):
         invoke_tool(
-            "amend_test",
-            amend_cfg,
-            case_id=case_id,
-            filepath="tests/test_cases.py",
-            content=content,
-            reason="because",
-        )
-    assert (worktree / "tests" / "test_cases.py").read_text() == before
-
-
-def test_builder_cannot_write_tests_with_ordinary_tools(amend_cfg) -> None:
-    with pytest.raises(WriteRestrictedError):
-        invoke_tool(
-            "write_whole_file",
-            amend_cfg,
-            filepath="tests/test_cases.py",
-            content="def test_one():\n    assert True\n",
+            "update_scratchpad",
+            builder_cfg,
+            section=section,
+            content="x",
+            mode=mode,
         )
 
 
-def test_amend_test_requires_a_trusted_policy(cfg) -> None:
-    with pytest.raises(WriteRestrictedError):
+def test_scratchpad_sections_are_size_limited(builder_cfg) -> None:
+    with pytest.raises(Exception, match="rewrite it shorter"):
         invoke_tool(
-            "amend_test",
-            cfg,
-            case_id="T1-one",
-            filepath="tests/test_cases.py",
-            content="x = 1\n",
-            reason="r",
+            "update_scratchpad",
+            builder_cfg,
+            section="decisions",
+            content="x" * (MAX_SECTION_CHARS + 1),
+        )
+
+
+def test_scratchpad_tools_need_a_trusted_location(cfg) -> None:
+    with pytest.raises(PathSecurityError):
+        invoke_tool("read_scratchpad", cfg)
+
+
+def test_report_roadblock_records_for_the_graph(
+    builder_cfg, tmp_path: Path
+) -> None:
+    out = invoke_tool(
+        "report_roadblock",
+        builder_cfg,
+        kind="environment",
+        details="conftest imports a removed module",
+        attempts="stubbed the import",
+    )
+    assert "Roadblock recorded" in out
+    pad = Scratchpad(tmp_path / "logs" / "t-one.scratchpad.md")
+    report = pad.roadblock()
+    assert report is not None
+    assert (report.kind, report.attempts) == (
+        "environment",
+        "stubbed the import",
+    )
+    assert "[environment] conftest imports" in pad.sections()["roadblocks"]
+
+
+def test_report_roadblock_rejects_an_unknown_kind(builder_cfg) -> None:
+    with pytest.raises(Exception, match="kind must be"):
+        invoke_tool(
+            "report_roadblock", builder_cfg, kind="mood", details="grumpy"
         )

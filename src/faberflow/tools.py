@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -18,13 +18,19 @@ from faberflow.drivers import LanguageDriver, get_driver
 from faberflow.execution import run_bounded
 from faberflow.paths import PathSecurityError, resolve_in_root
 from faberflow.policy import AccessPolicy
-from faberflow.test_cases import scope_errors
+from faberflow.scratchpad import Scratchpad
+from faberflow.state import Roadblock
 
 WORKTREE_KEY = "worktree_path"
 LANGUAGE_KEY = "language"
 FORMATTER_KEY = "formatter"
 POLICY_KEY = "access_policy"
 DEPENDENCY_ROOT_KEY = "dependency_root"
+# Trusted, graph-supplied hooks behind the builder's stateful tools. The model
+# only ever passes content; it never chooses where a scratchpad lives or how
+# tests are run.
+SCRATCHPAD_KEY = "scratchpad"
+RUN_TESTS_KEY = "run_tests"
 
 MAX_READ_BYTES = 256_000
 MAX_ECHO_CHARS = 20_000
@@ -54,7 +60,10 @@ TOOL_EMOJI: dict[str, str] = {
     "upsert_module_statement": "✏️",
     "add_import": "📥",
     "write_whole_file": "📝",
-    "amend_test": "🩹",
+    "run_tests": "🧪",
+    "read_scratchpad": "🗒️",
+    "update_scratchpad": "🗒️",
+    "report_roadblock": "🚧",
 }
 
 
@@ -116,13 +125,15 @@ def describe_tool_call(
             detail = f"Adding import to {filepath}"
         case "write_whole_file" if filepath:
             detail = f"Writing {filepath}"
-        case "amend_test":
-            case_id = _clip(params.get("case_id", ""))
-            detail = (
-                f"Amending test {case_id} in {filepath}"
-                if case_id and filepath
-                else "Amending a test"
-            )
+        case "run_tests":
+            detail = "Running tests"
+        case "read_scratchpad":
+            detail = "Reading the scratchpad"
+        case "update_scratchpad":
+            section = _clip(params.get("section", ""))
+            detail = f"Updating the scratchpad ({section})"
+        case "report_roadblock":
+            detail = f"Reporting a {_clip(params.get('kind', ''))} roadblock"
         case _:
             detail = f"Running {tool_name}"
     return f"{emoji} {detail}"
@@ -454,43 +465,73 @@ def write_whole_file(
     return f"Wrote {rel} ({len(content.splitlines())} lines)"
 
 
-@tool
-def amend_test(
-    case_id: str,
-    filepath: str,
-    content: str,
-    reason: str,
-    config: RunnableConfig,
-) -> str:
-    """Rewrite a test file to correct the tests of one planned case.
+def _scratchpad(config: RunnableConfig) -> Scratchpad:
+    path = (config or {}).get("configurable", {}).get(SCRATCHPAD_KEY)
+    if not path:
+        raise PathSecurityError("this agent has no scratchpad")
+    return Scratchpad(Path(path))
 
-    Use only when a test contradicts the task's acceptance criteria or its
-    test plan (wrong expected value, wrong fixture, unstable assertion).
-    Only tests tagged with `case_id` may change, and no test or case tag may
-    be removed. The amendment is re-verified against the original stubs and
-    independently reviewed before the tests count.
+
+@tool
+def run_tests(config: RunnableConfig, files: list[str] | None = None) -> str:
+    """Run the task's tests and return the outcome with the filtered output.
+
+    Without `files` every test file of the task runs. Pass a subset of the
+    task's test files to focus on one of them.
     """
-    rt = runtime_from_config(config)
-    rel = rt.rel(resolve_in_root(rt.root, filepath))
-    if rt.policy is None or not rt.policy.can_amend(rel, case_id):
-        role = rt.policy.role if rt.policy else "this agent"
-        raise WriteRestrictedError(
-            f"{role} may not amend case {case_id!r} in {rel}"
-        )
-    if not reason.strip():
-        raise ValueError("give the reason the test is wrong")
-    path = resolve_in_root(rt.root, filepath, write=True)
-    before = _read_path(path, filepath) if path.is_file() else ""
-    rt.driver.check_syntax(content, rel)
-    content = rt.driver.format(content, rel, rt.root)
-    rt.driver.check_syntax(content, rel)
-    errors = scope_errors(rt.driver, before, content, rel, {case_id})
-    if errors:
-        raise ValueError("amendment rejected: " + "; ".join(errors))
-    if content == before:
-        return f"No change to {rel}"
-    _atomic_write(path, content)
-    return f"Amended {case_id} in {rel}" + _echo(rel, content)
+    runner: Callable[[list[str] | None], str] | None = (
+        (config or {}).get("configurable", {}).get(RUN_TESTS_KEY)
+    )
+    if runner is None:
+        raise PathSecurityError("this agent cannot run tests")
+    return runner(files)
+
+
+@tool
+def read_scratchpad(config: RunnableConfig) -> str:
+    """Read your scratchpad: progress, decisions and roadblocks so far."""
+    return _scratchpad(config).render()
+
+
+@tool
+def update_scratchpad(
+    section: str,
+    content: str,
+    config: RunnableConfig,
+    mode: str = "append",
+) -> str:
+    """Record progress, a decision or a blocker in your scratchpad.
+
+    `section` is `progress`, `decisions` or `roadblocks`; `mode` is `append`
+    or `replace`. Sections are size-limited: keep only what a fresh run would
+    need to continue (batch status, what passed, what is left, why you chose
+    an approach).
+    """
+    if mode not in ("append", "replace"):
+        raise ValueError("mode must be 'append' or 'replace'")
+    return _scratchpad(config).update(section, content, append=mode == "append")
+
+
+@tool
+def report_roadblock(
+    kind: str, details: str, config: RunnableConfig, attempts: str = ""
+) -> str:
+    """Stop and report a blocker you cannot fix inside the files you own.
+
+    `kind` is `environment` (a file you may not edit is broken, for example a
+    shared test fixture, or a dependency is missing) or `plan` (the approved
+    plan or an interface contract cannot be built as written). Do not work
+    around a blocker. After calling this, end your turn with a short summary.
+    """
+    if kind not in ("environment", "plan"):
+        raise ValueError("kind must be 'environment' or 'plan'")
+    _scratchpad(config).record_roadblock(
+        Roadblock(kind=kind, details=details.strip(), attempts=attempts.strip())
+    )
+    return (
+        "Roadblock recorded. Stop now: end your turn with a one-paragraph "
+        "summary of what is blocked and what you tried."
+    )
 
 
 ALL_TOOLS: dict[str, BaseTool] = {
@@ -504,7 +545,10 @@ ALL_TOOLS: dict[str, BaseTool] = {
         upsert_module_statement,
         add_import,
         write_whole_file,
-        amend_test,
+        run_tests,
+        read_scratchpad,
+        update_scratchpad,
+        report_roadblock,
     )
 }
 
@@ -512,35 +556,26 @@ ALL_TOOLS: dict[str, BaseTool] = {
 class Role(StrEnum):
     ARCHITECT = "architect"
     TEST_PLANNER = "test_planner"
-    PHASE_RED = "phase_red"
-    PHASE_GREEN = "phase_green"
-    SYNTAX_RECOVERY = "syntax_recovery"
+    BUILDER = "builder"
     RECONCILIATION = "reconciliation"
     TECH_WRITER = "tech_writer"
-    AMENDMENT_REVIEW = "amendment_review"
+    TASK_REVIEW = "task_review"
 
-
-_MUTATORS = (
-    "replace_ast_node",
-    "insert_ast_node",
-    "upsert_module_statement",
-    "add_import",
-)
 
 _READERS = ("read_file", "search_codebase", "inspect_ast_exports")
+# Tools bound to one task's graph state (its tests and its scratchpad).
+_TASK_TOOLS = frozenset(
+    {"run_tests", "read_scratchpad", "update_scratchpad", "report_roadblock"}
+)
 
 TOOL_ACCESS: dict[Role, frozenset[str]] = {
     Role.ARCHITECT: frozenset(_READERS),
     Role.TEST_PLANNER: frozenset(_READERS),
-    Role.PHASE_RED: frozenset({*_READERS, "write_whole_file"}),
-    Role.PHASE_GREEN: frozenset(ALL_TOOLS),
-    Role.SYNTAX_RECOVERY: frozenset(
-        {"read_file", "write_whole_file", *_MUTATORS}
-    ),
-    # Reconciliation fixes merged code; only the builder may amend a test.
-    Role.RECONCILIATION: frozenset(ALL_TOOLS) - {"amend_test"},
+    Role.BUILDER: frozenset(ALL_TOOLS),
+    # Reconciliation fixes merged code outside any single task.
+    Role.RECONCILIATION: frozenset(ALL_TOOLS) - _TASK_TOOLS,
     Role.TECH_WRITER: frozenset({"read_file", "write_whole_file"}),
-    Role.AMENDMENT_REVIEW: frozenset(_READERS),
+    Role.TASK_REVIEW: frozenset(_READERS),
 }
 
 

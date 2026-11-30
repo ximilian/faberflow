@@ -57,7 +57,7 @@ def saver(project: ProjectPaths) -> Iterator[SqliteSaver]:
 @pytest.fixture
 def runtime(project: ProjectPaths, fake_suite: FakeSuite) -> Runtime:
     config = load_config(project)
-    config.limits.max_green_retries = 2
+    config.limits.max_build_retries = 2
     return Runtime(project, config, fake_suite)  # type: ignore[arg-type]
 
 
@@ -641,23 +641,24 @@ def test_dependent_task_starts_from_its_dependencys_merged_code(
     _disjoint(fake_suite)
     _depend_mul_on_add(fake_suite)
     seen: dict[str, str] = {}
-    original_red = fake_suite.phase_red
+    original_builder = fake_suite.builder
 
-    def spying_red(task, contracts, plan, feedback, config, audit=None):
+    def spying_builder(task, contracts, plan, feedback, config, audit=None):
         worktree = Path(config["configurable"]["worktree_path"])
         seen[task.task_id] = (worktree / "calc/add.py").read_text()
-        return original_red(task, contracts, plan, feedback, config, audit)
+        return original_builder(task, contracts, plan, feedback, config, audit)
 
-    fake_suite.phase_red = spying_red  # type: ignore[method-assign]
+    fake_suite.builder = spying_builder  # type: ignore[method-assign]
     start_master(graphs, SESSION, "objective")
     _approve(graphs)
 
     assert _next(graphs) == (GATE_INTEGRATION,)
     assert "NotImplementedError" in seen["t-add"]
     assert "return a + b" in seen["t-mul"]
-    order = [c for c in fake_suite.calls if c[0] == "phase_refactor"]
-    reds = [c for c in fake_suite.calls if c[0] == "phase_red"]
-    assert fake_suite.calls.index(order[0]) < fake_suite.calls.index(reds[1])
+    # t-mul only starts once t-add was built, verified and reviewed.
+    reviewed = fake_suite.calls.index(("task_review", "t-add"))
+    builds = [c for c in fake_suite.calls if c[0] == "builder"]
+    assert reviewed < fake_suite.calls.index(builds[1])
     state = _state(graphs)
     assert state.merged == ["t-add", "t-mul"]
     assert {r.status for r in state.tasks.values()} == {TaskStatus.COMPLETED}
@@ -669,7 +670,7 @@ def test_failed_dependency_strands_dependants_and_aborts(
     graphs = build_graphs(runtime, saver)
     _disjoint(fake_suite)
     _depend_mul_on_add(fake_suite)
-    fake_suite.green_failures["t-add"] = 10
+    fake_suite.build_failures["t-add"] = 10
     start_master(graphs, SESSION, "objective")
     _approve(graphs)
     assert _next(graphs) == (GATE_BLOCKED_TASKS,)
@@ -680,7 +681,7 @@ def test_failed_dependency_strands_dependants_and_aborts(
     final = _state(graphs)
     assert final.phase is MasterPhase.ABORTED and "t-add" in final.error
     assert final.tasks["t-mul"].status is TaskStatus.PENDING
-    assert ("phase_red", "t-mul") not in fake_suite.calls
+    assert ("builder", "t-mul") not in fake_suite.calls
 
 
 def test_dependency_merge_conflict_can_be_resolved_after_restart(
@@ -697,7 +698,7 @@ def test_dependency_merge_conflict_can_be_resolved_after_restart(
     assert _next(graphs) == (GATE_BLOCKED_TASKS,)
     assert record.status is TaskStatus.BLOCKED
     assert record.recovery is RecoveryKind.DEPENDENCY_MERGE
-    assert ("phase_red", "t-sub") not in fake_suite.calls
+    assert ("builder", "t-sub") not in fake_suite.calls
 
     restarted = Runtime(runtime.paths, runtime.config, fake_suite)  # type: ignore[arg-type]
     resumed_graphs = build_graphs(restarted, saver)
@@ -724,7 +725,7 @@ def test_dependency_merge_conflict_can_be_resolved_after_restart(
     resume_task(resumed_graphs, blocked, HumanDecision(action="resume"))
     continue_master(resumed_graphs, SESSION)
 
-    assert ("phase_red", "t-sub") in fake_suite.calls
+    assert ("builder", "t-sub") in fake_suite.calls
     assert _state(resumed_graphs).tasks["t-sub"].status is TaskStatus.COMPLETED
 
 
@@ -850,6 +851,8 @@ def test_infra_error_stops_dispatch_until_resumed(
     runner_faults: RunnerFaults,
 ) -> None:
     graphs = build_graphs(runtime, saver)
+    # Run 1 must be the verification run, not the builder's own `run_tests`.
+    fake_suite.run_tests = False
     runner_faults.infra_on = {1}
     start_master(graphs, SESSION, "objective")
     _approve(graphs)
@@ -871,6 +874,53 @@ def test_infra_error_stops_dispatch_until_resumed(
     }
 
 
+def test_an_environment_roadblock_stops_dispatch_of_dependants(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """A broken repository would fail every later build the same way."""
+    graphs = build_graphs(runtime, saver)
+    _disjoint(fake_suite)
+    _depend_mul_on_add(fake_suite)
+    fake_suite.roadblocks["t-add"] = (
+        "environment",
+        "tests/conftest.py imports a module that no longer exists",
+    )
+    start_master(graphs, SESSION, "objective")
+    _approve(graphs)
+
+    assert _next(graphs) == (GATE_BLOCKED_TASKS,)
+    state = _state(graphs)
+    assert state.tasks["t-add"].recovery is RecoveryKind.ENVIRONMENT_ROADBLOCK
+    assert "conftest.py imports" in state.tasks["t-add"].error
+    assert state.tasks["t-mul"].status is TaskStatus.PENDING
+    assert ("builder", "t-mul") not in fake_suite.calls
+
+    (blocked,) = list_blocked_tasks(graphs, saver, SESSION)
+    assert blocked.recovery is RecoveryKind.ENVIRONMENT_ROADBLOCK
+    assert blocked.actions == ["resume", "retry", "abort"]
+    resume_task(graphs, blocked, HumanDecision(action="resume"))
+    continue_master(graphs, SESSION)
+
+    assert _next(graphs) == (GATE_INTEGRATION,)
+    assert {r.status for r in _state(graphs).tasks.values()} == {
+        TaskStatus.COMPLETED
+    }
+
+
+def test_a_plan_roadblock_does_not_stop_independent_work(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    _disjoint(fake_suite)
+    fake_suite.roadblocks["t-add"] = ("plan", "AC1 contradicts its test case")
+    start_master(graphs, SESSION, "objective")
+    _approve(graphs)
+
+    state = _state(graphs)
+    assert state.tasks["t-add"].recovery is RecoveryKind.PLAN_ROADBLOCK
+    assert state.tasks["t-mul"].status is TaskStatus.COMPLETED
+
+
 def test_halted_task_blocks_before_calling_its_agent(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
@@ -883,7 +933,7 @@ def test_halted_task_blocks_before_calling_its_agent(
     state = _state(graphs)
     assert state.tasks["t-add"].recovery is RecoveryKind.HALTED
     assert "pytest is missing" in state.tasks["t-add"].error
-    assert not [c for c in fake_suite.calls if c[0] == "phase_red"]
+    assert not [c for c in fake_suite.calls if c[0] == "builder"]
     (blocked,) = list_blocked_tasks(graphs, saver, SESSION)
     assert blocked.actions == ["resume", "abort"]
 
@@ -902,6 +952,7 @@ def test_halted_task_stays_paused_after_runtime_restart(
 ) -> None:
     graphs = build_graphs(runtime, saver)
     _disjoint(fake_suite)
+    fake_suite.run_tests = False
     runner_faults.infra_on = {1}
     halted = threading.Event()
     original_halt = HaltRegistry.halt
@@ -913,14 +964,14 @@ def test_halted_task_stays_paused_after_runtime_restart(
         halted.set()
 
     monkeypatch.setattr(HaltRegistry, "halt", signal_halt)
-    original_red = fake_suite.phase_red
+    original_builder = fake_suite.builder
 
-    def red(task, contracts, plan, feedback, config, audit=None):
+    def build(task, contracts, plan, feedback, config, audit=None):
         if task.task_id == "t-mul":
             assert halted.wait(30)
-        return original_red(task, contracts, plan, feedback, config, audit)
+        return original_builder(task, contracts, plan, feedback, config, audit)
 
-    fake_suite.phase_red = red
+    fake_suite.builder = build
     start_master(graphs, SESSION, "objective")
     _approve(graphs)
 

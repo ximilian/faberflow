@@ -28,13 +28,15 @@ from faberflow.paths import ProjectPaths
 from faberflow.persistence import open_checkpointer
 from faberflow.session import SessionError, start_master
 from faberflow.state import (
-    AmendmentVerdict,
     MasterPhase,
     MasterRecovery,
     MasterState,
     MergeConflict,
     RecoveryKind,
+    Roadblock,
     TaskRecord,
+    TaskRecovery,
+    TaskReviewVerdict,
     TaskStatus,
     TDDTaskState,
     TechnicalTask,
@@ -268,11 +270,11 @@ def test_exhausted_retries_are_reported_for_unfinished_tasks_only(
 ) -> None:
     limits = _config().limits
     stuck = _task("t1").model_copy(
-        update={"green_retries": limits.max_green_retries}
+        update={"build_retries": limits.max_build_retries}
     )
     done = _task("t2").model_copy(
         update={
-            "green_retries": limits.max_green_retries,
+            "build_retries": limits.max_build_retries,
             "status": TaskStatus.COMPLETED,
         }
     )
@@ -282,7 +284,7 @@ def test_exhausted_retries_are_reported_for_unfinished_tasks_only(
 
     assert finding.rule == "stuck-retries"
     assert finding.task_id == "t1"
-    assert f"green {limits.max_green_retries}/" in finding.title
+    assert f"build {limits.max_build_retries}/" in finding.title
 
 
 def test_identical_failures_repeat_flag_but_changing_ones_do_not(
@@ -313,17 +315,17 @@ def test_write_denials_need_a_threshold(tmp_path: Path) -> None:
     assert _rules(examine(many)) == ["write-restricted"]
 
 
-REJECTED = AmendmentVerdict(
+REJECTED = TaskReviewVerdict(
     approved=False,
-    summary="The amendment copies the implementation's output",
-    reasons=["expected value no longer derived from AC1"],
+    summary="The tests only check that the function exists",
+    reasons=["test_add asserts `is not None` instead of the sum"],
 )
 
 
-def test_rejected_amendment_is_reported_with_the_reasons(
+def test_rejected_review_is_reported_with_the_reasons(
     tmp_path: Path,
 ) -> None:
-    task = _task().model_copy(update={"amendment_review": REJECTED})
+    task = _task().model_copy(update={"review": REJECTED})
     ev = _evidence(
         tmp_path,
         master=_master(t1=TaskRecord(task_id="t1", status=TaskStatus.BLOCKED)),
@@ -332,19 +334,61 @@ def test_rejected_amendment_is_reported_with_the_reasons(
 
     (finding,) = examine(ev)
 
-    assert finding.rule == "amendment-rejected"
+    assert finding.rule == "review-rejected"
     assert finding.severity == "warning"
-    assert "copies the implementation" in finding.title
-    assert "derived from AC1" in finding.remedy
+    assert "only check that the function exists" in finding.title
+    assert "instead of the sum" in finding.remedy
     bundle = export_bundle(ev, [finding])
-    assert "amendment_review=rejected:" in bundle
+    assert "review=rejected:" in bundle
 
 
-def test_no_amendment_finding_when_the_review_approved(tmp_path: Path) -> None:
+def test_no_review_finding_when_the_review_approved(tmp_path: Path) -> None:
     approved = REJECTED.model_copy(update={"approved": True})
-    task = _task().model_copy(update={"amendment_review": approved})
+    task = _task().model_copy(update={"review": approved})
     ev = _evidence(tmp_path, tasks={"t1": task})
-    assert "amendment-rejected" not in _rules(examine(ev))
+    assert "review-rejected" not in _rules(examine(ev))
+
+
+@pytest.mark.parametrize(
+    ("kind", "recovery"),
+    [
+        ("environment", RecoveryKind.ENVIRONMENT_ROADBLOCK),
+        ("plan", RecoveryKind.PLAN_ROADBLOCK),
+    ],
+)
+def test_a_roadblock_is_reported_with_what_the_builder_found(
+    tmp_path: Path, kind: str, recovery: RecoveryKind
+) -> None:
+    task = _task().model_copy(
+        update={
+            "status": TaskStatus.BLOCKED,
+            "roadblock": Roadblock(
+                kind=kind, details="tests/conftest.py imports a removed module"
+            ),
+            "recovery": TaskRecovery(kind=recovery, resume_node="tdd_build"),
+        }
+    )
+    ev = _evidence(tmp_path, tasks={"t1": task})
+
+    (finding,) = examine(ev)
+
+    assert (finding.rule, finding.severity) == ("roadblock", "error")
+    assert f"reported a {kind} roadblock" in finding.title
+    assert "conftest.py imports a removed module" in finding.title
+    assert finding.command == "faberflow run --resume"
+    assert "scratchpad" in finding.remedy
+
+
+def test_no_roadblock_finding_for_other_recoveries(tmp_path: Path) -> None:
+    task = _task().model_copy(
+        update={
+            "recovery": TaskRecovery(
+                kind=RecoveryKind.UNCERTAIN_OPERATION, resume_node="tdd_build"
+            )
+        }
+    )
+    ev = _evidence(tmp_path, tasks={"t1": task})
+    assert "roadblock" not in _rules(examine(ev))
 
 
 def _worktree_dir(tmp_path: Path, name: str = "t1") -> Path:
@@ -355,7 +399,7 @@ def _worktree_dir(tmp_path: Path, name: str = "t1") -> Path:
 
 def _defect_evidence(tmp_path: Path, worktree_path: str) -> Evidence:
     task = _task().model_copy(
-        update={"amendment_review": REJECTED, "worktree_path": worktree_path}
+        update={"review": REJECTED, "worktree_path": worktree_path}
     )
     return _evidence(tmp_path, tasks={"t1": task})
 
@@ -861,13 +905,13 @@ def test_rereads_in_a_run_that_edited_are_not_reported(tmp_path: Path) -> None:
             "tool": "write_whole_file",
             "args": {"filepath": "a.py"},
             "error": False,
-            "source": "phase_green",
+            "source": "tdd_build",
             "operation": "s:agent:1",
         },
     )
     ev = _evidence(
         tmp_path,
-        events=_events(*([_read("a.py", source="phase_green")] * 4), edit),
+        events=_events(*([_read("a.py", source="tdd_build")] * 4), edit),
     )
 
     assert "repeated-reads" not in _rules(examine(ev))

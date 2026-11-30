@@ -8,16 +8,16 @@ llm:
   default: {provider: openrouter, model: anthropic/claude-sonnet-4.5, temperature: 0.0}
   agents:
     software_architect: {provider: copilot, model: claude-opus-4.5}
-    phase_green: {model: openai/gpt-5}               # same provider: inherits temperature
+    builder: {model: openai/gpt-5}                   # same provider: inherits temperature
     technical_writer: {model: google/gemini-3-flash-preview}
   options:
     openrouter: {data_collection: deny}
 ```
 
-Agent names: `business_analyst`, `software_architect`, `test_planner`, `phase_red`, `phase_green`,
-`syntax_recovery`, `phase_refactor`, `reconciliation`, `technical_writer`, `amendment_review`.
-`phase_red` and `phase_green` are the two turns of the builder; give them the same model so the
-Green turn continues the Red turn's reasoning. Model names are passed to
+Agent names: `business_analyst`, `software_architect`, `test_planner`, `builder`, `reconciliation`,
+`technical_writer`, `task_review`. The `builder` writes a task's tests and code in one run and does
+the cleanup itself, so give it your strongest coding model; `task_review` only reads, and a
+different model than the builder's makes a more independent review. Model names are passed to
 the provider exactly as written (there are no aliases).
 
 | Provider | Credential (environment, first one set wins) | `temperature` / `seed` / `max_tokens` | `llm.options.<provider>` |
@@ -44,7 +44,7 @@ combine it with `seed` only for models that accept it. OpenRouter requests inclu
 is enabled.
 
 `reasoning_effort` (`minimal`, `low`, `medium`, `high`) is set per agent, for example
-`agents: {phase_green: {reasoning_effort: low}}`. It is sent as `reasoning: {effort: ...}`; other
+`agents: {builder: {reasoning_effort: low}}`. It is sent as `reasoning: {effort: ...}`; other
 providers reject it when the config loads. Reasoning tokens count against `max_tokens`, so a low
 effort setting helps when the output is truncated.
 

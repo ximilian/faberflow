@@ -21,8 +21,10 @@ Every record has `ts`, `invocation` (one id per CLI process: a crash and its res
 | `human_decision` | gate nodes | `gate`, `action`, `feedback`, `recovery` |
 | `task_dispatch` / `task_settled` / `task_error` | `run_task` | `thread_id`, `status`, `traceback` |
 | `task_halted` | task agent step | `node`, `reason`: stopped before an agent call because another task could not run tests |
-| `untagged_tests` | `verify_red` | `tests` that carry no planned case tag (accepted, recorded for review) |
-| `amendment_rejected` / `tests_accepted` | `verify_amendment`, `review_amendment`, gate `resume` | `files`, `reasons` (why the amendment was discarded) or `reason` (why the tests on disk became the accepted ones) |
+| `untagged_tests` | `verify_task` | `tests` that carry no planned case tag (accepted, recorded for review) |
+| `roadblock` | `tdd_build` | `kind` (`environment` or `plan`), `details`, `attempts`: the builder stopped on something outside its files |
+| `review_rejected` | `review_task` | `summary`, `reasons`: the independent review sent the task back to the builder |
+| `contract_violation` | `verify_task` | `node`, `violations`: contracted signatures the build changed |
 | `task_reset` / `worktree_purged` | `reset-worktree`, `gc` | `branch`, `status`, `dirty` |
 | `roadmap_feature_start` | `roadmap run` (in `master.jsonl`) | `milestone`, `feature`, `depends_on` |
 
@@ -45,3 +47,7 @@ failing test output they cite) and never includes prompts, model replies, file c
 output. Provider credentials and `language.pass_env` values are replaced by `[REDACTED:NAME]`, common
 token shapes are scrubbed and home and project paths are shortened. Test output can still reveal
 project details, so review the file before sending it outside your organisation.
+
+The builder's scratchpad is `<task>.scratchpad.md` in the same directory (and `<task>.roadblock.json`
+while a roadblock report is pending). They are plain files for you to read; the builder is the only
+writer.

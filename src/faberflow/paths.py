@@ -175,6 +175,12 @@ class ProjectPaths:
             task_id, "task id"
         )
 
+    def task_scratchpad(self, session_id: str, task_id: str) -> Path:
+        """The builder's persistent notes; kept out of the task worktree."""
+        return self.session_logs(session_id) / (
+            f"{validate_identifier(task_id, 'task id')}.scratchpad.md"
+        )
+
     def repair_worktree(self, session_id: str, task_id: str) -> Path:
         valid_task = validate_identifier(task_id, "task id")
         return (

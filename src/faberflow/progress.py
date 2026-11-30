@@ -21,11 +21,10 @@ from faberflow.audit import Activity, ActivitySink, UsageTotals
 _USAGE_EVENTS = frozenset({"llm_turn", "llm_usage", "structured_output"})
 
 # Display order and short label of each attempt counter. Task threads only
-# carry the first three, the master thread only the last two.
+# carry the first two, the master thread only the last two.
 _RETRY_LABELS = (
-    ("red", "r"),
-    ("green", "g"),
-    ("syntax", "s"),
+    ("build", "b"),
+    ("review", "r"),
     ("plan", "plan"),
     ("reconcile", "reconcile"),
 )
@@ -49,7 +48,7 @@ def _coerce_retries(value: Any) -> dict[str, tuple[int, int]]:
 
 
 def format_retries(retries: Mapping[str, tuple[int, int]]) -> str:
-    """Compact `↻ g2/5 · s1/3` suffix; empty when no counter has been spent."""
+    """Compact `↻ b2/3 · r1/2` suffix; empty when no counter has been spent."""
     parts = [
         f"{label}{retries[name][0]}/{retries[name][1]}"
         for name, label in _RETRY_LABELS

@@ -17,20 +17,9 @@ from pydantic import (
 
 from faberflow.paths import validate_identifier
 
-TaskVerifyNode = Literal[
-    "verify_red",
-    "verify_green",
-    "verify_amendment",
-    "verify_refactor",
-]
+TaskVerifyNode = Literal["verify_task"]
 TaskSetupNode = Literal["prepare_dependencies"]
-TaskAgentNode = Literal[
-    "phase_red",
-    "phase_green",
-    "syntax_recovery",
-    "phase_refactor",
-    "review_amendment",
-]
+TaskAgentNode = Literal["tdd_build", "review_task"]
 MasterVerifyNode = Literal[
     "phase_setup", "run_unit_tests", "final_verification"
 ]
@@ -205,7 +194,7 @@ class TestCase(_Model):
 
     `case_id` is how a test is linked back to the plan (a pytest
     `@pytest.mark.case(...)` marker, a Go `t.Run` subtest name), so tests can
-    be checked for coverage and amendments scoped to the case they change.
+    be checked for coverage and attributed to the case they implement.
     """
 
     __test__ = False
@@ -226,6 +215,14 @@ class TestCase(_Model):
         ),
     )
     kind: Literal["unit", "error"] = "unit"
+    batch: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Build batch (1, 2, ...): the builder writes, passes and "
+            "refactors one batch of cases before starting the next."
+        ),
+    )
 
 
 class TestPlan(_Model):
@@ -240,11 +237,25 @@ class TestPlan(_Model):
         duplicates = sorted({i for i in ids if ids.count(i) > 1})
         if duplicates:
             raise ValueError(f"duplicate case ids: {duplicates}")
+        batches = sorted({c.batch for c in self.cases})
+        if batches != list(range(1, len(batches) + 1)):
+            raise ValueError(
+                f"case batches must be numbered from 1 without gaps: {batches}"
+            )
         return self
 
     @property
     def case_ids(self) -> frozenset[str]:
         return frozenset(c.case_id for c in self.cases)
+
+    @property
+    def batches(self) -> list[list[TestCase]]:
+        """Cases grouped by build batch, in batch order."""
+        count = max(c.batch for c in self.cases)
+        return [
+            [c for c in self.cases if c.batch == number]
+            for number in range(1, count + 1)
+        ]
 
     def case(self, case_id: str) -> TestCase | None:
         return next((c for c in self.cases if c.case_id == case_id), None)
@@ -306,21 +317,6 @@ class TestResult(_Model):
         return self.outcome is TestOutcome.PASSED
 
 
-class SyntaxIssue(_Model):
-    filepath: str
-    message: str
-
-
-class TestAmendment(_Model):
-    """A test change the builder made during Green through `amend_test`."""
-
-    __test__ = False
-
-    case_id: str
-    filepath: str
-    reason: str = ""
-
-
 class RunOutcome(StrEnum):
     """How an agent's tool loop ended; its edits are judged by verification."""
 
@@ -365,12 +361,20 @@ class AgentExecutionSummary(_Model):
     reasoning_tokens: int = 0
 
 
-class AmendmentVerdict(_Model):
-    """Independent review of the builder's test amendments."""
+class TaskReviewVerdict(_Model):
+    """Independent review of a task's finished tests and implementation."""
 
     approved: bool
     summary: str = Field(min_length=1)
     reasons: list[str] = Field(default_factory=list)
+
+
+class Roadblock(_Model):
+    """A blocker the builder cannot fix inside the files it owns."""
+
+    kind: Literal["environment", "plan"]
+    details: str = Field(min_length=1)
+    attempts: str = ""
 
 
 class HumanDecision(_Model):
@@ -399,6 +403,14 @@ class RecoveryKind(StrEnum):
     DEPENDENCY_MERGE = "dependency_merge"
     # Stopped before an agent call because a sibling task hit an INFRA error.
     HALTED = "halted"
+    # The builder reported a problem outside its files (a broken shared test
+    # fixture, a missing dependency): no agent retry can repair it.
+    ENVIRONMENT_ROADBLOCK = "environment_roadblock"
+    # The builder reported that the approved plan cannot be built as written.
+    PLAN_ROADBLOCK = "plan_roadblock"
+    # The review could not conclude (allowance spent, no verdict, failed run):
+    # a human accepts the work as it is or sends it back to the builder.
+    REVIEW_EXHAUSTED = "review_exhausted"
 
 
 class TaskRecord(_Model):
@@ -453,13 +465,6 @@ class MasterRecovery(_Model):
 # ---------------------------------------------------------- graph states
 
 
-class TDDPhase(StrEnum):
-    RED = "red"
-    GREEN = "green"
-    REFACTOR = "refactor"
-    DONE = "done"
-
-
 class TDDTaskState(_Model):
     session_id: str
     task: TechnicalTask
@@ -471,55 +476,30 @@ class TDDTaskState(_Model):
     start_commit: str = ""
     # The approved test plan the task's tests are checked against.
     test_plan: TestPlan | None = None
-    # Commit produced by accepted PhaseRed.
-    red_commit: str = ""
-    # Latest commit holding the accepted tests: `red_commit`, or the commit
-    # of the last approved test amendment.
-    tests_commit: str = ""
-    # Digest of accepted test files; a mismatch means tests were amended.
-    accepted_test_digest: str = ""
-    # What the builder said and saw at the end of Red, carried into Green so
-    # the same role continues with the reasoning behind its tests.
-    red_notes: str = ""
-    phase: TDDPhase = TDDPhase.RED
     status: TaskStatus = TaskStatus.RUNNING
     route: str = ""
 
-    file_cache: Annotated[dict[str, str], merge_dicts] = Field(
-        default_factory=dict
-    )
     latest_test_result: TestResult | None = None
     feedback: str = ""
 
-    red_retries: int = 0
-    green_retries: int = 0
-    # Consecutive parser failures; reset once the worktree parses cleanly again.
-    syntax_retries: int = 0
-    syntax_error: SyntaxIssue | None = None
-    # Files the last agent run actually edited. Failed green attempts are not
-    # reverted, so the worktree diff cannot tell "no edits this attempt" apart
-    # from "edits left by an earlier attempt".
+    # Builds the deterministic checks or the reviewer sent back.
+    build_retries: int = 0
+    # Reviewer runs spent on this task.
+    reviews_used: int = 0
+    review: TaskReviewVerdict | None = None
+    # Set when the builder gave up on a blocker outside its files.
+    roadblock: Roadblock | None = None
+    # Files the last agent run actually edited.
     last_files_edited: list[str] = Field(default_factory=list)
-    # Consecutive PhaseGreen attempts that edited nothing; reset by any edit.
-    no_edit_attempts: int = 0
-    # Digest of the previous green failure (failing tests + first assertion).
-    failure_signature: str = ""
-    # Consecutive green failures with that same digest; reset by any change.
-    repeated_failures: int = 0
     last_execution: AgentExecutionSummary | None = None
-    # Amendments the last Green run declared, pending verification/review.
-    amendments: list[TestAmendment] = Field(default_factory=list)
-    amendment_review: AmendmentVerdict | None = None
-    amendment_reviews_used: int = 0
-    # Test-only commit checked on the stubs before moving the task branch.
-    amendment_candidate: str = ""
-    amendment_digest: str = ""
+    # Per-case result of the final tests run against the original stubs.
     control_evidence: str = ""
 
     blocker_reason: str = ""
     human_decision: HumanDecision | None = None
     recovery: TaskRecovery | None = None
-    green_commit: str = ""
+    # Commit holding the verified tests and implementation.
+    build_commit: str = ""
     summary: str = ""
     last_outcome: RunOutcome = RunOutcome.COMPLETED
     last_stop_cause: AgentStopCause = AgentStopCause.COMPLETED
@@ -617,10 +597,9 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     TestPlanSet,
     ProjectContext,
     TestResult,
-    SyntaxIssue,
-    TestAmendment,
     AgentExecutionSummary,
-    AmendmentVerdict,
+    TaskReviewVerdict,
+    Roadblock,
     HumanDecision,
     TaskRecord,
     MergeConflict,
@@ -634,7 +613,6 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
 ENUM_TYPES: tuple[type[StrEnum], ...] = (
     TestOutcome,
     TaskStatus,
-    TDDPhase,
     MasterPhase,
     RecoveryKind,
     RunOutcome,

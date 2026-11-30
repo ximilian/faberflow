@@ -50,32 +50,32 @@ Thread: `"{session_id}:task:{task_id}"`, isolated from the parent checkpoints.
 flowchart TD
     S((START)) --> D[prepare_dependencies<br/>merge dependency branches]
     D -- merge conflict --> B{{human_blocker_gate}}
-    D --> R[phase_red<br/>builder - Red turn: writes tests]
-    R --> VR[verify_red<br/>fails on stubs or assertions,<br/>every planned case tagged]
-    VR -- rejected, retries < max --> R
-    VR -- accepted --> G[phase_green<br/>builder - Green turn: implements]
-    G --> VG[verify_green<br/>tests + contract signatures]
-    VG -- parse error, count < 3 --> SR[syntax_recovery] --> VG
-    VG -- tests fail, retries < 5 --> G
-    VG -- amend_test used --> VA[verify_amendment<br/>scope, structure, plan coverage,<br/>negative control vs stubs]
-    VA -- ok --> RV[review_amendment<br/>independent reviewer]
-    VA -- rejected: tests restored --> G
-    RV -- rejected: tests restored --> G
-    RV -- approved: committed --> VG
-    VA -- changes planned expected value --> B
-    VG -- pass --> RF[phase_refactor] --> VRF[verify_refactor]
-    VRF -- pass --> FN[finalize]
-    VRF -- fail: reset to green commit --> FN
-    VG -- syntax >= 3 / tests >= 5 --> B
-    VR & VG & VA & VRF -- infra error / tree changed --> B
-    R & G & SR & RF & RV -- agent interrupted --> B
-    B -- resume: re-verify --> VG
-    B -- retry: rerun agent --> G
+    D --> T[tdd_build<br/>one builder: tests, code, refactor,<br/>per batch of planned cases]
+    T -- report_roadblock --> B
+    T --> V[verify_task<br/>no model: owned files only, parse,<br/>contract signatures, case coverage,<br/>tests pass, stub control]
+    V -- a check fails, retries < max --> T
+    V --> RV[review_task<br/>independent reviewer]
+    RV -- rejected, retries < max --> T
+    RV -- approved --> FN[finalize]
+    V -- retries >= max / files outside the task --> B
+    V -- infra error / tree changed --> B
+    RV -- no verdict / allowance spent --> B
+    T & RV -- agent interrupted --> B
+    B -- resume: re-run the paused step --> V
+    B -- retry or resume after a roadblock --> T
+    B -- resume after an inconclusive review --> FN
     FN --> E((END))
 ```
 
-Retry budgets: syntax 3 (consecutive), green tests 5, red up to the configured max.
-Infrastructure failures never consume a coding retry.
+Retry budget: one `limits.max_build_retries` counts every time `verify_task` or `task_review` sends
+the task back; `recovery.max_reviews` bounds reviews. A human decision resets both. Infrastructure
+failures and roadblocks never consume a retry.
+
+The builder keeps a **scratchpad** (progress, decisions, roadblocks) per task in the session's log
+directory, outside the worktree. It is shown on every model turn and at the human gate, and a rebuilt
+run starts from it. `report_roadblock` records a blocker outside the builder's files and ends its
+turn: an `environment` roadblock (broken shared fixture, missing dependency) also stops dispatching
+dependants, a `plan` roadblock waits for a human decision.
 
 ## 3. Agents
 
@@ -86,37 +86,27 @@ flowchart TB
         SA[software_architect]
         TP[test_planner]
     end
-    subgraph BL[Builder role - two turns, separate write policies]
-        RED[phase_red]
-        GRN[phase_green]
-    end
-    SYN[syntax_recovery]
-    REF[phase_refactor]
+    BLD[builder<br/>tests, code, refactor, scratchpad]
+    TR[task_review<br/>read-only]
     REC[reconciliation]
     DOC[technical_writer]
-    AR[amendment_review<br/>read-only]
     BA --> SA --> TP
-    TP --> RED --> GRN
-    GRN --> SYN
-    GRN -- amend_test --> AR
-    GRN --> REF --> REC --> DOC
+    TP --> BLD --> TR --> REC --> DOC
 ```
 
 | Agent (role) | Phase | Tools | Write scope | Output |
 | --- | --- | --- | --- | --- |
 | `business_analyst` | Planning | none/read-only | none | requirements, acceptance criteria (JSON) |
 | `software_architect` (`ARCHITECT`) | Planning | `read_file`, `search_codebase`, `inspect_ast_exports` | none | plan: tasks, module contracts, `mutates_modules`, `depends_on` (validated, max 3 attempts) |
-| `test_planner` (`TEST_PLANNER`) | Planning | readers | none | test cases per task, tied to `AC*` and `expected` literals |
-| `phase_red` (`PHASE_RED`) | TDD Red | readers + `write_whole_file` | test files only; other changes reverted | failing tagged tests |
-| `phase_green` (`PHASE_GREEN`) | TDD Green | all tools incl. `amend_test` | owned modules; tests only through `amend_test(case_id)` | implementation |
-| `syntax_recovery` | TDD Green | `read_file`, `write_whole_file`, AST mutators | owned modules | repaired parse errors |
-| `phase_refactor` | TDD Refactor | builder tools | owned modules; reverted if it fails | cleaner code, tests still green |
-| `amendment_review` (`AMENDMENT_REVIEW`) | TDD Green | readers | none | approve / reject test amendment |
-| `reconciliation` (`RECONCILIATION`) | Merge | all tools except `amend_test` | merged code | fixes after merge test failures |
+| `test_planner` (`TEST_PLANNER`) | Planning | readers | none | test cases per task in batches, tied to `AC*` and `expected` literals |
+| `builder` (`BUILDER`) | TDD | all tools incl. `run_tests`, `read_scratchpad`, `update_scratchpad`, `report_roadblock` | the task's test files and owned modules | tests and implementation |
+| `task_review` (`TASK_REVIEW`) | TDD | readers | none | approve / reject the finished task |
+| `reconciliation` (`RECONCILIATION`) | Merge | all tools except the builder's task tools | merged code | fixes after merge test failures |
 | `technical_writer` (`TECH_WRITER`) | Docs | `read_file`, `write_whole_file` | documentation only | docs, written before final verification |
 
-Red and Green share one persona (`builder.md`) and Green receives Red's closing note.
-Coding agents return no structured answer: the worktree diff and test results are the evidence.
+The builder is one run per attempt, with larger ceilings than the single-purpose agents
+(`limits.max_build_*`). Coding agents return no structured answer: the worktree diff and test
+results are the evidence.
 
 ### Deterministic (non-LLM) components
 
@@ -124,7 +114,8 @@ Coding agents return no structured answer: the worktree diff and test results ar
 | --- | --- |
 | `policy.py` / `tools.py` | enforce permissions, not prompts (`AccessPolicy` built from the approved plan) |
 | `contracts.py` + `drivers/` | validate and pre-stub module contracts (Python LibCST, Go `go/ast`) |
-| `test_cases.py` | case coverage and amendment scope |
+| `test_cases.py` | case coverage, tagged tests, where planned `expected` values are asserted |
+| `scratchpad.py` | the builder's per-task memory and roadblock report |
 | `harness.py` | run tests, classify failures, detect tree changes |
 | `scheduler.py` | lock-overlap validation, waves (fan-out <= 3) |
 | `merge.py` | conservative structural merge, escalates ambiguity to a human |

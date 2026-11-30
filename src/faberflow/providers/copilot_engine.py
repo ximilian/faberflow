@@ -271,7 +271,7 @@ class _ToolGate:
                     f"\n\n[NOTICE: {self.tracker.investigation_streak}/{limit} "
                     "investigative calls reached without a content-changing "
                     "edit. Investigative tools are now disabled; make the "
-                    "required edit, call amend_test, or finish.]"
+                    "required edit, call report_roadblock, or finish.]"
                 )
             if self.tracker.should_warn_investigation():
                 if self.tracker.budget.planning:
@@ -282,7 +282,7 @@ class _ToolGate:
                 return (
                     f"\n\n[NOTICE: {self.tracker.investigation_streak}/{limit} "
                     "investigative calls without a content-changing edit. Make "
-                    "the required edit, call amend_test, or finish.]"
+                    "the required edit, call report_roadblock, or finish.]"
                 )
             return ""
 

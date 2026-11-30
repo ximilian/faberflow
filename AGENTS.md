@@ -40,10 +40,9 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - Keep language-specific parsing, formatting and test profiles behind `drivers/` interfaces;
   provider-specific SDK behavior belongs behind `providers/` engine contracts.
 - `agents/` owns role prompts and execution; `policy.py` and `tools.py` enforce permissions,
-  not prompts. Red writes tests only; Green writes owned modules and changes tests only through
-  `amend_test`, gated by deterministic amendment checks against the approved test plan and an
-  independent review; changing a case's planned expected value needs a human. Preserve the
-  writer/documentation write scope.
+  not prompts. One builder per task writes its declared test files and owned modules and nothing
+  else; it cannot finish a task: `verify_task` (scope, interface, case coverage, tests, no model)
+  and an independent `task_review` do. Preserve the writer/documentation write scope.
 - Use `execution.py` for bounded subprocesses: allow-listed environments, timeouts, output caps
   and process-group cleanup. Keep SQLite state sandbox-local and preserve its shared-mount guard.
 
@@ -77,11 +76,18 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
   provider-side effects are not exactly-once. A provider rejection before any tool ran is journaled
   `failed` and offers retry only, with no authorization needed.
 - Infrastructure failures pause the exact verification step without consuming coding retries.
-  Failing refactors return to the verified green commit; `NO_TESTS` never counts as success.
+  `NO_TESTS` never counts as success.
 - Escalate ambiguous structural merges to a human gate rather than guessing.
-- Amended tests never decide a verdict before `verify_amendment` (scope, structure, plan coverage,
-  negative control against the original stubs) and `review_amendment` accepted them; a rejected
-  amendment restores the accepted tests.
+- A task is complete only after `verify_task` passed and `review_task` approved, or a human accepted
+  the work at the review-exhausted gate. A builder `report_roadblock` pauses the task without
+  spending a retry; the stub control (final tests against the original stubs) is evidence for the
+  reviewer, never a gate.
+- The builder's scratchpad and roadblock report live outside the worktree at paths the graph
+  chooses and hands to the tools; the model supplies content only, and scratchpad sections stay
+  size-bounded.
+- Setup aborts the session before dispatch when the existing suite cannot run at all (collection
+  error naming no test); task threads written by the retired red/green pipeline are refused, not
+  migrated.
 - Write documentation before final verification; integration approval is bound to that verified
   commit, and subsequent changes require re-verification.
 - LLM credentials come only from each provider's fixed environment variables, never from the config,

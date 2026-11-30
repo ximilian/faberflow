@@ -102,8 +102,8 @@ def _task_content_errors(task: TechnicalTask) -> list[str]:
     (`placeholder`), points `mutates_modules` at a file it has just read and
     invents a test file, and that plan passes every other rule here. The human
     gate then sees one row with nothing to judge, approval dispatches it, and
-    PhaseRed spends its whole iteration budget searching for the literal word
-    before blocking with "no files edited".
+    the builder spends its whole iteration budget searching for the literal
+    word before blocking with "no files edited".
 
     These checks are the last cheap place to catch it: they cost no tokens and
     their messages go back to the architect as `plan_diagnostics`.
@@ -155,18 +155,6 @@ class AccessPolicy:
     role: str
     writable: frozenset[str] = frozenset()
     docs: bool = False
-    # Test files only `amend_test` may change, and the planned case ids it may
-    # change them for. Ordinary write tools still refuse these paths, so a test
-    # edit always names the case it alters and is verified as an amendment.
-    amendable: frozenset[str] = frozenset()
-    case_ids: frozenset[str] = frozenset()
-
-    def can_amend(self, rel: str, case_id: str) -> bool:
-        return (
-            not is_protected(rel)
-            and rel in self.amendable
-            and case_id in self.case_ids
-        )
 
     def can_write(self, rel: str) -> bool:
         if is_protected(rel):
@@ -178,11 +166,7 @@ class AccessPolicy:
         return self.docs and in_docs and path.suffix in DOC_SUFFIXES
 
     def unexpected(self, changed: Iterable[str]) -> list[str]:
-        return sorted(
-            rel
-            for rel in changed
-            if not self.can_write(rel) and rel not in self.amendable
-        )
+        return sorted(rel for rel in changed if not self.can_write(rel))
 
     @classmethod
     def read_only(cls, role: str) -> AccessPolicy:
@@ -197,18 +181,9 @@ class AccessPolicy:
         return cls(role, docs=True)
 
     @classmethod
-    def for_builder(
-        cls, role: str, task: TechnicalTask, plan: TestPlan | None
-    ) -> AccessPolicy:
-        """Green: owned modules, plus planned-case test amendments."""
-        if plan is None:
-            return cls.for_paths(role, task.mutates_modules)
-        return cls(
-            role,
-            frozenset(task.mutates_modules),
-            amendable=frozenset(task.test_files),
-            case_ids=plan.case_ids,
-        )
+    def for_task(cls, role: str, task: TechnicalTask) -> AccessPolicy:
+        """The builder owns both halves of the task: tests and modules."""
+        return cls.for_paths(role, task.locked_paths)
 
 
 def _transitive_dependencies(
@@ -338,9 +313,10 @@ def plan_errors(
                 ):
                     errors.append(
                         f"{task.task_id}: new module {rel} has no module "
-                        "contract in `contracts` (PhaseRed cannot create "
-                        f"production files; add a contract for {rel} or list "
-                        "the task that creates it in `depends_on`)"
+                        "contract in `contracts` (the builder's tests import "
+                        "it, so it must exist as a stub; add a contract for "
+                        f"{rel} or list the task that creates it in "
+                        "`depends_on`)"
                     )
     errors.extend(_facade_errors(plan, driver, by_id))
     owned = {m for t in plan.tasks for m in t.mutates_modules}

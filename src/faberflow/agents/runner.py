@@ -48,13 +48,18 @@ from faberflow.sanitize import (
     sanitize_tool_history,
     window_messages,
 )
+from faberflow.scratchpad import Scratchpad
 from faberflow.state import (
     AgentExecutionSummary,
     AgentStopCause,
     RunOutcome,
-    TestAmendment,
 )
-from faberflow.tools import WORKTREE_KEY, describe_tool_call, read_file
+from faberflow.tools import (
+    SCRATCHPAD_KEY,
+    WORKTREE_KEY,
+    describe_tool_call,
+    read_file,
+)
 
 MAX_TOOL_OUTPUT_CHARS = 60_000
 # Cap and deduplicate tool calls inside a single AIMessage turn:
@@ -94,7 +99,6 @@ MUTATING_TOOLS = frozenset(
         "upsert_module_statement",
         "add_import",
         "write_whole_file",
-        "amend_test",
     }
 )
 
@@ -233,8 +237,6 @@ class AgentRun[T: BaseModel = BaseModel]:
     files_edited: list[str] = field(default_factory=list)
     # Files the agent read, most-read first: what an exhausted run learned.
     files_read: list[str] = field(default_factory=list)
-    # Successful `amend_test` calls: test changes the graph must verify.
-    amendments: list[TestAmendment] = field(default_factory=list)
 
 
 def edited_files(messages: Sequence[AnyMessage]) -> list[str]:
@@ -281,38 +283,6 @@ def files_read(messages: Sequence[AnyMessage]) -> list[str]:
                 counts[path] = counts.get(path, 0) + 1
     # sorted() is stable, so ties keep first-read order.
     return sorted(counts, key=lambda p: -counts[p])
-
-
-def reported_amendments(
-    messages: Sequence[AnyMessage],
-) -> list[TestAmendment]:
-    """Successful `amend_test` calls, in the order the agent made them."""
-    succeeded = {
-        m.tool_call_id
-        for m in messages
-        if isinstance(m, ToolMessage) and m.status != "error"
-    }
-    found: list[TestAmendment] = []
-    for message in messages:
-        if not isinstance(message, AIMessage):
-            continue
-        for call in message.tool_calls:
-            if call["name"] != "amend_test" or call["id"] not in succeeded:
-                continue
-            args = call.get("args")
-            if not isinstance(args, Mapping):
-                continue
-            try:
-                found.append(
-                    TestAmendment(
-                        case_id=str(args.get("case_id", "")),
-                        filepath=str(args.get("filepath", "")),
-                        reason=str(args.get("reason", "")),
-                    )
-                )
-            except ValidationError:
-                continue
-    return found
 
 
 def run_summary(
@@ -385,7 +355,6 @@ def finish_run[T: BaseModel](
         summary=run_summary(messages, files, outcome, note),
         files_edited=files,
         files_read=files_read(messages),
-        amendments=reported_amendments(messages),
     )
 
 
@@ -630,10 +599,20 @@ class ToolCallingAgent:
         )
 
     def _context(
-        self, messages: Sequence[AnyMessage], views: WorkingSet
+        self,
+        messages: Sequence[AnyMessage],
+        views: WorkingSet,
+        config: RunnableConfig | None = None,
     ) -> list[AnyMessage]:
-        """System prompt, task and file views, then budgeted history."""
+        """System prompt, task, scratchpad and file views, then history.
+
+        The scratchpad is re-read every turn and never windowed away: it is
+        the one piece of the builder's memory that must survive a long run.
+        """
         head = list(messages[:2])
+        notes = (config or {}).get("configurable", {}).get(SCRATCHPAD_KEY)
+        if notes:
+            head.append(HumanMessage(Scratchpad(Path(notes)).render()))
         view = views.render()
         if view is not None:
             head.append(view)
@@ -722,7 +701,7 @@ class ToolCallingAgent:
                         },
                     )
                     break
-                sent = self._context(messages, views)
+                sent = self._context(messages, views, config)
                 call_deadline = tracker.clamp_deadline(self.deadline_seconds)
                 try:
                     reply = self._invoke(
@@ -1130,9 +1109,9 @@ class ToolCallingAgent:
                                 f"{tracker.investigation_streak}/{limit} "
                                 "investigative tool calls without a "
                                 "content-changing edit. Make the required "
-                                "edit to an owned file, call `amend_test` if "
-                                "a test contradicts the acceptance criteria, "
-                                "or finish your turn."
+                                "edit to an owned file, call "
+                                "`report_roadblock` if something outside "
+                                "your files blocks you, or finish your turn."
                             )
                         )
                     )

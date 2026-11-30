@@ -14,10 +14,6 @@ _PY_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - (.*))?$", re.MULTILINE)
 # they are ids too: a suite that fails to import is not "no failures".
 _PY_FAILED_ID = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
 _PY_E_LINE = re.compile(r"^E\s+(.*)$", re.MULTILINE)
-# pytest ends each failure's traceback with the raising frame's location.
-_PY_NOT_IMPLEMENTED_AT = re.compile(
-    r"^(\S+\.py):\d+: NotImplementedError$", re.MULTILINE
-)
 _PY_COMPILE = re.compile(
     r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError)\b|"
     r"has no attribute|cannot import name"
@@ -98,9 +94,6 @@ class PythonTestProfile(TestProfile):
 
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(_PY_FAILED_ID.findall(output))
-
-    def not_implemented_sources(self, output: str) -> frozenset[str]:
-        return frozenset(_PY_NOT_IMPLEMENTED_AT.findall(output))
 
     def classify(self, exit_code: int, output: str) -> TestOutcome:
         if exit_code == 0:

@@ -20,11 +20,10 @@ from faberflow.progress import (
 from faberflow.prompts import PromptLibrary
 from faberflow.providers import AgentSpec
 from faberflow.state import (
-    AmendmentVerdict,
     ArchitecturePlan,
     ProjectContext,
     Requirements,
-    SyntaxIssue,
+    TaskReviewVerdict,
     TestPlanSet,
 )
 from faberflow.tools import ALL_TOOLS, describe_tool_call
@@ -58,9 +57,9 @@ class _CapturingEngines:
             return AgentRun(
                 output=TestPlanSet(plans=[plan_for(add_task("t-add", "add"))])
             )
-        if schema is AmendmentVerdict:
+        if schema is TaskReviewVerdict:
             return AgentRun(
-                output=AmendmentVerdict(approved=True, summary="ok")
+                output=TaskReviewVerdict(approved=True, summary="ok")
             )
         return AgentRun(summary="ok")
 
@@ -84,17 +83,12 @@ def test_every_agent_and_tool_defines_activity_presentation(
     test_plans = suite.test_planner("obj", req, plan, "", {}).output
     assert test_plans is not None
     test_plan = test_plans.plans[0]
-    suite.phase_red(task, [], test_plan, "", {})
-    suite.phase_green(task, [], test_plan, "", {}, "", {})
-    suite.syntax_recovery(
-        task, SyntaxIssue(filepath="calc/add.py", message="err"), 1, 3, {}
-    )
-    suite.phase_refactor(task, {})
+    suite.builder(task, [], test_plan, "", {})
     suite.reconciliation([task], "failed", {})
     suite.technical_writer(plan, req, {})
-    suite.amendment_review(task, test_plan, "diff", {})
+    suite.task_review(task, test_plan, "diff", {})
 
-    assert len(engines.specs) == 10
+    assert len(engines.specs) == 7
     for spec in engines.specs:
         assert spec.activity.emoji and spec.activity.emoji != "🤖"
         assert spec.activity.description
@@ -263,8 +257,8 @@ def test_activity_tracker_parallel_tasks() -> None:
         "t-add",
         "node_start",
         {
-            "node": "phase_red",
-            "activity": Activity("🔴", "Writing failing tests"),
+            "node": "tdd_build",
+            "activity": Activity("🛠️", "Building task (tests, code, refactor)"),
         },
     )
     tracker.handle_event(
@@ -276,15 +270,15 @@ def test_activity_tracker_parallel_tasks() -> None:
         "t-mul",
         "node_start",
         {
-            "node": "verify_green",
-            "activity": Activity("🧪", "Verifying green phase tests"),
+            "node": "verify_task",
+            "activity": Activity("🧪", "Verifying task"),
         },
     )
 
     lines = tracker.lines()
-    assert "🔴" in lines[0] and "phase_red" in lines[0]
+    assert "🛠️" in lines[0] and "tdd_build" in lines[0]
     assert "📝 Writing tests/test_add.py" in lines[0]
-    assert "🧪" in lines[1] and "verify_green" in lines[1]
+    assert "🧪" in lines[1] and "verify_task" in lines[1]
 
     # Finalize node_end clears the task line
     tracker.handle_event(
@@ -303,14 +297,12 @@ def test_activity_tracker_parallel_tasks() -> None:
 
 def test_format_retries_hides_unspent_counters() -> None:
     assert format_retries({}) == ""
-    assert format_retries({"green": (0, 5), "syntax": (0, 3)}) == ""
-    assert format_retries({"green": (2, 5)}) == "↻ g2/5"
+    assert format_retries({"build": (0, 3), "review": (0, 2)}) == ""
+    assert format_retries({"build": (2, 3)}) == "↻ b2/3"
     # Fixed order, independent of dict insertion order.
     assert (
-        format_retries(
-            {"syntax": (1, 3), "green": (2, 5), "red": (1, 3), "plan": (0, 3)}
-        )
-        == "↻ r1/3 · g2/5 · s1/3"
+        format_retries({"review": (1, 2), "build": (2, 3), "plan": (0, 3)})
+        == "↻ b2/3 · r1/2"
     )
     assert format_retries({"plan": (2, 3)}) == "↻ plan2/3"
     assert format_retries({"reconcile": (1, 3)}) == "↻ reconcile1/3"
@@ -324,14 +316,14 @@ def test_activity_tracker_renders_retries_and_keeps_them_across_events() -> (
         "t-add",
         "node_start",
         {
-            "node": "phase_green",
-            "activity": Activity("🟢", "Implementing solution"),
-            "retries": {"red": [1, 3], "green": [2, 5], "syntax": [0, 3]},
+            "node": "tdd_build",
+            "activity": Activity("🛠️", "Building task (tests, code, refactor)"),
+            "retries": {"build": [2, 3], "review": [1, 2]},
         },
     )
     line = tracker.lines()[0]
-    assert "↻ r1/3 · g2/5" in line
-    assert "s0/3" not in line
+    assert "↻ b2/3 · r1/2" in line
+    assert "plan" not in line
 
     # Agent activity must not wipe the counters: they live outside `detail`.
     tracker.handle_event(
@@ -339,15 +331,15 @@ def test_activity_tracker_renders_retries_and_keeps_them_across_events() -> (
     )
     line = tracker.lines()[0]
     assert "📝 Writing a.py" in line
-    assert "↻ r1/3 · g2/5" in line
+    assert "↻ b2/3 · r1/2" in line
 
     # A later node_start replaces them wholesale, so a reset counter disappears.
     tracker.handle_event(
         "t-add",
         "node_start",
         {
-            "node": "verify_green",
-            "activity": Activity("🧪", "Verifying green phase tests"),
+            "node": "verify_task",
+            "activity": Activity("🧪", "Verifying task"),
             "retries": {"red": [1, 3], "green": [2, 5], "syntax": [0, 3]},
         },
     )
@@ -355,9 +347,9 @@ def test_activity_tracker_renders_retries_and_keeps_them_across_events() -> (
         "t-add",
         "node_start",
         {
-            "node": "phase_refactor",
-            "activity": Activity("✨", "Refactoring implementation"),
-            "retries": {"red": [0, 3], "green": [0, 5], "syntax": [0, 3]},
+            "node": "finalize",
+            "activity": Activity("🏁", "Completing task"),
+            "retries": {"build": [0, 3], "review": [0, 2]},
         },
     )
     assert "↻" not in tracker.lines()[0]
@@ -405,7 +397,7 @@ def test_live_activity_binds_and_restores_runtime_sink(
         log.task(
             "t-add",
             "node_start",
-            node="phase_green",
+            node="tdd_build",
             activity=Activity("🟢", "Implementing solution"),
         )
         log.task(

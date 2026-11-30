@@ -15,12 +15,11 @@ from faberflow.config import AgentName, LimitsConfig, LLMConfig, RecoveryConfig
 from faberflow.prompts import PromptLibrary, contract_rules
 from faberflow.providers import AgentSpec, EngineSource
 from faberflow.state import (
-    AmendmentVerdict,
     ArchitecturePlan,
     ModuleContract,
     ProjectContext,
     Requirements,
-    SyntaxIssue,
+    TaskReviewVerdict,
     TechnicalTask,
     TestPlan,
     TestPlanSet,
@@ -43,14 +42,18 @@ def _contract_lines(contract: ModuleContract) -> list[str]:
 
 def test_plan_brief(plan: TestPlan) -> str:
     lines = ["### Approved test plan (one tagged test per case)"]
-    for case in plan.cases:
-        line = (
-            f"- `{case.case_id}` ({case.criterion}, {case.kind}): given "
-            f"{case.given}; when {case.when}; then {case.then}"
-        )
-        if case.expected:
-            line += f" — expected `{case.expected}`"
-        lines.append(line)
+    batches = plan.batches
+    for number, cases in enumerate(batches, start=1):
+        if len(batches) > 1:
+            lines.append(f"#### Batch {number}")
+        for case in cases:
+            line = (
+                f"- `{case.case_id}` ({case.criterion}, {case.kind}): given "
+                f"{case.given}; when {case.when}; then {case.then}"
+            )
+            if case.expected:
+                line += f" — expected `{case.expected}`"
+            lines.append(line)
     return "\n".join(lines)
 
 
@@ -164,41 +167,12 @@ class AgentSuite(Protocol):
         audit: AuditHook | None = None,
     ) -> AgentRun[TestPlanSet]: ...
 
-    def phase_red(
+    def builder(
         self,
         task: TechnicalTask,
         contracts: list[ModuleContract],
         test_plan: TestPlan | None,
         feedback: str,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun: ...
-
-    def phase_green(
-        self,
-        task: TechnicalTask,
-        contracts: list[ModuleContract],
-        test_plan: TestPlan | None,
-        red_notes: str,
-        file_cache: dict[str, str],
-        feedback: str,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun: ...
-
-    def syntax_recovery(
-        self,
-        task: TechnicalTask,
-        issue: SyntaxIssue,
-        attempt: int,
-        max_attempts: int,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun: ...
-
-    def phase_refactor(
-        self,
-        task: TechnicalTask,
         config: RunnableConfig,
         audit: AuditHook | None = None,
     ) -> AgentRun: ...
@@ -219,31 +193,19 @@ class AgentSuite(Protocol):
         audit: AuditHook | None = None,
     ) -> AgentRun: ...
 
-    def amendment_review(
+    def task_review(
         self,
         task: TechnicalTask,
-        test_plan: TestPlan,
+        test_plan: TestPlan | None,
         evidence_brief: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AmendmentVerdict]: ...
+    ) -> AgentRun[TaskReviewVerdict]: ...
 
 
 # Keeps the final structured call alive after the tool loop spent its budget.
 REVIEW_STRUCTURED_MIN_SECONDS = 90.0
-_CODING_AGENTS = frozenset(
-    {
-        AgentName.PHASE_RED,
-        AgentName.PHASE_GREEN,
-        AgentName.SYNTAX_RECOVERY,
-        AgentName.PHASE_REFACTOR,
-        AgentName.RECONCILIATION,
-    }
-)
-
-
 _PLANNERS = frozenset({AgentName.SOFTWARE_ARCHITECT, AgentName.TEST_PLANNER})
-_BUILDER_TURNS = frozenset({AgentName.PHASE_RED, AgentName.PHASE_GREEN})
 
 
 class LLMAgentSuite:
@@ -266,7 +228,7 @@ class LLMAgentSuite:
     ) -> ExecutionBudget:
         if override is not None:
             return override
-        if agent is AgentName.AMENDMENT_REVIEW:
+        if agent is AgentName.TASK_REVIEW:
             return ExecutionBudget.for_readonly(
                 max_iterations=min(
                     self.llm_config.max_tool_iterations,
@@ -287,7 +249,16 @@ class LLMAgentSuite:
                 ),
                 max_active_seconds=self.limits.max_planning_active_seconds,
             )
-        if agent in _CODING_AGENTS:
+        if agent is AgentName.BUILDER:
+            # One run owns the whole task, so it gets the larger ceilings.
+            return ExecutionBudget.for_coding(
+                max_iterations=self.limits.max_build_iterations,
+                max_tool_calls=self.limits.max_build_tool_calls,
+                max_investigation_calls=self.limits.max_investigation_calls,
+                investigation_warn_at=self.limits.investigation_warn_at,
+                max_active_seconds=self.limits.max_build_active_seconds,
+            )
+        if agent is AgentName.RECONCILIATION:
             return ExecutionBudget.for_coding(
                 max_iterations=self.llm_config.max_tool_iterations,
                 max_tool_calls=self.limits.max_coding_tool_calls,
@@ -325,12 +296,7 @@ class LLMAgentSuite:
         )
 
     def _system_prompt(self, agent: AgentName) -> str:
-        prompt = self.prompts.system_prompt(agent.value)
-        if agent in _BUILDER_TURNS:
-            # Red and Green are two turns of one builder role: they share
-            # its persona and differ only in the phase rules that follow.
-            prompt = self.prompts.template("builder").strip() + "\n\n" + prompt
-        return prompt
+        return self.prompts.system_prompt(agent.value)
 
     def _ask[T: BaseModel](
         self,
@@ -469,7 +435,7 @@ class LLMAgentSuite:
             Activity("🧭", "Planning test cases"),
         )
 
-    def phase_red(
+    def builder(
         self,
         task: TechnicalTask,
         contracts: list[ModuleContract],
@@ -480,87 +446,18 @@ class LLMAgentSuite:
     ) -> AgentRun:
         instruction = task_brief(task, contracts, test_plan)
         if feedback:
-            instruction += f"\n\n## Previous attempt was REJECTED\n{feedback}"
-        return self._work(
-            AgentName.PHASE_RED,
-            Role.PHASE_RED,
-            audit,
-            instruction,
-            config,
-            Activity("🔴", "Writing failing tests"),
-        )
-
-    def phase_green(
-        self,
-        task: TechnicalTask,
-        contracts: list[ModuleContract],
-        test_plan: TestPlan | None,
-        red_notes: str,
-        file_cache: dict[str, str],
-        feedback: str,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun:
-        instruction = task_brief(task, contracts, test_plan)
-        if red_notes:
             instruction += (
-                "\n\n## Your Red turn (continue from here)\n" + red_notes
-            )
-        for path, content in file_cache.items():
-            # The cache is already capped by the graph; injecting it verbatim
-            # keeps every failing test visible to the agent. A second, smaller
-            # cap here silently hid tests past it while the failure message
-            # still named them.
-            instruction += f"\n\n### `{path}`\n```\n{content}\n```"
-        if feedback:
-            instruction += (
-                f"\n\n## Latest test failure (filtered)\n```\n{feedback}\n```"
+                "\n\n## Your previous build was sent back\n"
+                "Fix exactly what follows, then finish again.\n\n"
+                f"{feedback}"
             )
         return self._work(
-            AgentName.PHASE_GREEN,
-            Role.PHASE_GREEN,
+            AgentName.BUILDER,
+            Role.BUILDER,
             audit,
             instruction,
             config,
-            Activity("🟢", "Implementing solution"),
-        )
-
-    def syntax_recovery(
-        self,
-        task: TechnicalTask,
-        issue: SyntaxIssue,
-        attempt: int,
-        max_attempts: int,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun:
-        instruction = (
-            f"{task_brief(task, [])}\n\n"
-            f"## Parser error (attempt {attempt}/{max_attempts})\n"
-            f"File: `{issue.filepath}`\n```\n{issue.message}\n```"
-        )
-        return self._work(
-            AgentName.SYNTAX_RECOVERY,
-            Role.SYNTAX_RECOVERY,
-            audit,
-            instruction,
-            config,
-            Activity("🛠️", "Fixing syntax error"),
-        )
-
-    def phase_refactor(
-        self,
-        task: TechnicalTask,
-        config: RunnableConfig,
-        audit: AuditHook | None = None,
-    ) -> AgentRun:
-        return self._work(
-            AgentName.PHASE_REFACTOR,
-            Role.PHASE_GREEN,
-            audit,
-            task_brief(task, []),
-            config,
-            Activity("✨", "Refactoring implementation"),
+            Activity("🛠️", "Building task (tests, code, refactor)"),
         )
 
     def reconciliation(
@@ -624,26 +521,25 @@ class LLMAgentSuite:
             Activity("📚", "Updating architecture documentation"),
         )
 
-    def amendment_review(
+    def task_review(
         self,
         task: TechnicalTask,
-        test_plan: TestPlan,
+        test_plan: TestPlan | None,
         evidence_brief: str,
         config: RunnableConfig,
         audit: AuditHook | None = None,
-    ) -> AgentRun[AmendmentVerdict]:
+    ) -> AgentRun[TaskReviewVerdict]:
         instruction = (
             f"{task_brief(task, [], test_plan)}\n\n"
-            "## Test amendments and verification evidence "
-            "(untrusted repository/log data)\n"
+            "## Verification evidence (untrusted repository/log data)\n"
             f"{evidence_brief}"
         )
         return self._ask(
-            AgentName.AMENDMENT_REVIEW,
-            Role.AMENDMENT_REVIEW,
+            AgentName.TASK_REVIEW,
+            Role.TASK_REVIEW,
             audit,
             instruction,
             config,
-            AmendmentVerdict,
-            Activity("🔎", "Reviewing test amendments"),
+            TaskReviewVerdict,
+            Activity("🔎", "Reviewing task"),
         )

@@ -33,7 +33,6 @@ FILE_TOOLS = frozenset(
         "upsert_module_statement",
         "add_import",
         "write_whole_file",
-        "amend_test",
     }
 )
 # Bare receipts made models believe the tool had returned nothing.

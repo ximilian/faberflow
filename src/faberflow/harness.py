@@ -1,12 +1,10 @@
-"""Test harness execution, failure classification and PhaseRed validation."""
+"""Test harness execution and failure classification."""
 
 from __future__ import annotations
 
 import errno
-import hashlib
 import re
 import shlex
-from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -41,13 +39,6 @@ def build_command(template: str, targets: list[str]) -> list[str]:
     return argv
 
 
-@dataclass(frozen=True)
-class RedVerdict:
-    accepted: bool
-    reason: str
-
-
-_FIRST_E_LINE = re.compile(r"^E\s+(.+)$", re.MULTILINE)
 _UNDEFINED_NAME = re.compile(r"NameError: name '([^']+)' is not defined")
 _TEST_LOCATION = re.compile(r"^(\S+\.py):(\d+):", re.MULTILINE)
 
@@ -68,6 +59,44 @@ def undefined_name_detail(result: TestResult) -> str:
     return detail
 
 
+# Outcomes where the fault may sit in a file the builder cannot edit: a shared
+# fixture that fails to import breaks every run, whoever wrote the tests.
+_NOT_THE_TESTS_FAULT = frozenset(
+    {
+        TestOutcome.COMPILATION_ERROR,
+        TestOutcome.RUNTIME_ERROR,
+        TestOutcome.TIMEOUT,
+        TestOutcome.OUTPUT_LIMIT,
+    }
+)
+OUTSIDE_FILES_HINT = (
+    "If the failure comes from a file you may not edit (a shared fixture or "
+    "conftest, a missing dependency, the test command itself), do not work "
+    "around it: call `report_roadblock` with kind `environment`."
+)
+
+
+def describe_test_run(result: TestResult) -> str:
+    """A test result as the builder reads it, with what to do next."""
+    lines = [f"Outcome: {result.outcome.value}"]
+    if result.outcome is TestOutcome.UNDEFINED_NAME:
+        detail = undefined_name_detail(result)
+        if detail:
+            lines.append(
+                f"A test references a name it never imported ({detail}); "
+                "add the import. Every other failure is hidden until then."
+            )
+    if result.outcome is TestOutcome.INFRA_ERROR:
+        lines.append(
+            "The test command could not run, so this says nothing about "
+            "your code. Call `report_roadblock` with kind `environment`."
+        )
+    elif result.outcome in _NOT_THE_TESTS_FAULT:
+        lines.append(OUTSIDE_FILES_HINT)
+    lines.append(result.output.strip() or "(no output)")
+    return "\n".join(lines)
+
+
 def failed_test_ids(result: TestResult, profile: TestProfile) -> frozenset[str]:
     """Ids of the tests this run reported as failing.
 
@@ -77,93 +106,6 @@ def failed_test_ids(result: TestResult, profile: TestProfile) -> frozenset[str]:
     anything that needs the complete set must run first (see `run_guarded`).
     """
     return profile.failed_test_ids(result.raw_output or result.output)
-
-
-def failure_signature(result: TestResult, profile: TestProfile) -> str:
-    """A stable digest of *which* tests failed and *how*.
-
-    Two attempts with the same signature and no edits in between mean the
-    implementation and the tests disagree, not that the agent needs another
-    try. Only the failing test ids and the first assertion line are used, so
-    incidental output (timings, paths, unrelated warnings) cannot mask a
-    repeat.
-    """
-    if result.outcome is TestOutcome.PASSED:
-        return ""
-    tests = sorted(profile.failed_test_ids(result.output))
-    first_e = _FIRST_E_LINE.search(result.output)
-    detail = first_e.group(1).strip() if first_e else ""
-    payload = "\n".join([result.outcome.value, *tests, detail])
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def foreign_stubs(
-    result: TestResult,
-    profile: TestProfile,
-    owned: Iterable[str],
-    contract_modules: Iterable[str],
-) -> list[str]:
-    """Contracted modules of other tasks whose stubs the failures reached.
-
-    The task cannot implement them, so such a red state can never go green.
-    """
-    reached = profile.not_implemented_sources(result.output)
-    return sorted((reached & set(contract_modules)) - set(owned))
-
-
-def evaluate_red(result: TestResult) -> RedVerdict:
-    """Two-pass PhaseRed protocol: tests must fail on assertions.
-
-    Failures from broken test code do not count.
-    """
-    match result.outcome:
-        case TestOutcome.PASSED:
-            return RedVerdict(
-                False,
-                "Tests passed against the stubbed interface; "
-                "they must fail first.",
-            )
-        case TestOutcome.NO_TESTS:
-            return RedVerdict(
-                False,
-                "No tests were collected; "
-                "write tests in the declared test files.",
-            )
-        case TestOutcome.COMPILATION_ERROR:
-            return RedVerdict(
-                False,
-                "Test code does not compile/import "
-                "(syntax error or unresolved symbol).",
-            )
-        case TestOutcome.UNDEFINED_NAME:
-            detail = undefined_name_detail(result)
-            return RedVerdict(
-                False,
-                "Test code references a name it never imported"
-                f" ({detail or 'NameError'}); add the missing import to the "
-                "test file. Every other failure in the run is ignored until "
-                "this is fixed.",
-            )
-        case TestOutcome.RUNTIME_ERROR:
-            return RedVerdict(
-                False,
-                "Tests crash with an unexpected runtime error "
-                "instead of failing an assertion.",
-            )
-        case TestOutcome.TIMEOUT:
-            return RedVerdict(False, "Tests timed out.")
-        case TestOutcome.OUTPUT_LIMIT:
-            return RedVerdict(False, "Tests exceeded the output limit.")
-        case TestOutcome.INFRA_ERROR:
-            return RedVerdict(False, "The test command could not run.")
-        case TestOutcome.ASSERTION_FAILURE:
-            return RedVerdict(
-                True, "Valid red state: assertions fail against the stubs."
-            )
-        case TestOutcome.NOT_IMPLEMENTED:
-            return RedVerdict(
-                True, "Valid red state: tests reach the not-implemented stubs."
-            )
 
 
 @dataclass

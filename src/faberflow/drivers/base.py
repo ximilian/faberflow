@@ -223,17 +223,19 @@ class LanguageDriver(ABC):
     def is_public(self, key: str) -> bool:
         """Whether a `signatures` key is part of the module's public API."""
 
-    def test_repair_violations(
-        self, before_source: str, after_source: str, filepath: str
-    ) -> list[str]:
-        """Reasons a test amendment weakens or deletes tests in `filepath`."""
-        return []
-
     # ------------------------------------------------- planned test cases
 
     def test_units(self, source: str, filepath: str) -> dict[str, TestUnit]:
         """Test functions of `source`, keyed by name, with their case tags."""
         return {}
+
+    def test_quality_notes(self, source: str, filepath: str) -> list[str]:
+        """Tests that look empty or switched off, for the reviewer to judge.
+
+        Mechanical hints only: a helper that asserts for the test looks like
+        a missing assertion, so none of these is a verdict by itself.
+        """
+        return []
 
     def test_case_ids(self, source: str, filepath: str) -> dict[str, list[str]]:
         """Planned case id -> names of the tests tagged with it."""
