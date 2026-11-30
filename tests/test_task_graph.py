@@ -279,6 +279,7 @@ def test_stub_control_only_attributes_named_passes(
 ) -> None:
     if named_pass:
         runtime.config.language.test_command += " -rA"
+    runtime.limits.max_build_retries = 1  # the review may send it back once
     graphs = build_graphs(runtime, saver)
     state, config = _prepare(runtime, "add")
     fake_suite.test_mode["t-add"] = "passing"
@@ -364,6 +365,7 @@ def test_control_leaves_shared_parameter_tags_unattributed(
 def test_failed_tests_send_the_task_back_with_the_output(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
+    runtime.limits.max_build_retries = 1
     graphs = build_graphs(runtime, saver)
     state, config = _prepare(runtime, "add")
     fake_suite.build_failures["t-add"] = 1
@@ -392,7 +394,9 @@ def test_build_retry_ceiling_blocks_and_abort_fails_the_task(
     assert graphs.task.get_state(config).next == (HUMAN_BLOCKER_GATE,)
     assert "sent back to the builder 2 times" in blocked.blocker_reason
     assert "assert 0 == 5" in blocked.feedback
-    assert "task_review" not in _agents(fake_suite)
+    assert (
+        _agents(fake_suite) == ["builder"] * 3
+    )  # initial build and two retries
 
     _decide(graphs.task, config, "abort")
     snapshot = graphs.task.get_state(config)
@@ -401,12 +405,29 @@ def test_build_retry_ceiling_blocks_and_abort_fails_the_task(
     assert final.status is TaskStatus.FAILED
 
 
+def test_verification_and_review_share_one_retry(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    runtime.limits.max_build_retries = 1
+    fake_suite.build_failures["t-add"] = 1
+    fake_suite.review_verdicts = [False]
+    graph = build_graphs(runtime, saver).task
+    state, config = _prepare(runtime, "add")
+    _run(graph, state, config)
+
+    paused = _state_of(graph, config)
+    assert paused.status is TaskStatus.BLOCKED
+    assert paused.build_retries == 1
+    assert "review rejected the work" in paused.feedback
+    assert _agents(fake_suite) == ["builder", "builder", "task_review"]
+
+
 def test_retry_resets_the_budget_and_carries_the_guidance(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:
     graphs = build_graphs(runtime, saver)
     state, config = _prepare(runtime, "add")
-    fake_suite.build_failures["t-add"] = 2
+    fake_suite.build_failures["t-add"] = 1 + runtime.limits.max_build_retries
     _run(graphs.task, state, config)
     assert _state_of(graphs.task, config).status is TaskStatus.BLOCKED
 
@@ -445,7 +466,9 @@ def test_untagged_tests_are_sent_back_until_the_task_blocks(
     assert blocked.build_retries == runtime.limits.max_build_retries
     assert "T1-add" in blocked.blocker_reason
     assert "approved test plan" in blocked.blocker_reason
-    assert _agents(fake_suite) == ["builder", "builder"]
+    assert _agents(fake_suite) == ["builder"] * (
+        1 + runtime.limits.max_build_retries
+    )
 
 
 def test_the_builder_may_edit_its_tests_between_runs(

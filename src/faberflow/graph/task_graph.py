@@ -553,21 +553,21 @@ def build_task_graph(
         `after_build` is false for a review rejection: the builder's last run
         finished, so its exhaustion note no longer applies.
         """
-        retries = state.build_retries + 1
-        update: dict[str, Any] = {
-            "build_retries": retries,
-            "feedback": (exhaustion_note(state) if after_build else "")
-            + feedback,
-        }
+        retries = state.build_retries
+        guidance = (exhaustion_note(state) if after_build else "") + feedback
         if retries >= limits.max_build_retries:
             return {
-                **update,
+                "feedback": guidance,
                 **_blocked(
                     f"The task was sent back to the builder {retries} times "
                     f"and still fails verification ({reason}).\n\n{feedback}"
                 ),
             }
-        return {**update, "route": "tdd_build"}
+        return {
+            "feedback": guidance,
+            "build_retries": retries + 1,
+            "route": "tdd_build",
+        }
 
     def verify_task(state: TDDTaskState) -> dict[str, Any]:
         worktree = Path(state.worktree_path)

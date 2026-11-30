@@ -26,7 +26,7 @@ llm:
   max_tool_iterations: 25            # tool-loop turns per agent run; a run that only re-reads known files stops earlier
 limits:
   max_fan_out: 3                     # hard ceiling of 3
-  max_build_retries: 3               # times verification or review may send a task back to its builder
+  max_build_retries: 3               # up to 3 automatic retries after the initial build, shared by verification and review
   max_reconcile_retries: 3
   max_build_iterations: 80           # model turns per builder run (one run owns a whole task)
   max_build_tool_calls: 150          # total executed tool calls per builder run

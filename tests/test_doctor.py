@@ -265,12 +265,15 @@ def test_undefined_name_outcome_names_the_missing_import(
     assert "import" in finding.remedy
 
 
-def test_exhausted_retries_are_reported_for_unfinished_tasks_only(
+def test_exhausted_retries_are_reported_for_blocked_tasks_only(
     tmp_path: Path,
 ) -> None:
     limits = _config().limits
     stuck = _task("t1").model_copy(
-        update={"build_retries": limits.max_build_retries}
+        update={
+            "build_retries": limits.max_build_retries,
+            "status": TaskStatus.BLOCKED,
+        }
     )
     done = _task("t2").model_copy(
         update={
@@ -278,7 +281,10 @@ def test_exhausted_retries_are_reported_for_unfinished_tasks_only(
             "status": TaskStatus.COMPLETED,
         }
     )
-    ev = _evidence(tmp_path, tasks={"t1": stuck, "t2": done})
+    retrying = _task("t3").model_copy(
+        update={"build_retries": limits.max_build_retries}
+    )
+    ev = _evidence(tmp_path, tasks={"t1": stuck, "t2": done, "t3": retrying})
 
     (finding,) = examine(ev)
 

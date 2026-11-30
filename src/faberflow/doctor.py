@@ -472,6 +472,10 @@ def rule_test_outcomes(ev: Evidence) -> Iterator[Finding]:
 def rule_stuck_retries(ev: Evidence) -> Iterator[Finding]:
     limits = ev.config.limits
     for task_id, state in _unfinished(ev):
+        # The final allowed retry can still succeed. Reaching its counter
+        # while running is not a reason to ask a human to resume the task.
+        if state.status is not TaskStatus.BLOCKED:
+            continue
         spent = [
             f"{name} {used}/{cap}"
             for name, used, cap in (

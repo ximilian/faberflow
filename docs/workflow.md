@@ -67,8 +67,9 @@ flowchart TD
     FN --> E((END))
 ```
 
-Retry budget: one `limits.max_build_retries` counts every time `verify_task` or `task_review` sends
-the task back; `recovery.max_reviews` bounds reviews. A human decision resets both. Infrastructure
+Retry budget: `limits.max_build_retries` counts automatic returns to the builder from either
+verification or review. A limit of `1` allows the initial build plus one retry. `recovery.max_reviews`
+bounds reviews independently. A human decision resets both. Infrastructure
 failures and roadblocks never consume a retry.
 
 The builder keeps a **scratchpad** (progress, decisions, roadblocks) per task in the session's log
