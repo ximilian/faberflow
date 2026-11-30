@@ -33,6 +33,22 @@ class GoTestProfile(TestProfile):
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(_GO_FAILED_ID.findall(output))
 
+    def failed_before_tests(self, exit_code: int, output: str) -> bool:
+        # go test can build and run some packages while others fail to build.
+        summaries = re.findall(
+            r"^(?:ok|FAIL)[ \t]+[^\n]+", output, re.MULTILINE
+        )
+        return (
+            exit_code != 0
+            and bool(summaries)
+            and all(
+                line.startswith("FAIL")
+                and line.rstrip().endswith(("[build failed]", "[setup failed]"))
+                for line in summaries
+            )
+            and not self.failed_test_ids(output)
+        )
+
     def observed_tests(self, output: str) -> ObservedTests:
         return ObservedTests(
             passed=set(_GO_PASSED_ID.findall(output)),

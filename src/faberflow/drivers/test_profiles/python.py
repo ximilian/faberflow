@@ -101,6 +101,23 @@ class PythonTestProfile(TestProfile):
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(_PY_FAILED_ID.findall(output))
 
+    def failed_before_tests(self, exit_code: int, output: str) -> bool:
+        # Exit 1 includes ordinary assertion failures, even if -rN and
+        # --tb=no suppress every node ID. Exit 2 alone may mean Ctrl-C.
+        if exit_code == 4:
+            return bool(
+                re.search(
+                    r"^ImportError while loading conftest ",
+                    output,
+                    re.MULTILINE,
+                )
+            )
+        return (
+            exit_code == 2
+            and bool(_PY_COLLECTION.search(output))
+            and not self.failed_test_ids(output)
+        )
+
     def observed_tests(self, output: str) -> ObservedTests:
         observed = ObservedTests()
         for line in output.splitlines():

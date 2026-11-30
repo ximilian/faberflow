@@ -104,9 +104,6 @@ ENVIRONMENT_RECOVERIES = (
     RecoveryKind.HALTED,
     RecoveryKind.ENVIRONMENT_ROADBLOCK,
 )
-# Outcomes of a suite that could not run to a per-test verdict: no test id
-# was reported, so no later run can be compared with it.
-UNUSABLE_BASELINE = (TestOutcome.COMPILATION_ERROR, TestOutcome.RUNTIME_ERROR)
 
 
 def environment_blocked(records: dict[str, TaskRecord]) -> bool:
@@ -688,11 +685,7 @@ def build_master_graph(
                 paused["recovery"].worktree = str(wt)
                 return paused
             base = rt.config.git.base_branch
-            unreadable = (
-                before.result.outcome in UNUSABLE_BASELINE
-                and not failed_test_ids(before.result, rt.driver.test_profile)
-            )
-            if unreadable:
+            if before.result.failed_before_tests:
                 # Every task would fail the same way before writing a line,
                 # and its agent could not fix it (the broken file is not
                 # theirs), so stop before spending any tokens. The planning

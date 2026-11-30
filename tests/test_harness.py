@@ -98,6 +98,23 @@ PY_NO_PYTEST = "/usr/bin/python3: No module named pytest\n"
 UV_FAILURE = "error: Failed to spawn: `python`\n  Caused by: No such file\n"
 
 
+def test_pytest_baseline_needs_positive_evidence_of_startup_failure() -> None:
+    assert PY.failed_before_tests(2, "Interrupted: 1 error during collection")
+    assert not PY.failed_before_tests(2, "KeyboardInterrupt")
+    assert not PY.failed_before_tests(
+        2, PY_COLLECT + "ERROR tests/test_add.py\n"
+    )
+    assert not PY.failed_before_tests(1, "1 failed in 0.03s")
+
+
+def test_go_baseline_distinguishes_build_failure_from_mixed_packages() -> None:
+    build = "# example/bad\nfile.go:4: undefined: run\nFAIL\texample/bad [build failed]\nFAIL\n"
+    assert GO.failed_before_tests(1, build)
+    assert not GO.failed_before_tests(1, "ok\texample/good\t0.2s\n" + build)
+    assert not GO.failed_before_tests(1, build + "FAIL\texample/other\t0.2s\n")
+    assert not GO.failed_before_tests(1, "FAIL\n")
+
+
 @pytest.mark.parametrize(
     ("code", "output", "expected"),
     [

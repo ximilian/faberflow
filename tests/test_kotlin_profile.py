@@ -88,6 +88,15 @@ def test_infrastructure_failures() -> None:
     assert PROFILE.classify(1, "boom") is TestOutcome.RUNTIME_ERROR
 
 
+def test_setup_requires_a_failed_compile_task_before_any_test_task() -> None:
+    assert PROFILE.failed_before_tests(1, COMPILE)
+    assert not PROFILE.failed_before_tests(1, "> Task :core:test\n" + COMPILE)
+    assert not PROFILE.failed_before_tests(1, ASSERTION)
+    assert not PROFILE.failed_before_tests(
+        1, "1 test failed: Unresolved reference"
+    )
+
+
 def test_failed_test_ids_are_stable() -> None:
     assert PROFILE.failed_test_ids(ASSERTION) == {"CounterTest > T1-adds one"}
     nested = "com.x.A$Inner > works(String)[1] FAILED\n    java.lang.Boom\n"

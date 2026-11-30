@@ -18,10 +18,14 @@ _TEST_LINE = re.compile(
     r"^(?P<cls>\S[^\n]*?) > (?P<name>.+?) (?P<status>FAILED|PASSED)$"
 )
 _TASK_LINE = re.compile(r"^> Task (?P<path>\S+)(?: (?P<status>[A-Z-]+))?$")
+_FAILED_COMPILE_TASK = re.compile(
+    r"^Execution failed for task '[^']*:compile\w*'|"
+    r"^> Task \S*:compile\w* FAILED$",
+    re.MULTILINE,
+)
 _COMPILE = re.compile(
     r"^e: file:|^error: |Compilation error|Unresolved reference|"
-    r"Execution failed for task '[^']*compile\w*'|"
-    r"> Task \S*compile\w* FAILED",
+    + _FAILED_COMPILE_TASK.pattern,
     re.MULTILINE,
 )
 # The toolchain failed before or around the tests: fix the environment.
@@ -143,6 +147,14 @@ class KotlinTestProfile(TestProfile):
 
     def failed_test_ids(self, output: str) -> frozenset[str]:
         return frozenset(test_id for test_id, _ in _failures(output))
+
+    def failed_before_tests(self, exit_code: int, output: str) -> bool:
+        return (
+            exit_code != 0
+            and bool(_FAILED_COMPILE_TASK.search(output))
+            and not _ran_tests(output)
+            and not self.failed_test_ids(output)
+        )
 
     def observed_tests(self, output: str) -> ObservedTests:
         observed = ObservedTests()

@@ -183,8 +183,9 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   `report_roadblock(kind, details, attempts)` and ends its turn. The task pauses with the builder's
   own diagnosis (no retry spent), `faberflow doctor` reports it, and a new `environment` roadblock
   stops dispatching dependants. Before any task starts, setup also aborts the session when the
-  existing suite cannot run at all (a collection error that names no test), since every task would
-  fail the same way.
+  runner reports that the existing suite could not start testing, for example because pytest could
+  not load `conftest.py`. A quiet run that reports only a failure count still proceeds to setup
+  comparison and task dispatch if the stubs introduce no detectable regression.
 - **The test plan is the reference.** After the architect, a `test_planner` agent lists the test
   cases of every task (`T1-empty-input`, each tied to an acceptance criterion `AC1`… and, where it
   has one, the exact `expected` literal). Coverage is checked deterministically and the human

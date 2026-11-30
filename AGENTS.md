@@ -85,8 +85,8 @@ Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/con
 - The builder's scratchpad and roadblock report live outside the worktree at paths the graph
   chooses and hands to the tools; the model supplies content only, and scratchpad sections stay
   size-bounded.
-- Setup aborts the session before dispatch when the existing suite cannot run at all (collection
-  error naming no test).
+- Setup aborts before dispatch only on positive evidence that the existing suite could not start
+  testing. A quiet failure without test IDs is not by itself a startup failure.
 - Write documentation before final verification; integration approval is bound to that verified
   commit, and subsequent changes require re-verification.
 - LLM credentials come only from each provider's fixed environment variables, never from the config,

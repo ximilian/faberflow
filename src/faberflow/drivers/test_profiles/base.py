@@ -27,6 +27,10 @@ class TestProfile(ABC):
     def classify(self, exit_code: int, output: str) -> TestOutcome: ...
 
     @abstractmethod
+    def failed_before_tests(self, exit_code: int, output: str) -> bool:
+        """The run failed at startup without an attributable test failure."""
+
+    @abstractmethod
     def observed_tests(self, output: str) -> ObservedTests:
         """Named executions only, using the driver's IDs for tagged tests."""
 

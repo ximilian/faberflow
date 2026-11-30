@@ -1641,6 +1641,26 @@ def test_an_unusable_baseline_suite_aborts_before_any_task_starts(
     assert state.setup_baseline is None
 
 
+def test_setup_dispatches_when_quiet_pytest_reports_only_a_failure_count(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    root = runtime.paths.root
+    (root / "tests/test_existing.py").write_text(
+        "def test_existing(): assert False\n"
+    )
+    git(root, "add", "tests/test_existing.py")
+    git(root, "commit", "-qm", "existing failing assertion")
+    runtime.config.language.test_command += " --tb=no -rN"
+    graphs = build_graphs(runtime, saver)
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+
+    baseline = _state(graphs).setup_baseline
+    assert baseline is not None and baseline.failing == []
+    assert baseline.outcome is TestOutcome.RUNTIME_ERROR
+    assert ("builder", "t-add") in fake_suite.calls
+
+
 def test_a_baseline_with_one_broken_test_module_is_still_comparable(
     runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
 ) -> None:

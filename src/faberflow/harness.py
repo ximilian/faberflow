@@ -158,6 +158,10 @@ class TestRunner:
                 raw, self.profile, cwd, self.token_budget
             ),
             duration_seconds=proc.duration_seconds,
+            failed_before_tests=(
+                outcome is TestOutcome.COMPILATION_ERROR
+                and self.profile.failed_before_tests(proc.returncode, raw)
+            ),
             raw_output=raw,
         )
 

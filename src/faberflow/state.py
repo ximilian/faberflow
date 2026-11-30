@@ -309,6 +309,7 @@ class TestResult(_Model):
         description="Traceback-filtered output, capped to the token budget."
     )
     duration_seconds: float = 0.0
+    failed_before_tests: bool = False
     # For the audit trail only: stripped before the result reaches state.
     raw_output: str = Field(default="", exclude=True, repr=False)
 
