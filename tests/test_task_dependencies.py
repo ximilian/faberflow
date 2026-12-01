@@ -150,6 +150,104 @@ def test_plan_rejects_bad_dependencies(
     assert any(message in e for e in errors), errors
 
 
+def _calling_plan(
+    *,
+    depends: list[str] | None = None,
+    prose: str = "Calls calc.add.add to do the work",
+    add_code: str | None = None,
+) -> ArchitecturePlan:
+    """t-mul's description names t-add's function, as the failing plan did."""
+    add_contract = contract("add")
+    if add_code is not None:
+        add_contract = ModuleContract(
+            module_path="calc/add.py",
+            symbols=[SymbolStub(symbol="add", code=add_code)],
+        )
+    mul = add_task("t-mul", "mul", registry=False).model_copy(
+        update={"description": prose, "depends_on": depends or []}
+    )
+    return ArchitecturePlan(
+        overview="o",
+        contracts=[add_contract, contract("mul")],
+        tasks=[add_task("t-add", "add", registry=False), mul],
+    )
+
+
+def test_plan_rejects_a_task_that_calls_a_siblings_stub_in_parallel(
+    runtime: Runtime,
+) -> None:
+    errors = plan_errors(_calling_plan(), runtime.driver)
+
+    (error,) = [e for e in errors if "unimplemented stubs" in e]
+    assert error.startswith("t-mul: uses add from t-add")
+    assert "`depends_on`" in error
+
+
+def test_plan_accepts_a_task_that_depends_on_the_sibling_it_calls(
+    runtime: Runtime,
+) -> None:
+    plan = _calling_plan(depends=["t-add"])
+    assert plan_errors(plan, runtime.driver) == []
+
+
+def test_plan_accepts_a_sibling_stub_that_is_not_called(
+    runtime: Runtime,
+) -> None:
+    """A constant is real at import time, so naming it needs no ordering."""
+    plan = _calling_plan(
+        prose="Reads calc.add.add as a plain value",
+        add_code="add = 3\n",
+    )
+    assert plan_errors(plan, runtime.driver) == []
+
+
+def test_plan_accepts_independent_tasks_that_do_not_name_each_other(
+    runtime: Runtime,
+) -> None:
+    plan = _calling_plan(prose="Implement calc.mul.mul on its own")
+    assert plan_errors(plan, runtime.driver) == []
+
+
+def test_plan_finds_a_call_named_only_in_a_contract_stub(
+    runtime: Runtime,
+) -> None:
+    plan = _calling_plan(prose="Implement calc.mul.mul on its own")
+    mul_stub = (
+        plan.contracts[1]
+        .symbols[0]
+        .model_copy(update={"description": "Delegates to add and multiplies"})
+    )
+    plan.contracts[1].symbols[0] = mul_stub
+
+    errors = plan_errors(plan, runtime.driver)
+
+    assert any(e.startswith("t-mul: uses add from t-add") for e in errors)
+
+
+def test_plan_asks_only_the_later_task_when_two_tasks_name_each_other(
+    runtime: Runtime,
+) -> None:
+    """Both orderings cannot hold: only the task listed later is told."""
+    plan = _calling_plan()
+    plan.tasks[0] = plan.tasks[0].model_copy(
+        update={"description": "Uses calc.mul.mul too"}
+    )
+
+    errors = [e for e in plan_errors(plan, runtime.driver) if "stubs" in e]
+
+    assert [e.split(":")[0] for e in errors] == ["t-mul"]
+
+
+def test_plan_does_not_ask_for_a_dependency_cycle(runtime: Runtime) -> None:
+    plan = _calling_plan()
+    plan.tasks[0] = plan.tasks[0].model_copy(
+        update={"description": "Uses calc.mul.mul too"}
+    )
+    plan.tasks[1] = plan.tasks[1].model_copy(update={"depends_on": ["t-add"]})
+
+    assert [e for e in plan_errors(plan, runtime.driver) if "stubs" in e] == []
+
+
 def test_plan_requires_contracts_for_new_modules_unless_dependency_creates_them(
     runtime: Runtime,
 ) -> None:
@@ -923,6 +1021,65 @@ def test_an_environment_roadblock_stops_dispatch_of_dependants(
     assert {r.status for r in _state(graphs).tasks.values()} == {
         TaskStatus.COMPLETED
     }
+
+
+def test_finished_work_is_merged_while_another_task_is_environment_blocked(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    """Regression: a blocked task froze the merge of the work it waits for.
+
+    Its tests reach a sibling's code that only exists once that sibling is
+    merged, so holding the merge back left both tasks stuck for good.
+    """
+    graphs = build_graphs(runtime, saver)
+    _disjoint(fake_suite)
+    fake_suite.roadblocks["t-mul"] = (
+        "environment",
+        "tests end in NotImplementedError in a sibling's module",
+    )
+    start_master(graphs, SESSION, "objective")
+    _approve(graphs)
+
+    state = _state(graphs)
+    assert state.tasks["t-add"].status is TaskStatus.COMPLETED
+    assert state.tasks["t-mul"].recovery is RecoveryKind.ENVIRONMENT_ROADBLOCK
+    assert state.merged == ["t-add"]
+    assert _next(graphs) == (GATE_BLOCKED_TASKS,)
+
+
+def test_the_session_does_not_finish_while_a_task_is_environment_blocked(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    _disjoint(fake_suite)
+    fake_suite.roadblocks["t-mul"] = ("environment", "tests cannot run")
+    start_master(graphs, SESSION, "objective")
+    _approve(graphs)
+
+    assert _next(graphs) == (GATE_BLOCKED_TASKS,)
+    assert _state(graphs).phase is not MasterPhase.DOCUMENTING
+    assert ("technical_writer", "") not in fake_suite.calls
+
+
+def test_the_blocked_task_merges_once_resumed_after_its_sibling(
+    runtime: Runtime, saver: SqliteSaver, fake_suite: FakeSuite
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    _disjoint(fake_suite)
+    fake_suite.roadblocks["t-mul"] = ("environment", "tests cannot run")
+    start_master(graphs, SESSION, "objective")
+    _approve(graphs)
+    assert _state(graphs).merged == ["t-add"]
+
+    (blocked,) = list_blocked_tasks(graphs, saver, SESSION)
+    resume_task(graphs, blocked, HumanDecision(action="resume"))
+    continue_master(graphs, SESSION)
+
+    assert _next(graphs) == (GATE_INTEGRATION,)
+    state = _state(graphs)
+    assert sorted(state.merged) == ["t-add", "t-mul"]
+    assert {r.status for r in state.tasks.values()} == {TaskStatus.COMPLETED}
+    assert ("technical_writer", "") in fake_suite.calls
 
 
 def test_a_plan_roadblock_does_not_stop_independent_work(

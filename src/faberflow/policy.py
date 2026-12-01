@@ -246,6 +246,85 @@ def _facade_errors(
     return errors
 
 
+_STUB_BODY = re.compile(r"NotImplementedError|\bpanic\(|\bTODO\(")
+
+
+def _callable_stubs(task: TechnicalTask, plan: ArchitecturePlan) -> set[str]:
+    """Names of the stubs in the task's modules that fail when called."""
+    owned = set(task.mutates_modules)
+    return {
+        stub.symbol
+        for contract in plan.contracts
+        if contract.module_path in owned
+        for stub in contract.symbols
+        if _STUB_BODY.search(stub.code)
+    }
+
+
+def _task_prose(task: TechnicalTask, plan: ArchitecturePlan) -> str:
+    """What the task says about the code it calls."""
+    owned = set(task.mutates_modules)
+    parts = [
+        task.description,
+        *task.acceptance_criteria,
+        *task.signatures,
+        *task.mock_behaviors,
+    ]
+    for contract in plan.contracts:
+        if contract.module_path in owned:
+            for stub in contract.symbols:
+                parts.extend([stub.description, stub.mock_behavior])
+    return "\n".join(parts)
+
+
+def _mentions(prose: str, symbol: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(symbol)}\b", prose) is not None
+
+
+def _sibling_stub_errors(
+    plan: ArchitecturePlan, by_id: dict[str, TechnicalTask]
+) -> list[str]:
+    """A task that calls a sibling's stubbed code must wait for the sibling.
+
+    Parallel tasks only share stubs, and a stub raises when called. A task
+    whose description names a sibling's unimplemented function would have its
+    tests end in `NotImplementedError` no matter what its builder does.
+    """
+    order = {t.task_id: i for i, t in enumerate(plan.tasks)}
+    prose = {t.task_id: _task_prose(t, plan) for t in plan.tasks}
+    stubs = {t.task_id: _callable_stubs(t, plan) for t in plan.tasks}
+    uses: dict[tuple[str, str], list[str]] = {}
+    for task in plan.tasks:
+        own = stubs[task.task_id]
+        for other in plan.tasks:
+            if other.task_id == task.task_id:
+                continue
+            called = sorted(
+                s
+                for s in stubs[other.task_id] - own
+                if _mentions(prose[task.task_id], s)
+            )
+            if called:
+                uses[(task.task_id, other.task_id)] = called
+    errors: list[str] = []
+    for (task_id, other_id), called in sorted(uses.items()):
+        if other_id in _transitive_dependencies(task_id, by_id):
+            continue
+        if task_id in _transitive_dependencies(other_id, by_id):
+            continue
+        if (other_id, task_id) in uses and order[other_id] > order[task_id]:
+            # Mutual references cannot both be ordered; the later task is told.
+            continue
+        errors.append(
+            f"{task_id}: uses {', '.join(called)} from {other_id}, which "
+            "are unimplemented stubs while the tasks run in parallel, so its "
+            f"tests would fail; list {other_id} earlier and add it to "
+            "`depends_on`, or stop the task calling that code (inject it "
+            "and fake it in the tests)"
+        )
+    return errors
+
+
 def plan_errors(
     plan: ArchitecturePlan,
     driver: LanguageDriver,
@@ -319,6 +398,7 @@ def plan_errors(
                         "`depends_on`)"
                     )
     errors.extend(_facade_errors(plan, driver, by_id))
+    errors.extend(_sibling_stub_errors(plan, by_id))
     owned = {m for t in plan.tasks for m in t.mutates_modules}
     for contract in plan.contracts:
         if contract.module_path not in owned:

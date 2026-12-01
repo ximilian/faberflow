@@ -54,7 +54,10 @@ Hard rules (invalid plans are sent back to you):
   or a facade/`__init__.py` task that re-exports submodules created by other tasks): the task starts
   only after they complete, from a tree that contains their work. A facade task (`__init__.py`)
   must depend on every task that writes a module in its package; plans without those dependencies
-  are rejected. Tasks that only call each other through pre-stubbed `contracts` stay independent
+  are rejected. A task whose description, criteria or signatures name a function that a sibling's
+  contract stubs (its body only raises "not implemented") must depend on that sibling too, because
+  its tests would otherwise hit the stub and fail; plans without that dependency are rejected.
+  Tasks that only share types, constants or injected callables that its tests fake stay independent
   and run in parallel; do not add a dependency where a contract and a mock are enough.
 - Every string must carry the actual content of this project. A task needs a real `title`, a
   `description` of at least a sentence naming the behavior to implement and how it is tested, and

@@ -114,6 +114,17 @@ def environment_blocked(records: dict[str, TaskRecord]) -> bool:
     )
 
 
+def current_task_records(state: MasterState) -> dict[str, TaskRecord]:
+    """Records of the plan in force; superseded plans' records are ignored."""
+    assert state.plan is not None
+    current_task_ids = {t.task_id for t in state.plan.tasks}
+    return {
+        task_id: record
+        for task_id, record in state.tasks.items()
+        if task_id in current_task_ids
+    }
+
+
 def master_operation(state: MasterState, node: str) -> str:
     """Stable across replays of the same node: the counter is checkpointed."""
     return f"{state.session_id}:{node}:{state.agent_runs}"
@@ -839,14 +850,16 @@ def build_master_graph(
         # decisions must only look at tasks that belong to the plan actually
         # in force, or an orphaned record stuck at a non-terminal status from
         # an earlier, superseded plan would block this session forever.
-        current_task_ids = {t.task_id for t in state.plan.tasks}
-        current_tasks = {
-            task_id: record
-            for task_id, record in state.tasks.items()
-            if task_id in current_task_ids
-        }
+        current_tasks = current_task_records(state)
         if environment_blocked(current_tasks):
             # Tests cannot run: starting more work would only burn LLM calls.
+            # Finished work is still merged, because a blocked task may be
+            # waiting on exactly that work.
+            if any(
+                r.status is TaskStatus.COMPLETED and t not in state.merged
+                for t, r in current_tasks.items()
+            ):
+                return "prepare_reconciliation"
             return GATE_BLOCKED_TASKS
         wave = select_wave(state.plan.tasks, state.tasks, limits.max_fan_out)
         if wave:
@@ -1091,6 +1104,8 @@ def build_master_graph(
         if result.outcome is TestOutcome.PASSED:
             if state.merge_queue:
                 return {**update, "route": "task_fan_in"}
+            if environment_blocked(current_task_records(state)):
+                return {**update, "route": GATE_BLOCKED_TASKS}
             return {
                 **update,
                 "route": "technical_writer",
@@ -1581,6 +1596,7 @@ def build_master_graph(
             "technical_writer",
             "reconciliation_agent",
             GATE_MERGE_CONFLICT,
+            GATE_BLOCKED_TASKS,
         ],
     )
     graph.add_conditional_edges(
