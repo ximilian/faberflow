@@ -28,6 +28,14 @@ _COMPILE = re.compile(
     + _FAILED_COMPILE_TASK.pattern,
     re.MULTILINE,
 )
+# Kotlin's own retry notice, printed as an `e:` line (even on builds that
+# succeed) when its compile daemon dies on startup; Kotlin then compiles
+# in-process. It says nothing about the code or the environment, so it is
+# neither infra evidence (it once turned ordinary compile errors into infra
+# pauses) nor useful to the builder.
+_DAEMON_RETRY = re.compile(
+    r"The daemon has terminated unexpectedly on startup attempt #\d+"
+)
 # The toolchain failed before or around the tests: fix the environment.
 _INFRA = re.compile(
     r"SDK location not found|ANDROID_HOME|"
@@ -39,7 +47,6 @@ _INFRA = re.compile(
     r"Could not install Gradle distribution|"
     r"Could not find or load main class org\.gradle|"
     r"gradlew: (?:No such file|Permission denied|not found)|"
-    r"daemon has terminated unexpectedly|"
     r"Connection (?:refused|timed out|reset)|UnknownHostException|"
     r"Could not create service of type|Unable to start the daemon|"
     r"Plugin \[id: '[^']+'\] was not found|"
@@ -142,7 +149,7 @@ class KotlinTestProfile(TestProfile):
     )
     noise = re.compile(
         r"org\.gradle\.|org\.junit\.|jdk\.internal|java\.base/|"
-        r"sun\.reflect|/\.gradle/|worker\.org\.gradle"
+        r"sun\.reflect|/\.gradle/|worker\.org\.gradle|" + _DAEMON_RETRY.pattern
     )
 
     def failed_test_ids(self, output: str) -> frozenset[str]:

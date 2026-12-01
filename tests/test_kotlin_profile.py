@@ -4,6 +4,7 @@ from faberflow.config import default_config
 from faberflow.drivers import KotlinDriver
 from faberflow.drivers.test_profiles import KotlinTestProfile
 from faberflow.state import TestOutcome
+from faberflow.traceback_filter import filter_test_output
 
 PROFILE = KotlinTestProfile()
 
@@ -86,6 +87,34 @@ def test_infrastructure_failures() -> None:
     offline = "Could not resolve org.junit:junit-bom:5.10\n"
     assert PROFILE.classify(1, offline) is TestOutcome.INFRA_ERROR
     assert PROFILE.classify(1, "boom") is TestOutcome.RUNTIME_ERROR
+
+
+DAEMON_RETRY = """\
+e: The daemon has terminated unexpectedly on startup attempt #1 with error code: 0. The daemon process output:
+    1. Kotlin compile daemon is ready
+"""
+
+
+def test_kotlin_daemon_retry_notice_is_not_an_infra_error() -> None:
+    # The notice precedes real compile errors and also appears on green builds.
+    compile_error = COMPILE.replace("e: file:", DAEMON_RETRY + "e: file:", 1)
+    assert PROFILE.classify(1, compile_error) is TestOutcome.COMPILATION_ERROR
+    assert PROFILE.classify(0, PASSED + DAEMON_RETRY) is TestOutcome.PASSED
+    # Real test failures keep their own classification.
+    assert (
+        PROFILE.classify(1, DAEMON_RETRY + ASSERTION)
+        is TestOutcome.ASSERTION_FAILURE
+    )
+    # Genuine environment failures next to the notice are still infra.
+    dependency = DAEMON_RETRY + "Could not resolve org.junit:junit-bom:5.10\n"
+    assert PROFILE.classify(1, dependency) is TestOutcome.INFRA_ERROR
+
+
+def test_kotlin_daemon_retry_notice_is_hidden_from_the_builder() -> None:
+    compile_error = COMPILE.replace("e: file:", DAEMON_RETRY + "e: file:", 1)
+    shown = filter_test_output(compile_error, PROFILE)
+    assert "daemon has terminated" not in shown
+    assert "Unresolved reference 'inc'" in shown
 
 
 def test_setup_requires_a_failed_compile_task_before_any_test_task() -> None:
