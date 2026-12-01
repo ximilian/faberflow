@@ -48,7 +48,7 @@ session. Without `-s`/`-o`, `run` asks, and later calls continue the last sessio
 
 `run` pauses at the human gates: plan approval, blocked tasks, merge conflicts and the final
 integration check. What to check and how to recover is in `faberflow help gates`. Watch progress
-with `faberflow status`.
+with `faberflow status`; `faberflow cost` shows what the calls of a session or feature cost.
 
 ## 7. Land it (your step)
 

@@ -232,10 +232,14 @@ def _lock_for(path: Path) -> threading.Lock:
 
 class AuditLog:
     def __init__(
-        self, session_dir: Path, on_event: ActivitySink | None = None
+        self,
+        session_dir: Path,
+        on_event: ActivitySink | None = None,
+        ledger: Path | None = None,
     ) -> None:
         self.session_dir = session_dir
         self._on_event = on_event
+        self._ledger = ledger
 
     @property
     def master_path(self) -> Path:
@@ -271,10 +275,78 @@ class AuditLog:
             "event": event,
             **fields,
         }
-        line = json.dumps(record, default=_encode, ensure_ascii=False)
-        with _lock_for(path):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+        _write_line(path, record)
+        if self._ledger is not None:
+            entry = ledger_record(self.session_dir.name, task_id, event, record)
+            if entry is not None:
+                _write_line(self._ledger, entry)
         if self._on_event is not None:
             self._on_event(task_id, event, fields)
+
+
+def _write_line(path: Path, record: dict[str, Any]) -> None:
+    line = json.dumps(record, default=_encode, ensure_ascii=False)
+    with _lock_for(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+
+LEDGER_CALL_EVENTS = frozenset({"llm_turn", "llm_usage", "structured_output"})
+LEDGER_FAILED_EVENTS = frozenset({"operation_failed"})
+
+
+def ledger_record(
+    session_id: str,
+    task_id: str | None,
+    event: str,
+    record: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """The cost-ledger line for one audit record, or None if it costs nothing.
+
+    Only billed calls are kept: a failed operation has no usage, so it is
+    recorded as a count with its cost unknown. `upstream_cost_usd` is the
+    provider's own figure and is kept beside the billed `cost_usd` unchanged.
+    """
+    raw = record.get("usage")
+    details: Mapping[str, Any] = {}
+    cache_creation = 0
+    if event in LEDGER_FAILED_EVENTS:
+        kind = "call_failed"
+        totals = UsageTotals()
+    elif event in LEDGER_CALL_EVENTS and raw is not None:
+        kind = "call"
+        totals = UsageTotals.from_usage(raw)
+        if totals.empty:
+            return None
+        if isinstance(raw, Mapping):
+            found = raw.get("cost_details")
+            details = found if isinstance(found, Mapping) else {}
+            in_details = raw.get("input_token_details")
+            if isinstance(in_details, Mapping):
+                cache_creation = _int(in_details.get("cache_creation"))
+    else:
+        return None
+    upstream = details.get("upstream_inference_cost")
+    model = record.get("model")
+    return {
+        "kind": kind,
+        "ts": record.get("ts"),
+        "invocation": record.get("invocation"),
+        "session_id": session_id,
+        "task_id": task_id,
+        "operation": record.get("operation"),
+        "source": record.get("source"),
+        "model": model if isinstance(model, str) and model else None,
+        "input_tokens": totals.input_tokens,
+        "output_tokens": totals.output_tokens,
+        "cached_tokens": totals.cached_tokens,
+        "cache_creation_tokens": cache_creation,
+        "reasoning_tokens": totals.reasoning_tokens,
+        "cost_usd": totals.cost_usd,
+        "upstream_cost_usd": (
+            _float(upstream) if isinstance(upstream, int | float) else None
+        ),
+        "premium_requests": totals.premium_requests,
+        "status_code": record.get("status_code"),
+    }

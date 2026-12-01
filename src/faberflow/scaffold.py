@@ -17,6 +17,7 @@ GITIGNORE_ENTRIES = (
     ".faberflow/logs/",
     ".faberflow/session",
     ".faberflow/vendor/",
+    ".faberflow/cost/",
 )
 
 

@@ -64,4 +64,5 @@ management is the SDK's, so Faberflow's working set, tool-output receipts and `l
 file). One agent
 run costs one Copilot prompt, and `max_tool_iterations` caps its tool calls. Per-call token counts
 and native premium-request multipliers from `assistant.usage` events are recorded in the audit trail
-and shown when `llm.show_usage` is enabled.
+and shown when `llm.show_usage` is enabled. Billed cost is recorded per call in the cost ledger
+(`faberflow help logs`); the provider's upstream breakdown is kept beside it as reported.

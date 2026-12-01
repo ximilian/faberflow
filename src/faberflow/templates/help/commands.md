@@ -19,8 +19,16 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
 | | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
 | | `--resume` | off | List blocked task threads and resume / retry / abort one; with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |
-| `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table |
+| `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table. The Usage line shows the session total, then tasks and planning/docs (logs-based; see `cost` for the ledger) |
 | `sessions` (sandbox) | none | | List all sessions in `state.db` (`*` marks the current session), their phase, active node, task counts and objective |
+| `cost` (any) | `-s, --session <id>` | last session | Billed LLM cost of one session from the ledger: one row per task (build, review, other phases), plus calls, tokens, cached reads and failed operations; rows add up to the total. Without a task it lists "(not in a task)" for planning and docs |
+| | `--all` | off | Every session in the ledger, instead of one (cannot be combined with `-s`) |
+| | `--by <view>` | `task` | Group by `task`, `phase`, `agent`, `model` or `invocation` (one `faberflow` process, i.e. a run or a resume) |
+| | `--cumulative` | off | Add a running-total column, in the order the tasks started |
+| | `--roadmap` | off | Per-feature view of every roadmap: status, cost, running total from the start of the milestone, the phase and model split, and a rough projection of the remaining cost. Takes no `-s`, `--all`, `--by` or `--cumulative`; needs the sandbox |
+| | `--file <file>` | every roadmap | With `--roadmap`: report on this roadmap file only |
+| | `--format <table\|json\|csv>` | `table` | Output format. `json` and `csv` carry every column, including the provider's `upstream_cost_usd` as reported |
+| | `-o, --output <file>` | stdout | Write `json` or `csv` to this file (an existing file is overwritten) |
 | `doctor` (sandbox) | `-s, --session <id>` | last session | Check the latest run for problems (retries exhausted, tests that cannot run, provider errors, conflicts, stray worktrees) and print a fix for each, with the worktree the fix belongs in when it is a file edit. Read-only: takes no lock and calls no LLM. Exit code `0` even when it reports problems |
 | | `--task <id>` | all tasks | Only report findings of this task |
 | | `--all-runs` | off | Read the logs of every run of the session, not only the latest one (a run is one CLI process) |

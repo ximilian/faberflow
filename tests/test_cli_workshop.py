@@ -652,6 +652,7 @@ def test_status_gc_and_reset_commands(
     result = runner.invoke(app, ["status"])
     assert result.exit_code == 0, result.output
     assert "$0.0150" in result.output and "$0.0100" in result.output
+    assert "planning/docs" in result.output
 
     config.llm.show_usage = False
     project.config_file.write_text(dump_config(config), encoding="utf-8")

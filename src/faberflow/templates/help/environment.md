@@ -22,7 +22,8 @@
 | `.faberflow/roadmap*.yaml` | Further milestones; `roadmap status` reports on all of them, ordered by file name |
 | `.faberflow/session` | Last session id used |
 | `.faberflow/worktrees/<session>/` | Task and `_integration` worktrees |
-| `.faberflow/logs/<session>/` | Audit trail (`faberflow help logs`) |
+| `.faberflow/logs/<session>/` | Audit trail (`faberflow help logs`); erased by `reset` |
+| `.faberflow/cost/ledger.jsonl` | Cost ledger, one line per billed LLM call (`faberflow help logs`); kept by `reset`, gitignored |
 
 ## Faberflow in the sandbox
 

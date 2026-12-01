@@ -20,7 +20,7 @@ llm:
     # per-agent overrides also accept reasoning_effort (openrouter only), e.g. builder: {reasoning_effort: low}
   agents: {}                         # per-agent overrides, see `faberflow help providers`
   options: {}                        # non-secret per-provider options, see `faberflow help providers`
-  show_usage: true                   # show LLM token and cost totals in live progress, gates and status
+  show_usage: true                   # show LLM token and cost totals in live progress, gates and status (`faberflow cost` always reads the ledger)
   request_timeout_seconds: 120       # HTTP timeout; resets whenever the server sends bytes
   call_deadline_seconds: 900         # wall-clock cap per model call, then the step pauses (copilot: per agent run)
   max_tool_iterations: 25            # tool-loop turns per agent run; a run that only re-reads known files stops earlier

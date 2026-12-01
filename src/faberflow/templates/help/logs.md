@@ -40,6 +40,29 @@ jq -c 'select(.operation=="<operation id>")' $L/*.jsonl                    # one
 git log --grep "Faberflow-Operation: <operation id>"                       # its commit
 ```
 
+## Cost ledger
+
+`.faberflow/cost/ledger.jsonl` holds one line per billed LLM call, written as the call happens, and
+`faberflow cost` aggregates it. It is separate from the logs on purpose: `reset` and `reset -s` erase
+the logs but keep the ledger, so spend on a feature that was reset or aborted still counts.
+
+Each line has `kind`, then `call` (usage was reported) or `call_failed` (an operation failed with no
+usage, so its cost is unknown and counted only as `failed`), plus `ts`, `invocation`, `session_id`,
+`task_id` (null for planning and docs), `operation`, `source` (the agent), `model` (null for
+structured calls, which do not report it), the token counts (`input_tokens`, `output_tokens`,
+`cached_tokens`, `cache_creation_tokens`, `reasoning_tokens`), `cost_usd` (the billed cost),
+`upstream_cost_usd` (the provider's own breakdown, as reported and never used for a figure),
+`premium_requests` (Copilot) and `status_code` (failed calls).
+
+The ledger starts with the first call made after this feature was installed: spend recorded only in
+earlier logs is not imported. Phases are derived from the agent: `planning` (business analyst,
+architect, test planner, structured calls), `build`, `review`, `docs` (technical writer), `other`.
+
+```bash
+jq -s 'group_by(.session_id) | map({session: .[0].session_id, usd: (map(.cost_usd) | add)})' \
+  .faberflow/cost/ledger.jsonl
+```
+
 `faberflow doctor` reads these logs and the session state and reports likely problems with fixes.
 `faberflow doctor --export` writes a report meant to be shared; unlike the logs, it is built from an
 allow-list (findings, task facts, the worktree each fix belongs in, and excerpts of the errors and

@@ -105,7 +105,11 @@ class Runtime:
         return self.config.limits
 
     def audit(self, session_id: str) -> AuditLog:
-        return AuditLog(self.paths.session_logs(session_id), self.on_event)
+        return AuditLog(
+            self.paths.session_logs(session_id),
+            self.on_event,
+            ledger=self.paths.cost_ledger,
+        )
 
     def tool_config(
         self,

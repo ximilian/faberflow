@@ -312,11 +312,22 @@ def uri(
 
 
 def _session_usage_text(rt: Runtime | None, session_id: str) -> str:
-    from faberflow.audit import session_usage
+    from faberflow.audit import UsageTotals, file_usage, session_usage
 
     if rt is None or not rt.config.llm.show_usage:
         return ""
-    return session_usage(rt.paths.session_logs(session_id)).format_compact()
+    logs = rt.paths.session_logs(session_id)
+    total = session_usage(logs)
+    planning = file_usage(logs / "master.jsonl")
+    text = total.format_compact()
+    if planning.cost_usd > 0 and total.cost_usd > 0:
+        tasks = total.cost_usd - planning.cost_usd
+        text += (
+            f" · tasks {UsageTotals(cost_usd=tasks).format_compact()}"
+            f" · planning/docs "
+            f"{UsageTotals(cost_usd=planning.cost_usd).format_compact()}"
+        )
+    return text
 
 
 def _render_plan(state: MasterState, usage: str = "") -> None:
@@ -1141,6 +1152,165 @@ def _print_sessions(items: list[SessionSummary]) -> None:
             objective,
         )
     console.print(table)
+
+
+@app.command(
+    "cost",
+    epilog="Ledger: .faberflow/cost/ledger.jsonl. Guide: faberflow help logs.",
+)
+def cost_command(
+    session: SessionOpt = None,
+    all_sessions: Annotated[
+        bool,
+        typer.Option("--all", help="Every session in the ledger, not one."),
+    ] = False,
+    roadmap: Annotated[
+        bool,
+        typer.Option(
+            "--roadmap",
+            help="Per-feature view of every roadmap (or of --file).",
+        ),
+    ] = False,
+    roadmap_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--file",
+            help="With --roadmap: report on this roadmap file only.",
+        ),
+    ] = None,
+    by: Annotated[
+        str,
+        typer.Option(
+            "--by",
+            help="Group by task, phase, agent, model or invocation (run).",
+        ),
+    ] = "task",
+    cumulative: Annotated[
+        bool,
+        typer.Option("--cumulative", help="Add a running total column."),
+    ] = False,
+    fmt: Annotated[
+        str,
+        typer.Option("--format", help="Output: table, json or csv."),
+    ] = "table",
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write json or csv to a file instead of stdout.",
+        ),
+    ] = None,
+) -> None:
+    """\\[any] Show what LLM calls cost: per task, feature, phase or model."""
+    from faberflow.cost import BY_CHOICES, FORMATS, load_records
+
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        if by not in BY_CHOICES:
+            raise typer.BadParameter(
+                f"choose one of: {', '.join(BY_CHOICES)}", param_hint="--by"
+            )
+        if fmt not in FORMATS:
+            raise typer.BadParameter(
+                f"choose one of: {', '.join(FORMATS)}", param_hint="--format"
+            )
+        if output is not None and fmt == "table":
+            raise typer.BadParameter(
+                "use --format json or csv with --output", param_hint="--output"
+            )
+        if roadmap_file is not None and not roadmap:
+            raise typer.BadParameter(
+                "--file needs --roadmap", param_hint="--file"
+            )
+        if session and all_sessions:
+            raise typer.BadParameter("use --session or --all, not both")
+        if roadmap and (session or all_sessions or cumulative or by != "task"):
+            raise typer.BadParameter(
+                "--roadmap reports every feature; it takes no --session, "
+                "--all, --by or --cumulative"
+            )
+        records = load_records(paths.cost_ledger)
+        if roadmap:
+            reports = _roadmap_cost_reports(paths, roadmap_file, records)
+        elif all_sessions:
+            reports = [
+                _session_cost_report(
+                    records, "All sessions", by=by, cumulative=cumulative
+                )
+            ]
+        else:
+            session_id = _resolve_session(paths, session)
+            scoped = [r for r in records if r.get("session_id") == session_id]
+            if not scoped and fmt == "table":
+                console.print(
+                    f"No billed calls for session {session_id} in the ledger "
+                    "yet. The ledger starts with calls made after this "
+                    "feature was installed; older spend is only in the logs."
+                )
+                return
+            reports = [
+                _session_cost_report(
+                    scoped,
+                    f"Session {session_id}",
+                    by=by,
+                    cumulative=cumulative,
+                )
+            ]
+        _emit_cost(reports, fmt, output)
+
+
+def _session_cost_report(
+    records: list[dict[str, Any]],
+    title: str,
+    *,
+    by: str,
+    cumulative: bool,
+) -> Any:
+    from faberflow.cost import session_report
+
+    return session_report(records, title, by=by, cumulative=cumulative)
+
+
+def _roadmap_cost_reports(
+    paths: ProjectPaths, file: Path | None, records: list[dict[str, Any]]
+) -> list[Any]:
+    from faberflow.cost import known_session_ids, roadmap_report
+    from faberflow.session import roadmap_progress
+
+    roadmaps = _load_roadmaps(paths, file)
+    with _open(paths, with_llm=False) as (rt, graphs, _saver):
+        progress = [
+            (roadmap, roadmap_progress(rt, graphs, roadmap))
+            for _path, roadmap in roadmaps
+        ]
+    known = known_session_ids(items for _roadmap, items in progress)
+    return [
+        roadmap_report(
+            roadmap.milestone_id,
+            f"Milestone {roadmap.milestone_id} · {roadmap.title}",
+            items,
+            records,
+            known,
+        )
+        for roadmap, items in progress
+    ]
+
+
+def _emit_cost(reports: list[Any], fmt: str, output: Path | None) -> None:
+    from faberflow.cost import render_rich, to_csv, to_json
+
+    if fmt == "table":
+        for report in reports:
+            for item in render_rich(report):
+                console.print(item)
+        return
+    text = to_json(reports) if fmt == "json" else to_csv(reports)
+    if output is None:
+        typer.echo(text, nl=False)
+        return
+    output.write_text(text, encoding="utf-8")
+    console.print(f"wrote {output}")
 
 
 @app.command(epilog="Details for one session: faberflow status -s <id>.")

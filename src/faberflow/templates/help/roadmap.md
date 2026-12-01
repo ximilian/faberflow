@@ -37,6 +37,10 @@ and is run independently.
    dependants never see unmerged work. A roadmap file that fails to parse is reported and skipped,
    so one typo does not hide the other milestones; when no roadmap loads, `status` fails.
 
+Spend is reported by `faberflow cost --roadmap` (or `--roadmap --file <file>`): one row per feature in
+roadmap order with its status, cost and running total from the start of the milestone, the phase and
+model split, and a rough projection of the remaining cost from the merged features.
+
 An aborted feature's session id cannot be reused as-is: run `faberflow reset -s <session>` (or
 rename its `feature_id` in the roadmap) to run that feature again from planning. If only one task
 inside the active feature needs a clean restart while keeping the approved plan, use

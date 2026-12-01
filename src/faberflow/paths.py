@@ -132,6 +132,11 @@ class ProjectPaths:
         return self.dir / "state.db"
 
     @property
+    def cost_ledger(self) -> Path:
+        """Per-call spend, kept outside `logs/` so `reset` does not erase it."""
+        return self.dir / "cost" / "ledger.jsonl"
+
+    @property
     def vendor_dir(self) -> Path:
         return self.dir / "vendor"
 

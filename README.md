@@ -24,6 +24,7 @@ faberflow run -s invoice-export -o "Export an invoice as CSV, one row per line i
 | --- | --- |
 | `init`, `bootstrap`, `install`, `uri` | Set up a project and its Workshop sandbox, reinstall Faberflow into it, or print its VS Code Remote-SSH URI / hostname (host) |
 | `run`, `run --resume`, `sessions`, `status` | Run, unblock, list and inspect sessions (sandbox) |
+| `cost` | Billed LLM cost per task, phase, agent, model or run, per session or `--all`, and per feature of a roadmap (`--roadmap`) with a rough projection; table, JSON or CSV |
 | `docs`, `gc`, `reset-worktree`, `reset` | Render docs, clean up, restart one task (`reset-worktree`), or erase one (`reset -s`) / all (`reset`) sessions (sandbox) |
 | `roadmap init\|schema\|check\|status\|run` | Plan and run a milestone of features; `status` reports on every `.faberflow/roadmap*.yaml` milestone, `--details` adds their feature tables |
 | `help`, `version` | The user guide and the version |
@@ -127,7 +128,8 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `contracts.py` | Module contracts: validates each symbol stub and builds/pre-stubs whole modules deterministically |
 | `execution.py` | Bounded subprocesses: streaming output cap, process-group cleanup, allow-listed environment |
 | `operations.py` | Durable attempt journal: completed agent runs are reused on replay, unfinished ones need an explicit retry |
-| `audit.py` | JSONL debug trail (`faberflow help logs`) and normalized LLM usage/cost aggregation (`UsageTotals`) |
+| `audit.py` | JSONL debug trail (`faberflow help logs`), normalized LLM usage/cost aggregation (`UsageTotals`) and the cost-ledger record for each billed call |
+| `cost.py` | Cost ledger reader and `faberflow cost` views: per task, phase, agent, model, run or feature, with totals that add up, the roadmap projection and table, JSON and CSV output |
 | `progress.py` | Live terminal activity display for active master nodes, parallel task threads, agent tools and running LLM usage |
 | `roadmap.py` | Milestone roadmap schema (ordered features, explicit `depends_on`), validation and per-feature status |
 | `drivers/` | Language strategies: Python (LibCST + ruff), Go (bundled `go/ast` helper + gofmt), Kotlin/Android (bundled Kotlin PSI helper + ktfmt, Gradle/JUnit; local unit tests only, no emulators; `faberflow help android`) |
@@ -258,6 +260,12 @@ state never re-routes a paused graph. A pause records its cause and the exact no
   `llm.show_usage: true` (the default), cumulative usage is shown in the live activity spinner, at
   human gates, on session completion, and in `faberflow status` and `faberflow roadmap status`; set
   `llm.show_usage: false` in `.faberflow/config.yaml` to hide it from CLI output.
+- **Cost ledger.** Each billed call is also appended to `.faberflow/cost/ledger.jsonl`, which `reset`
+  does not erase. `faberflow cost` reads it: `-s <session>` (default) or `--all`, grouped by task
+  (build, review and other phases side by side), `--by phase|agent|model|invocation`, `--cumulative`
+  for a running total, `--roadmap` for per-feature spend with a projection, and `--format json|csv`
+  for export. `status` splits its usage into tasks and planning/docs from the logs. The ledger starts
+  with the first call after this feature was introduced; earlier spend is only in the logs.
 - **Base branch safety.** Planning is read-only and the base branch is never written: after
   approval, stubs are committed on `<prefix>/<session>/setup` (task branches are
   `<prefix>/<session>/tasks/<id>`, integration is `<prefix>/<session>/integration`). The setup
