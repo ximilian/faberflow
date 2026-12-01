@@ -145,6 +145,41 @@ def test_guarded_test_stops_remaining_calls_in_the_model_turn(
     assert not (tmp_path / "main.py").exists()
 
 
+def test_cache_control_marks_the_system_and_task_messages_only(
+    tmp_path: Path, tool_config_for
+) -> None:
+    marker = {"type": "ephemeral"}
+    model = ScriptedChatModel(responses=[AIMessage(content="done")])
+    run = ToolCallingAgent(
+        model,
+        name="builder",
+        system_prompt="sys",
+        tools=tools_for(Role.BUILDER),
+        max_iterations=2,
+        cache_control=marker,
+    ).run("implement", tool_config_for(tmp_path))
+    system, task = model.seen[0][:2]
+    assert system.content == [
+        {"type": "text", "text": "sys", "cache_control": marker}
+    ]
+    assert task.content[-1]["cache_control"] == marker
+    assert run.messages[0].content == "sys"
+
+
+def test_no_cache_control_leaves_messages_plain(
+    tmp_path: Path, tool_config_for
+) -> None:
+    model = ScriptedChatModel(responses=[AIMessage(content="done")])
+    ToolCallingAgent(
+        model,
+        name="builder",
+        system_prompt="sys",
+        tools=tools_for(Role.BUILDER),
+        max_iterations=2,
+    ).run("implement", tool_config_for(tmp_path))
+    assert model.seen[0][0].content == "sys"
+
+
 def test_agent_loop_executes_tools_with_receipts(
     tmp_path: Path, tool_config_for
 ) -> None:

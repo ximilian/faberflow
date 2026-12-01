@@ -452,6 +452,23 @@ def _schema_hint(schema: type[BaseModel]) -> str:
     )
 
 
+def _mark_cacheable(
+    message: AnyMessage, cache_control: Mapping[str, str] | None
+) -> AnyMessage:
+    """A copy of `message` whose last text block carries `cache_control`."""
+    if cache_control is None:
+        return message
+    content = message.content
+    if isinstance(content, str):
+        blocks: list[Any] = [{"type": "text", "text": content}]
+    else:
+        blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+    if not blocks or not isinstance(blocks[-1], dict):
+        return message
+    blocks[-1]["cache_control"] = dict(cache_control)
+    return message.model_copy(update={"content": blocks})
+
+
 def _file_digest(config: RunnableConfig | None, filepath: Any) -> str | None:
     if not isinstance(filepath, str) or not filepath.strip():
         return None
@@ -593,8 +610,10 @@ class ToolCallingAgent:
         activity: Activity | None = None,
         budget: ExecutionBudget | None = None,
         clock: Callable[[], float] = time.monotonic,
+        cache_control: Mapping[str, str] | None = None,
     ) -> None:
         self.llm = llm
+        self.cache_control = cache_control
         self.name = name
         self.system_prompt = system_prompt
         self.tools = {t.name: t for t in tools}
@@ -649,7 +668,10 @@ class ToolCallingAgent:
         The scratchpad is re-read every turn and never windowed away: it is
         the one piece of the builder's memory that must survive a long run.
         """
-        head = list(messages[:2])
+        # Explicit breakpoints on the system prompt and task: they are the
+        # only part that never changes, so they still hit when the file views
+        # or history after them churn. Marked at send time, never stored.
+        head = [_mark_cacheable(m, self.cache_control) for m in messages[:2]]
         notes = (config or {}).get("configurable", {}).get(SCRATCHPAD_KEY)
         if notes:
             head.append(HumanMessage(Scratchpad(Path(notes)).render()))

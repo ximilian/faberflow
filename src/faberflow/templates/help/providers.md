@@ -23,7 +23,7 @@ the provider exactly as written (there are no aliases).
 | Provider | Credential (environment, first one set wins) | `temperature` / `seed` / `max_tokens` | `llm.options.<provider>` |
 | --- | --- | --- | --- |
 | `openai` | `OPENAI_API_KEY` | yes | `base_url` (any OpenAI-compatible endpoint) |
-| `openrouter` | `OPENROUTER_API_KEY` | yes | `require_parameters`, `data_collection` (`allow`/`deny`), `zdr`, `structured_method`; per-agent `reasoning_effort` |
+| `openrouter` | `OPENROUTER_API_KEY` | yes | `require_parameters`, `data_collection` (`allow`/`deny`), `zdr`, `structured_method`, `prompt_cache`, `prompt_cache_ttl`; per-agent `reasoning_effort` |
 | `copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` | no | none |
 
 ## Rules
@@ -47,6 +47,13 @@ is enabled.
 `agents: {builder: {reasoning_effort: low}}`. It is sent as `reasoning: {effort: ...}`; other
 providers reject it when the config loads. Reasoning tokens count against `max_tokens`, so a low
 effort setting helps when the output is truncated.
+
+`prompt_cache` (default `true`) enables prompt caching. Anthropic models only cache when asked, so
+Faberflow sends a top-level `cache_control` (the breakpoint follows the growing history) and marks
+the system prompt and task as explicit breakpoints, which still hit when later context changes.
+Cache reads cost about 0.1x the input price and writes 1.25x; `prompt_cache_ttl: 1h` keeps the
+cache for an hour at 2x per write (default `5m`). Hits appear as cached tokens in `faberflow cost`.
+Set `prompt_cache: false` to turn it off.
 
 ## Copilot
 

@@ -26,6 +26,10 @@ class OpenAICompatibleProvider(Provider):
     ) -> dict[str, Any] | None:
         return None
 
+    def cache_control(self) -> dict[str, str] | None:
+        """Breakpoint marker for the stable prompt head; None sends none."""
+        return None
+
     def structured_method(self) -> str | None:
         """None keeps the chat model's own structured-output default."""
         return None
@@ -51,4 +55,5 @@ class OpenAICompatibleProvider(Provider):
             llm,
             self.structured_method(),
             deadline_seconds=self.llm.call_deadline_seconds,
+            cache_control=self.cache_control(),
         )

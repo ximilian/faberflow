@@ -16,10 +16,12 @@ class LangChainEngine:
         llm: BaseChatModel,
         structured_method: str | None = None,
         deadline_seconds: float | None = None,
+        cache_control: dict[str, str] | None = None,
     ) -> None:
         self.llm = llm
         self.structured_method = structured_method
         self.deadline_seconds = deadline_seconds
+        self.cache_control = cache_control
 
     def run[T: BaseModel](
         self,
@@ -41,5 +43,6 @@ class LangChainEngine:
             deadline_seconds=self.deadline_seconds,
             activity=spec.activity,
             budget=spec.budget,
+            cache_control=self.cache_control,
         )
         return agent.run(instruction, config, output_schema)

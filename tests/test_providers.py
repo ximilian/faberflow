@@ -61,6 +61,7 @@ def test_openrouter_provider_configures_gateway(
     assert llm.extra_body == {
         "usage": {"include": True},
         "provider": {"require_parameters": True, "data_collection": "deny"},
+        "cache_control": {"type": "ephemeral"},
     }
     assert llm.seed == 2
     assert llm.max_tokens == 16384
@@ -77,7 +78,10 @@ def test_openrouter_without_options_sends_no_routing(
     with EngineRegistry(config) as registry:
         engine = registry.for_agent(AgentName.BUILDER)
     assert isinstance(engine, LangChainEngine)
-    assert engine.llm.extra_body == {"usage": {"include": True}}  # type: ignore[attr-defined]
+    assert engine.llm.extra_body == {  # type: ignore[attr-defined]
+        "usage": {"include": True},
+        "cache_control": {"type": "ephemeral"},
+    }
 
 
 def test_openrouter_passes_reasoning_effort(
@@ -96,7 +100,47 @@ def test_openrouter_passes_reasoning_effort(
     assert engine.llm.extra_body == {  # type: ignore[attr-defined]
         "usage": {"include": True},
         "reasoning": {"effort": "low"},
+        "cache_control": {"type": "ephemeral"},
     }
+
+
+def test_openrouter_prompt_cache_can_be_disabled_or_extended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+
+    def engine_for(options: dict[str, Any]) -> LangChainEngine:
+        config = LLMConfig.model_validate(
+            {
+                "default": {"provider": "openrouter", "model": "a/b"},
+                "options": {"openrouter": options},
+            }
+        )
+        with EngineRegistry(config) as registry:
+            engine = registry.for_agent(AgentName.BUILDER)
+        assert isinstance(engine, LangChainEngine)
+        return engine
+
+    off = engine_for({"prompt_cache": False})
+    assert off.llm.extra_body == {"usage": {"include": True}}  # type: ignore[attr-defined]
+    assert off.cache_control is None
+    hour = engine_for({"prompt_cache_ttl": "1h"})
+    expected = {"type": "ephemeral", "ttl": "1h"}
+    assert hour.llm.extra_body["cache_control"] == expected  # type: ignore[attr-defined]
+    assert hour.cache_control == expected
+
+
+def test_openai_provider_sends_no_cache_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    config = LLMConfig.model_validate(
+        {"default": {"provider": "openai", "model": "gpt-4.1"}}
+    )
+    with EngineRegistry(config) as registry:
+        engine = registry.for_agent(AgentName.BUILDER)
+    assert isinstance(engine, LangChainEngine)
+    assert engine.cache_control is None
 
 
 def test_reasoning_effort_is_rejected_by_other_providers() -> None:

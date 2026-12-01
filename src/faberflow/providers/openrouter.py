@@ -27,6 +27,19 @@ class OpenRouterOptions(BaseModel):
         "function_calling", "json_schema", "json_mode"
     ] = "function_calling"
 
+    # Anthropic models only cache when asked; others ignore or translate it.
+    prompt_cache: bool = True
+    # "1h" costs 2x instead of 1.25x per cache write but survives long runs.
+    prompt_cache_ttl: Literal["5m", "1h"] = "5m"
+
+    def cache_control(self) -> dict[str, str] | None:
+        if not self.prompt_cache:
+            return None
+        control = {"type": "ephemeral"}
+        if self.prompt_cache_ttl != "5m":
+            control["ttl"] = self.prompt_cache_ttl
+        return control
+
     def routing(self) -> dict[str, Any]:
         routing: dict[str, Any] = {}
         if self.require_parameters:
@@ -65,7 +78,14 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             body["provider"] = routing
         if choice is not None and choice.reasoning_effort is not None:
             body["reasoning"] = {"effort": choice.reasoning_effort}
+        # Automatic caching: the breakpoint follows the growing history.
+        cache_control = self.cache_control()
+        if cache_control is not None:
+            body["cache_control"] = cache_control
         return body
+
+    def cache_control(self) -> dict[str, str] | None:
+        return self._options().cache_control()
 
     def structured_method(self) -> str:
         return self._options().structured_method
