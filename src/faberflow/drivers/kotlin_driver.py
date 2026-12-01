@@ -57,6 +57,11 @@ _TEST_ANNOTATIONS = frozenset(
 _NOT_IMPLEMENTED_BODY = re.compile(
     r"(?:TODO\(.*\)|throw\s+NotImplementedError\(.*\))\s*;?", re.DOTALL
 )
+# A property stub initialised with TODO(): the initializer runs when the
+# enclosing file, object or instance is created, not when the property is read.
+_TODO_INITIALIZER = re.compile(
+    r"\s*=\s*TODO\((?:[^()]|\([^()]*\))*\)\s*;?\s*", re.DOTALL
+)
 _NAME_CASE = re.compile(r"^(T\d+-[a-z0-9]+(?:-[a-z0-9]+)*)(?![\w-])")
 KOTLIN_CASE_RE = re.compile(r"T\d+-[a-z0-9]+(?:-[a-z0-9]+)*")
 _LONG_DECL = 300
@@ -442,6 +447,42 @@ class KotlinDriver(LanguageDriver):
     def set_exports(self, source: str, names: list[str]) -> str:
         # Kotlin declarations are public by default: nothing to render.
         return source
+
+    def insert_stub(self, source: str, symbol: str, code: str) -> str:
+        return super().insert_stub(source, symbol, self._lazy_stub(code))
+
+    def _lazy_stub(self, code: str) -> str:
+        """Turn `val x: T = TODO()` stubs into getters that throw when read.
+
+        An eager initializer throws while the enclosing object, file class or
+        instance initialises, so one unimplemented property would take down
+        every existing user of that type (`ExceptionInInitializerError`)
+        instead of failing only the tests that read it.
+        """
+        kf = parse_kotlin(f"{code.strip()}\n", "stub.kt")
+        if kf.errors:
+            return code
+        text = kf.data
+        # Back to front, so earlier offsets stay valid while splicing.
+        for decl in sorted(kf.decls, key=lambda d: d.start, reverse=True):
+            if decl.kind != "property":
+                continue
+            header = kf.text(decl.node_start, decl.end)
+            match = _TODO_INITIALIZER.search(header)
+            if not match or match.end() != len(header):
+                continue
+            head = header[: match.start()]
+            if re.search(r"\b(?:const|lateinit)\b", head):
+                continue
+            accessors = " get() = TODO()"
+            if re.search(r"\bvar\b", head):
+                accessors += "\n    set(value) = TODO()"
+            text = (
+                text[: decl.node_start]
+                + (head + accessors).encode("utf-8")
+                + text[decl.end :]
+            )
+        return text.decode("utf-8").strip()
 
     def stub_errors(self, symbol: str, code: str) -> list[str]:
         snippet = parse_kotlin(f"{code.strip()}\n", "stub.kt")

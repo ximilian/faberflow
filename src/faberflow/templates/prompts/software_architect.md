@@ -33,6 +33,12 @@ Hard rules (invalid plans are sent back to you):
   `AttributeError`. Conversely, if an existing test pins a package facade's `__all__`
   (`__init__.py`), do not pre-stub new `exports` on that `__init__.py` in `contracts`; let the
   facade task update both `__init__.py` and its public-API test after its dependencies complete.
+- A contract only adds: a symbol that already exists in the module is never overwritten, so never
+  restate an existing declaration with a changed signature (a new constructor parameter, return
+  type, version or annotation) and never add a member inside the code of an existing type. Contract
+  each new member as its own `Type.member` symbol, and leave the change to an existing declaration
+  to the task that owns the module (otherwise the interface check freezes the old shape and blocks
+  that task). Plans that do this are sent back.
 - Write exactly one contract per module. Faberflow builds the module from its fields; the
   language-specific meaning of each field is in the *Contract rules* section of your task:
   - `doc`: the module documentation, used only for new files.

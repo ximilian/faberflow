@@ -294,3 +294,24 @@ def test_protected_build_files() -> None:
         assert is_protected(rel), rel
     assert not is_protected("app/src/main/kotlin/A.kt")
     assert not is_protected("app/src/test/kotlin/ATest.kt")
+
+
+def test_property_stubs_become_lazy_getters() -> None:
+    kt = KotlinDriver()
+    out = kt.insert_stub(
+        "object Reg {\n}\n", "Reg.M", "val M: Migration = TODO()"
+    )
+    assert "val M: Migration get() = TODO()" in out
+    assert "= TODO()\n" not in out.replace("get() = TODO()", "")
+    var = kt.insert_stub("", "v", "var v: Int = TODO()")
+    assert "get() = TODO()" in var
+    assert "set(value) = TODO()" in var
+    kept = kt.insert_stub("", "c", "const val c: Int = 1")
+    assert "const val c: Int = 1" in kept
+    cls = kt.insert_stub(
+        "",
+        "Box",
+        "class Box {\n    val size: Int = TODO()\n    fun f(): Int = TODO()\n}",
+    )
+    assert "val size: Int get() = TODO()" in cls
+    assert "fun f(): Int = TODO()" in cls

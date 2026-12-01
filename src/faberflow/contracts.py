@@ -53,6 +53,51 @@ def build_module(
     return source
 
 
+def _redefinition_errors(
+    driver: LanguageDriver, source: str, contract: ModuleContract
+) -> list[str]:
+    """Contract symbols the stubbing would silently drop.
+
+    `build_module` never overwrites a declaration that already exists, so a
+    contract that changes one is not applied; the interface check would then
+    freeze the old shape and reject the task that must change it.
+    """
+    try:
+        existing = driver.signatures(source)
+    except ASTParseError, SyntaxError:
+        return []
+    errors: list[str] = []
+    for stub in contract.symbols:
+        if not driver.has_symbol(source, stub.symbol):
+            continue
+        parent = stub.symbol.rpartition(".")[0]
+        try:
+            declared = driver.signatures(stub.code)
+        except ASTParseError, SyntaxError:
+            continue
+        for key, signature in declared.items():
+            owned = f"{parent}.{key}" if parent else key
+            name = owned if owned in existing else key
+            if name in existing and existing[name] == signature:
+                continue
+            if name in existing:
+                errors.append(
+                    f"{contract.module_path} :: {stub.symbol}: `{name}` "
+                    "already exists with a different signature; a contract "
+                    "cannot change it. Drop it from the contracts and let "
+                    "the task that owns the module change it, or contract "
+                    "only new symbols"
+                )
+            elif "." in name or parent:
+                errors.append(
+                    f"{contract.module_path} :: {stub.symbol}: `{name}` is "
+                    "a new member of a type that already exists, so it "
+                    "would not be stubbed; contract it as its own "
+                    "`Type.member` symbol"
+                )
+    return errors
+
+
 def contract_errors(
     contracts: list[ModuleContract],
     driver: LanguageDriver,
@@ -82,6 +127,15 @@ def contract_errors(
         except _BUILD_ERRORS as exc:
             errors.append(f"{label}: cannot build the module: {exc}")
             continue
+        if root is not None:
+            target = resolve_in_root(root, contract.module_path)
+            if target.is_file():
+                redefined = _redefinition_errors(
+                    driver, target.read_text(encoding="utf-8"), contract
+                )
+                if redefined:
+                    errors.extend(redefined)
+                    continue
         built[contract.module_path] = source
         errors.extend(
             f"{label}: export {name!r} is not defined in the module"

@@ -11,7 +11,9 @@
 - `code` is one `fun`, `class`, `interface`, `object`, `enum class`, `typealias` or top-level
   `val`/`var`/`const val` declaration. Every function body is exactly `TODO()` (block or `= TODO()`
   form); only members of an `interface`, or `abstract` members, may have no body. A class stub may
-  declare constructor parameters, properties and stub members.
+  declare constructor parameters, properties and stub members. A property written as
+  `val x: T = TODO()` is stubbed as `val x: T get() = TODO()`, so it fails when read instead of
+  while its object, file or instance initialises (which would break every existing user of the type).
 - A `Type.member` symbol is one `fun` (or property) inserted into the body of `Type`, which must be
   declared in the same contract or already exist in the module. Nested types use `Outer.Inner`.
 - Keep Android framework types (`Context`, `View`, `Activity`) out of logic that is meant to be unit
