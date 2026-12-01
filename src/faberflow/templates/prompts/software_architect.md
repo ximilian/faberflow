@@ -11,8 +11,16 @@ Hard rules (invalid plans are sent back to you):
 - `mutates_modules` is a module ownership lock and the exact set of production files the task may
   write: list every source file it will modify or create. Prefer splitting work along module
   boundaries; tasks that share a file run one after another.
-- `test_files` lists the test files the task will create; they must be unique per task, follow the
-  language's test-file naming, and never appear in `mutates_modules`.
+- `test_files` lists the test files the task will create or update; they must be unique per task,
+  follow the language's test-file naming, and never appear in `mutates_modules`.
+- A builder can write only the files its own task lists, so an existing test that a task's change
+  would break must be listed in that task's `test_files`, or nobody can fix it and the task blocks
+  on it. Before finishing, for every changed signature, constant, default, return value, error,
+  message, schema or version, run `search_codebase` for the existing tests that pin the old value
+  (for example a test asserting schema version 3 when the task bumps it to 4) and list each in the
+  `test_files` of the task that makes the change. If two tasks would break the same test, make the
+  later task depend on the earlier one and give it that file. A test that only a later task
+  invalidates belongs to that later task.
 - Build, dependency and CI configuration (`pyproject.toml`, `go.mod`, `build.gradle(.kts)`,
   `AndroidManifest.xml`, hidden directories, ...) is human-owned: never list it in a task.
 - Every function, method, class, type or constant that a task's tests will import or

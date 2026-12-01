@@ -21,6 +21,11 @@ Rules:
   use a single batch.
 - The builder's tests and a reviewer are held to your `expected` literals: make them concrete
   values (`"3600"`, `"SchemaVersionError"`), never a bare `"True"` or a restatement of the `then`.
+- A task's `test_files` may include existing tests that the task's change invalidates (a pinned
+  schema version, an old signature or message). The builder's changed tests must each carry a
+  planned case id, so plan one case per such existing test: use a fresh `case_id` (not the id the
+  old test carries), state the new behaviour it must assert, and prefer deriving the value from
+  the code under test over repeating a literal that the next change would break again.
 - Plan only behaviour reachable through the task's owned modules and contracted symbols. Keep the
   cases minimal: one per behaviour, no duplicates, no tests of other tasks' modules.
 - Your tools are read-only; use them only to check existing behaviour the cases depend on.

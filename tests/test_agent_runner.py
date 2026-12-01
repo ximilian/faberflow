@@ -1073,6 +1073,17 @@ def test_the_prompts_no_longer_describe_the_red_green_split() -> None:
     }
 
 
+def test_planning_prompts_assign_existing_tests_a_change_invalidates(
+    project: ProjectPaths,
+) -> None:
+    library = PromptLibrary(project)
+    architect = library.system_prompt("software_architect")
+    assert "existing test" in architect and "`search_codebase`" in architect
+    assert "`test_files` of the task that makes the change" in architect
+    planner = library.system_prompt("test_planner")
+    assert "existing tests that the task's change invalidates" in planner
+
+
 def test_task_brief_contains_contract_and_locks() -> None:
     brief = task_brief(
         add_task("t-add", "add"), [contract("add"), contract("mul")]
