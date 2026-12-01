@@ -388,6 +388,20 @@ class TaskStatus(StrEnum):
     FAILED = "failed"
 
 
+# Shown wherever a task is blocked on a file it does not own. A task cannot
+# take ownership of more files after approval, and its worktree descends from
+# the session's setup branch (cut from the base branch when the session
+# started), so only a fix on the base branch plus a fresh session reaches it.
+UNOWNED_FILE_TIP = (
+    "A task cannot change a file it does not own, so `resume` and "
+    "`reset-worktree` will block again: the task branch is built on the "
+    "session's setup branch, cut from the base branch when the session "
+    "started. To fix it: 1) commit the change on the base branch; "
+    "2) `faberflow reset --session <id>`; 3) run again, so the feature is "
+    "re-planned from the fixed base branch."
+)
+
+
 class RecoveryKind(StrEnum):
     # The test command could not run: fix the environment, not the code.
     INFRA = "infra"

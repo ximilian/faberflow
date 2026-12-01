@@ -55,6 +55,7 @@ from faberflow.scratchpad import (
     ScratchpadError,
 )
 from faberflow.state import (
+    UNOWNED_FILE_TIP,
     AgentStopCause,
     RecoveryKind,
     Roadblock,
@@ -522,8 +523,8 @@ def build_task_graph(
                     else ""
                 )
                 + "\n\nResolve the blocker and `resume`, or `retry` with "
-                "guidance. If a tracked file outside the task must change, "
-                "fix the base branch and start a fresh session."
+                "guidance. If a tracked file outside the task must change: "
+                + UNOWNED_FILE_TIP
             ),
         }
 
@@ -573,7 +574,8 @@ def build_task_graph(
         if unexpected:
             return _blocked(
                 "Changes outside the files this task owns: "
-                f"{', '.join(unexpected)}. Revert them and resume."
+                f"{', '.join(unexpected)}. Revert them and resume, unless "
+                "the task needs them changed. " + UNOWNED_FILE_TIP
             )
         try:
             for rel in state.task.test_files:

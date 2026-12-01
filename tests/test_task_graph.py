@@ -226,6 +226,7 @@ def test_committed_out_of_scope_fix_blocks_on_resume(
         "outside the files this task owns: tests/conftest.py"
         in paused.blocker_reason
     )
+    assert "faberflow reset --session" in paused.blocker_reason
     assert not fake_suite.review_briefs
 
 
