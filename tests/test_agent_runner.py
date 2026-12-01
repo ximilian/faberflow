@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import socket
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models import BaseChatModel
@@ -29,6 +32,7 @@ from faberflow.agents.runner import (
     STALLED_NOTE,
     LLMDeadlineError,
     _drop_dangling_tool_calls,
+    abort_model_http,
     invoke_with_deadline,
 )
 from faberflow.agents.suite import task_brief
@@ -1366,6 +1370,40 @@ def test_hanging_model_call_hits_the_deadline() -> None:
     with pytest.raises(LLMDeadlineError):
         invoke_with_deadline(RunnableLambda(hang), [], {}, 0.05)
     release.set()
+
+
+def test_deadline_aborts_blocked_http_call() -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+    accepted: list[socket.socket] = []
+
+    def accept() -> None:
+        conn, _ = listener.accept()
+        accepted.append(conn)
+
+    threading.Thread(target=accept, daemon=True).start()
+    port = listener.getsockname()[1]
+    http = httpx.Client(timeout=None)
+    model = SimpleNamespace(root_client=SimpleNamespace(_client=http))
+
+    def blocked(_messages: Any) -> Any:
+        return http.get(f"http://127.0.0.1:{port}/")
+
+    with pytest.raises(LLMDeadlineError):
+        invoke_with_deadline(
+            RunnableLambda(blocked),
+            [],
+            {},
+            0.2,
+            on_deadline=lambda: abort_model_http(model),
+        )
+    workers = [t for t in threading.enumerate() if t.name == "llm-call"]
+    for worker in workers:
+        worker.join(5)
+        assert not worker.is_alive()
+    for conn in accepted:
+        conn.close()
+    listener.close()
+    http.close()
 
 
 def test_deadline_passes_results_and_errors_through() -> None:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import json
 import re
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -121,16 +123,41 @@ class LLMDeadlineError(TimeoutError):
     """A model call outlived its wall-clock deadline and was abandoned."""
 
 
+def abort_model_http(llm: Any) -> None:
+    """Cut the HTTP connections of a chat model so a blocked call returns.
+
+    Shuts the sockets down (which wakes a read blocked in another thread) and
+    closes the client so retries fail fast. The pool reaches into httpx and
+    httpcore internals; any missing attribute just leaves that step undone.
+    """
+    for name in ("root_client", "root_async_client"):
+        client = getattr(getattr(llm, name, None), "_client", None)
+        if client is None:
+            continue
+        pool = getattr(getattr(client, "_transport", None), "_pool", None)
+        for conn in list(getattr(pool, "connections", None) or []):
+            inner = getattr(conn, "_connection", None)
+            stream = getattr(inner, "_network_stream", None)
+            sock = getattr(stream, "_sock", None)
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(Exception):
+            client.close()
+
+
 def invoke_with_deadline(
     runnable: Runnable[Any, Any],
     messages: list[AnyMessage],
     config: RunnableConfig,
     deadline_seconds: float | None,
+    on_deadline: Callable[[], None] | None = None,
 ) -> Any:
     """Invoke `runnable`, giving up after `deadline_seconds` of wall clock.
 
-    The call runs on a daemon thread that is abandoned on timeout: a blocked
-    HTTP read cannot be cancelled, and the thread must not delay shutdown.
+    On timeout `on_deadline` runs first to abort the in-flight HTTP call. The
+    call still runs on a daemon thread, so a wedged call cannot delay exit,
+    and the worker threads the LangChain pool starts are then unblocked too.
     """
     if deadline_seconds is None:
         return runnable.invoke(messages, config=config)
@@ -149,6 +176,8 @@ def invoke_with_deadline(
     thread.start()
     thread.join(deadline_seconds)
     if thread.is_alive():
+        if on_deadline is not None:
+            on_deadline()
         raise LLMDeadlineError(
             f"model call exceeded its {deadline_seconds:g}s deadline"
         )
@@ -597,7 +626,11 @@ class ToolCallingAgent:
             else self.deadline_seconds
         )
         return invoke_with_deadline(
-            runnable, messages, _llm_config(config), deadline
+            runnable,
+            messages,
+            _llm_config(config),
+            deadline,
+            on_deadline=lambda: abort_model_http(self.llm),
         )
 
     def _execute(self, call: ToolCall, config: RunnableConfig) -> ToolMessage:
