@@ -179,7 +179,7 @@ _COST_COLUMNS = [
     Column("calls", "Calls", "int"),
     Column("input_tokens", "In / out", "pair"),
     Column("output_tokens", "Out", "tokens", shown=False),
-    Column("cached_tokens", "Cached", "tokens", shown=False),
+    Column("cached_tokens", "Cached", "tokens"),
     Column("failed", "Failed", "int"),
     Column("upstream_cost_usd", "Upstream", "usd", shown=False),
     Column("reasoning_tokens", "Reasoning", "tokens", shown=False),
