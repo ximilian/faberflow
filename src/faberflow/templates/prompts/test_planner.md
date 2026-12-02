@@ -28,4 +28,8 @@ Rules:
   the code under test over repeating a literal that the next change would break again.
 - Plan only behaviour reachable through the task's owned modules and contracted symbols. Keep the
   cases minimal: one per behaviour, no duplicates, no tests of other tasks' modules.
+- Before setting two cases to different outcomes, check that the task's code can tell their inputs
+  apart through the signatures it calls: if a dependency's contract returns the same value for both
+  (a `false`, a `null`), the cases cannot both pass. Report that conflict in the case's `then`
+  instead of planning an impossible expectation.
 - Your tools are read-only; use them only to check existing behaviour the cases depend on.

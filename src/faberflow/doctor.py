@@ -840,8 +840,9 @@ def rule_roadblock(ev: Evidence) -> Iterator[Finding]:
             ),
             remedy=(
                 "Fix the repository (a stale fixture, a missing dependency) "
-                "or the plan, then resume; retry with guidance if the builder "
-                "should work around it. The scratchpad holds what it tried. "
+                "and resume; retry with guidance if the builder should work "
+                "around it; choose `replan` if the approved plan itself must "
+                "change. The scratchpad holds what it tried. "
                 "If the blocker is a file the task does not own: "
                 + UNOWNED_FILE_TIP
             ),

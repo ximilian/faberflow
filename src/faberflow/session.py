@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import json
 import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import StateSnapshot
 
 from faberflow import git, operations
+from faberflow.audit import AuditLog
 from faberflow.graph import (
     GATE_BLOCKED_TASKS,
     HUMAN_BLOCKER_GATE,
@@ -43,6 +45,7 @@ from faberflow.state import (
     MasterPhase,
     MasterState,
     RecoveryKind,
+    ReplanRequest,
     TaskRecovery,
     TaskStatus,
 )
@@ -78,7 +81,20 @@ class BlockedTask:
             RecoveryKind.PROVIDER_REJECTED,
         ):
             return ["retry", "abort"]
+        if self.recovery in REPLANNABLE:
+            return ["resume", "retry", "replan", "abort"]
         return ["resume", "retry", "abort"]
+
+
+# Blockers the plan may have caused, so revising it can remove them: the
+# builder's own roadblock reports, and checks that exhausted the retries
+# (an out-of-scope file, a test the task cannot make pass), which carry no
+# recovery kind.
+REPLANNABLE = (
+    RecoveryKind.PLAN_ROADBLOCK,
+    RecoveryKind.ENVIRONMENT_ROADBLOCK,
+    None,
+)
 
 
 def scratchpad_text(graphs: Graphs, blocked: BlockedTask) -> str:
@@ -190,6 +206,66 @@ def apply_gate_decision(
     graphs: Graphs, session_id: str, field: str, decision: HumanDecision
 ) -> None:
     graphs.master.update_state(master_config(session_id), {field: decision})
+
+
+def _last_roadblock(rt: Runtime, session_id: str, task_id: str) -> str:
+    """The builder's most recent roadblock report for a task, if any.
+
+    Read from the audit log: a resume clears the scratchpad's report, but a
+    later re-plan still needs to know why the plan could not be built.
+    """
+    path = AuditLog(rt.paths.session_logs(session_id)).task_path(task_id)
+    if not path.is_file():
+        return ""
+    found = ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("event") == "roadblock" and event.get("details"):
+            found = str(event["details"])
+            if event.get("attempts"):
+                found += f"\nTried: {event['attempts']}"
+    return found
+
+
+def request_replan(
+    graphs: Graphs, blocked: BlockedTask, feedback: str = ""
+) -> None:
+    """Ask the master to revise the plan; it acts on its next continue.
+
+    Only the blocked-tasks gate can re-plan: there every agent has stopped,
+    so archiving the worktrees cannot race a running builder.
+    """
+    session_id = blocked.thread_id.split(":task:", 1)[0]
+    snapshot = master_snapshot(graphs, session_id)
+    if tuple(snapshot.next) != (GATE_BLOCKED_TASKS,):
+        where = snapshot.next[0] if snapshot.next else "finished"
+        raise SessionError(
+            f"session {session_id!r} is at {where!r}; the plan can only be "
+            "revised while TDD execution is blocked"
+        )
+    reason = blocked.reason
+    parsed = parse_task_thread_id(blocked.thread_id)
+    if parsed is not None:
+        # The gate's reason may be a later symptom (a scope check after a
+        # human edit); the builder's own report says why the plan fails.
+        noted = _last_roadblock(graphs.runtime, *parsed)
+        if noted and noted not in reason:
+            reason = (
+                f"{reason}\n\nThe builder's last roadblock report:\n{noted}"
+            )
+    graphs.master.update_state(
+        master_config(session_id),
+        {
+            "replan_request": ReplanRequest(
+                task_id=blocked.task_id,
+                reason=reason,
+                feedback=feedback,
+            )
+        },
+    )
 
 
 def continue_master(graphs: Graphs, session_id: str) -> StateSnapshot:

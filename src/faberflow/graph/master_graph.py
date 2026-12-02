@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import sys
@@ -31,7 +32,10 @@ from faberflow.graph.task_graph import HUMAN_BLOCKER_GATE
 from faberflow.harness import GuardedResult, failed_test_ids, run_guarded
 from faberflow.merge import structural_merge
 from faberflow.paths import (
+    INTEGRATION_WORKTREE,
+    SETUP_WORKTREE,
     integration_branch,
+    repair_branch,
     setup_branch,
     task_branch,
     task_thread_id,
@@ -42,7 +46,16 @@ from faberflow.policy import (
     plan_errors,
 )
 from faberflow.provider_errors import ProviderRequestError
+from faberflow.replan import (
+    archive_worktree,
+    kept_tasks,
+    prior_attempt_text,
+    replan_feedback,
+    reuse_test_plans,
+    superseded_branch,
+)
 from faberflow.scheduler import select_wave, stranded_tasks
+from faberflow.scratchpad import DECISIONS, Scratchpad, ScratchpadError
 from faberflow.state import (
     ArchitecturePlan,
     HumanDecision,
@@ -517,6 +530,7 @@ def build_master_graph(
                 "plan_diagnostics": "",
                 "test_plans": [],
                 "test_plan_attempts": 0,
+                "replan_kept": {},
                 "route": "test_planner",
             }
         read = [
@@ -598,13 +612,32 @@ def build_master_graph(
         plans: list[TestPlan] = []
         if "test_plans" in done:
             plans = TestPlanSet.model_validate(done["test_plans"]).plans
+            if state.superseded_plan is not None:
+                plans = reuse_test_plans(
+                    state.superseded_plan,
+                    state.superseded_test_plans,
+                    plan,
+                    plans,
+                )
             errors = case_plan_errors(plan, plans)
         else:
             errors = list(done["errors"])
         if not errors:
+            kept = (
+                kept_tasks(
+                    state.superseded_plan,
+                    state.superseded_test_plans,
+                    plan,
+                    plans,
+                    state.carry_commits,
+                )
+                if state.superseded_plan is not None
+                else {}
+            )
             return {
                 **progress,
                 "test_plans": plans,
+                "replan_kept": kept,
                 "test_plan_attempts": 0,
                 "plan_diagnostics": "",
                 "task_approval": None,
@@ -886,6 +919,12 @@ def build_master_graph(
                             state.tasks[dep].accepted_commit
                             for dep in t.depends_on
                         ],
+                        carry_commit=state.replan_kept.get(t.task_id, ""),
+                        prior_attempt=(
+                            ""
+                            if t.task_id in state.replan_kept
+                            else state.prior_attempts.get(t.task_id, "")
+                        ),
                     ),
                 )
                 for t in wave
@@ -952,6 +991,17 @@ def build_master_graph(
                     worktree_path=str(worktree),
                     branch=branch,
                     dependency_commits=dispatch.dependency_commits,
+                    carry_commit=dispatch.carry_commit,
+                    feedback=(
+                        prior_attempt_text(
+                            root,
+                            dispatch.prior_attempt,
+                            dispatch.task,
+                            limits.working_set_tokens * CHARS_PER_TOKEN,
+                        )
+                        if dispatch.prior_attempt
+                        else ""
+                    ),
                 )
             # A fresh context isolates the child thread from the parent's
             # checkpoint namespace.
@@ -989,6 +1039,150 @@ def build_master_graph(
             in (TaskStatus.BLOCKED, TaskStatus.RUNNING, TaskStatus.FAILED)
         }
         return {"tasks": refreshed}
+
+    def after_blocked_gate(state: MasterState) -> list[Send] | str:
+        if state.replan_request is not None:
+            return "prepare_replan"
+        return dispatch_or_route(state)
+
+    def prepare_replan(state: MasterState) -> dict[str, Any]:
+        """Archive the superseded plan's work and send the architect back.
+
+        Every worktree of the session is archived on a numbered `superseded`
+        branch (uncommitted work included) and every task thread is dropped,
+        so the revised plan starts from clean worktrees. Nothing is lost:
+        finished tasks the revised plan keeps are replayed from their
+        accepted commits, and rebuilt tasks see their previous attempt.
+        Each step is idempotent, so a replay after a crash converges.
+        """
+        request = state.replan_request
+        assert request is not None and state.plan is not None
+        replan = state.replans + 1
+        current = current_task_records(state)
+        carry = {
+            task_id: record.accepted_commit
+            for task_id, record in current.items()
+            if record.status is TaskStatus.COMPLETED and record.accepted_commit
+        }
+        log = rt.audit(state.session_id)
+        prior: dict[str, str] = {}
+        for task in state.plan.tasks:
+            task_id = task.task_id
+            head = archive_worktree(
+                rt.worktrees,
+                root,
+                rt.paths.task_worktree(state.session_id, task_id),
+                task_branch(state.session_id, task_id, prefix),
+                superseded_branch(state.session_id, task_id, replan, prefix),
+                f"wip({task_id}): superseded by re-plan {replan}",
+            )
+            if head:
+                prior[task_id] = head
+            rt.worktrees.remove(
+                rt.paths.repair_worktree(state.session_id, task_id),
+                delete_branch=repair_branch(state.session_id, task_id, prefix),
+            )
+            if checkpointer is not None:
+                checkpointer.delete_thread(
+                    task_thread_id(state.session_id, task_id)
+                )
+            rt.halts.clear(state.session_id, task_id)
+            notes = Scratchpad(
+                rt.paths.task_scratchpad(state.session_id, task_id)
+            )
+            notes.clear_roadblock()
+            if notes.path.is_file():
+                with contextlib.suppress(ScratchpadError):
+                    notes.update(
+                        DECISIONS,
+                        f"- Plan revised (re-plan {replan}): notes above "
+                        "describe the superseded plan.",
+                        append=True,
+                    )
+        for name, path, branch in (
+            (
+                SETUP_WORKTREE,
+                rt.paths.setup_worktree(state.session_id),
+                setup_branch(state.session_id, prefix),
+            ),
+            (
+                INTEGRATION_WORKTREE,
+                rt.paths.integration_worktree(state.session_id),
+                integration_branch(state.session_id, prefix),
+            ),
+        ):
+            archive_worktree(
+                rt.worktrees,
+                root,
+                path,
+                branch,
+                superseded_branch(state.session_id, name, replan, prefix),
+                f"wip: superseded by re-plan {replan}",
+            )
+        log.master(
+            "replan",
+            replan=replan,
+            task_id=request.task_id,
+            reason=request.reason,
+            feedback=request.feedback,
+            finished=sorted(carry),
+            archived=prior,
+        )
+        superseded = {
+            task_id: record.model_copy(
+                update={
+                    "status": TaskStatus.PENDING,
+                    "accepted_commit": "",
+                    "error": "",
+                    "recovery": None,
+                    "summary": f"superseded by re-plan {replan}",
+                    "updated_at": utcnow(),
+                }
+            )
+            for task_id, record in current.items()
+        }
+        return {
+            "replan_request": None,
+            "replans": replan,
+            # A fix the human committed on the base branch is planned on.
+            "planning_base": git.resolve_commit(
+                root, rt.config.git.base_branch
+            ),
+            "context": resolve_context(rt),
+            "superseded_plan": state.plan,
+            "superseded_test_plans": state.test_plans,
+            "carry_commits": carry,
+            "prior_attempts": prior,
+            "replan_kept": {},
+            "tasks": superseded,
+            "plan_feedback": replan_feedback(
+                request, state.plan, sorted(carry)
+            ),
+            "plan_attempts": 0,
+            "plan_exhausted_retries": 0,
+            "plan_diagnostics": "",
+            "plan_inspected": [],
+            "rejected_test_plans": [],
+            "test_plan_attempts": 0,
+            "setup_attempts": 0,
+            "base_commit": "",
+            "setup_commit": "",
+            "integration_branch": "",
+            "integration_path": "",
+            "merge_queue": [],
+            "merged": [],
+            "current_merge": "",
+            "merge_conflict": None,
+            "conflict_decision": None,
+            "verification_decision": None,
+            "integration_decision": None,
+            "recovery": None,
+            "reconcile_retries": 0,
+            "verified_commit": "",
+            "task_approval": None,
+            "phase": MasterPhase.PLANNING,
+            "route": "software_architect",
+        }
 
     # ------------------------------------------------------ reconciliation
 
@@ -1519,6 +1713,10 @@ def build_master_graph(
             gate_blocked_tasks,
             Activity("⏸️", "Checking blocked tasks"),
         ),
+        "prepare_replan": (
+            prepare_replan,
+            Activity("🗺️", "Archiving work for a plan revision"),
+        ),
         "prepare_reconciliation": (
             prepare_reconciliation,
             Activity("📦", "Preparing integration worktree"),
@@ -1608,7 +1806,12 @@ def build_master_graph(
         "task_barrier", dispatch_or_route, dispatch_targets
     )
     graph.add_conditional_edges(
-        GATE_BLOCKED_TASKS, dispatch_or_route, dispatch_targets
+        GATE_BLOCKED_TASKS,
+        after_blocked_gate,
+        [*dispatch_targets, "prepare_replan"],
+    )
+    graph.add_conditional_edges(
+        "prepare_replan", by_route, ["software_architect"]
     )
     graph.add_conditional_edges(
         "prepare_reconciliation",

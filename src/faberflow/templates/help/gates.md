@@ -53,10 +53,10 @@ lists them and shows the builder's scratchpad (progress, decisions, roadblocks) 
 | Blocker | What to do |
 | --- | --- |
 | Sent back to the builder N times and still failing | The reason names the last failed check (syntax, interface, case coverage, failing tests, or a review rejection) with its output. Inspect the worktree and the scratchpad. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified, with fresh budgets), or `abort` |
-| The builder reported an `environment` roadblock | For a missing dependency or broken toolchain, repair the environment and `resume`, or `retry` with guidance. If a tracked file outside the task needs a fix (for example a shared `conftest`, or an old test that pins a value the task changes), `resume` and `reset-worktree` cannot work: the task branch descends from the session's setup branch, cut from the base branch at session start. Commit the fix on the base branch, run `faberflow reset -s <session>`, then run again so the feature is re-planned from it. |
-| The builder reported a `plan` roadblock | The approved plan or a contract cannot be built as written (for example an expected value that contradicts its criterion). Decide: `retry` with guidance that settles it, fix the worktree and `resume`, or `abort` and restart the feature with a corrected plan. Other independent tasks keep running |
+| The builder reported an `environment` roadblock | For a missing dependency or broken toolchain, repair the environment and `resume`, or `retry` with guidance. If a tracked file outside the task needs a fix (for example a shared `conftest`, or an old test that pins a value the task changes), `resume` and `reset-worktree` cannot work, because the task cannot write it. Either `replan` so a task owns that file, or commit the fix on the base branch and then `replan`: a re-plan plans on the base branch's current commit (see *Re-planning* below). |
+| The builder reported a `plan` roadblock | The approved plan or a contract cannot be built as written (for example an expected value that contradicts its criterion, or an interface that cannot tell apart two outcomes a criterion needs). `retry` with guidance if the builder can settle it inside its own files; otherwise choose `replan` so the architect fixes the plan (see *Re-planning* below). Other independent tasks keep running |
 | Tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`, Kotlin `@Tag("T1-…")`), or a tag names a case the plan does not have. The builder is told each time; if it keeps failing, `retry` with guidance, or tag the tests yourself and `resume` |
-| Files outside the task changed | Something wrote a file the task does not own (the reason names it). If it was a stray write, revert it and `resume`. If the task genuinely needs that file changed, reverting just blocks it again: commit the fix on the base branch, run `faberflow reset -s <session>` and run again |
+| Files outside the task changed | Something wrote a file the task does not own (the reason names it). If it was a stray write, revert it and `resume`. If the task genuinely needs that file changed, reverting just blocks it again: choose `replan` so the revised plan gives the file to a task |
 | Task review could not conclude (allowance spent, no verdict, run failed) | `resume` accepts the commit shown in the evidence. If the task worktree or its HEAD changed, it goes through verification and review again. `retry` sends it back to the builder with your guidance. |
 | Model output hit token limit (`output_truncated`) | The model exhausted `max_tokens` (often in reasoning tokens) before calling a tool or completing. Raise `llm.default.max_tokens` (or the agent's `max_tokens`) or `retry` with narrower guidance |
 | Test command could not start (or the Python toolchain/pytest is missing), or tests changed the repository | Fix the environment, `language.test_command` or the stray changes; `resume` re-runs only that verification. A start failure stops the whole run with exit code 1 and no new tasks start; tasks that were still going stop before their next agent call (`halted`). After the fix, `faberflow run --resume` and pick *Resume all* |
@@ -84,6 +84,32 @@ losing the session's approved plan or other tasks, run `faberflow reset-worktree
 and then `faberflow run`. This clears the task's scratchpad and pending roadblock but keeps its audit
 log. Use `retry` instead to keep the builder's notes. (By contrast, `faberflow reset -s <session>` erases the whole session and
 restarts from `business_analyst`.) An aborted task aborts the session.
+
+### Re-planning
+
+A task can be blocked by the plan itself: a contract it cannot change, a criterion its dependencies
+cannot support, a file no task owns. `resume` and `retry` keep that plan, so they block again.
+For these blockers (`plan` and `environment` roadblocks, and checks that used up their retries),
+`faberflow run --resume` also offers `replan`:
+
+1. You can add guidance for the architect. The blocker's reason is always passed on.
+2. Every worktree of the session (tasks, setup, integration) is archived on
+   `<prefix>/<session>/superseded/r<N>/<name>`, uncommitted work included, and the task threads
+   are dropped. The base branch is never written. New commits on it are picked up, so a fix you
+   committed there is planned on.
+3. The architect revises the approved plan, and the test planner plans the tasks again. Test plans
+   of tasks whose specification is unchanged are kept as they were.
+4. The plan gate shows a *Re-plan* column for each task:
+   - **keep**: the task had finished, and its files, criteria, signatures, mocks, contracts,
+     test plan and dependencies are unchanged. Its dependencies are kept too. Its accepted files
+     are replayed onto the revised tree and re-verified (scope, interface, case coverage, tests,
+     stub control) without an agent or a new review. If verification fails, the builder fixes it.
+   - **rebuild**: the builder starts on the revised contracts and is shown its previous attempt's
+     files as a starting point.
+   - **new**: the task did not exist in the superseded plan.
+
+Approving starts execution as usual. Rejecting sends the plan back with your feedback, and the
+superseded work stays available.
 
 ## 3. Merge-conflict gate
 

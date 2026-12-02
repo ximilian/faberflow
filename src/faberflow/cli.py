@@ -341,16 +341,30 @@ def _render_plan(state: MasterState, usage: str = "") -> None:
         )
     )
     table = Table(title="Technical tasks")
-    for column in ("Task", "Title", "Depends on", "Mutates (lock)", "Tests"):
+    columns = ["Task", "Title", "Depends on", "Mutates (lock)", "Tests"]
+    revising = state.superseded_plan is not None
+    if revising:
+        columns.append("Re-plan")
+    for column in columns:
         table.add_column(column)
     for task in state.plan.tasks:
-        table.add_row(
+        row = [
             task.task_id,
             task.title,
             ", ".join(task.depends_on) or "-",
             "\n".join(task.mutates_modules),
             "\n".join(task.test_files),
-        )
+        ]
+        if revising:
+            kept = state.replan_kept.get(task.task_id)
+            row.append(
+                f"keep (replay {kept[:12]})"
+                if kept
+                else "rebuild (sees previous attempt)"
+                if task.task_id in state.prior_attempts
+                else "new"
+            )
+        table.add_row(*row)
     console.print(table)
     if state.plan.contracts:
         contracts = Table(title="Interface contracts (stubbed after approval)")
@@ -833,6 +847,21 @@ def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
     if action is None:
         return
     feedback = ""
+    if action == "replan":
+        from faberflow.session import request_replan
+
+        feedback = _ask_feedback(
+            "Guidance for the architect (optional; the blocker is passed on):"
+        )
+        if feedback is None:
+            return
+        request_replan(graphs, choice, feedback)
+        console.print(
+            f"Revising the plan from {choice.task_id}. Every worktree is "
+            "archived on a `superseded` branch; you approve the revised plan "
+            "before anything is rebuilt."
+        )
+        return
     if action == "retry":
         feedback = _ask_feedback("Guidance for the agent (optional):")
         if feedback is None:

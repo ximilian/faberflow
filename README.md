@@ -136,6 +136,7 @@ state never re-routes a paused graph. A pause records its cause and the exact no
 | `harness.py` | Test execution, failure classification, the builder's test report, guarded runs that detect repository changes |
 | `traceback_filter.py` | Language-aware traceback extraction capped at 1,500 tokens |
 | `merge.py` | Conservative three-way structural merge on top-level declarations |
+| `replan.py` | Re-planning after execution started: spec fingerprints, kept tasks, test-plan reuse, archiving |
 | `scheduler.py` | Module-lock overlap validation and wave selection (fan-out ≤ 3) |
 | `graph/` | Master graph, TDD subgraph, stub-control and review evidence, node audit logging |
 | `session.py` | Resume, status, gc and reset operations |

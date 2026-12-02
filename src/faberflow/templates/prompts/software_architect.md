@@ -55,6 +55,13 @@ Hard rules (invalid plans are sent back to you):
   compiling, Kotlin by parsing and by the "body is only `TODO()`" rule (stubs are compiled when
   the builder first runs the tests).
 - Provide explicit `signatures` and `mock_behaviors` per task so tests can be written against stubs.
+- Every outcome a task must tell apart has to be observable through the contracts it consumes.
+  When a criterion distinguishes states that a dependency stores (for example "already deleted"
+  versus "not found", "expired" versus "missing", "duplicate" versus "new"), the port or
+  repository contract the task calls must return or expose that difference (a result enum, a
+  lookup that includes the state, a status field). A boolean or nullable return that collapses
+  those states makes the criterion impossible to build, because no task may change a contract it
+  does not own. Check each criterion against the signatures it depends on before finishing.
 - `depends_on` lists earlier tasks (by `task_id`, listed before the dependant) whose merged code a
   task needs on disk to run (for example, a foundation/core task that creates shared modules/types
   or a facade/`__init__.py` task that re-exports submodules created by other tasks): the task starts

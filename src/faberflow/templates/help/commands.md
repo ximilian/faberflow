@@ -18,7 +18,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `uri` (host) | `-H, --host, --ssh` | off | Print the VS Code Remote-SSH folder URI (`vscode-remote://ssh-remote+<hostname>/project`) of the running sandbox, or with `--ssh` / `--host` / `-H` only the sandbox SSH hostname (`<workshop>.<project>.wp`) |
 | `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
 | | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
-| | `--resume` | off | List blocked task threads and resume / retry / abort one; with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |
+| | `--resume` | off | List blocked task threads and resume / retry / replan / abort one (`replan` revises the plan and keeps unchanged finished tasks; see `faberflow help gates`); with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |
 | `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table. The Usage line shows the session total, then tasks and planning/docs (logs-based; see `cost` for the ledger) |
 | `sessions` (sandbox) | none | | List all sessions in `state.db` (`*` marks the current session), their phase, active node, task counts and objective |
 | `cost` (any) | `-s, --session <id>` | last session | Billed LLM cost of one session from the ledger: one row per task (build, review, other phases), plus calls, tokens, cached reads and failed operations; rows add up to the total. Without a task it lists "(not in a task)" for planning and docs |

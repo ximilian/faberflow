@@ -380,6 +380,14 @@ class HumanDecision(_Model):
     feedback: str = ""
 
 
+class ReplanRequest(_Model):
+    """A human asked to revise the approved plan from a blocked task."""
+
+    task_id: str
+    reason: str = ""
+    feedback: str = ""
+
+
 class TaskStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
@@ -394,11 +402,14 @@ class TaskStatus(StrEnum):
 # started), so only a fix on the base branch plus a fresh session reaches it.
 UNOWNED_FILE_TIP = (
     "A task cannot change a file it does not own, so `resume` and "
-    "`reset-worktree` will block again: the task branch is built on the "
-    "session's setup branch, cut from the base branch when the session "
-    "started. To fix it: 1) commit the change on the base branch; "
-    "2) `faberflow reset --session <id>`; 3) run again, so the feature is "
-    "re-planned from the fixed base branch."
+    "`reset-worktree` will block again. If the plan itself must change (an "
+    "interface, the file ownership or a criterion), choose `replan` in "
+    "`faberflow run --resume`: the architect revises the plan with this "
+    "reason, unchanged finished tasks are replayed without an LLM, and the "
+    "rest is rebuilt from their previous attempts. If the base branch must "
+    "change instead (a broken shared file the plan cannot own): 1) commit "
+    "the change on the base branch; 2) `faberflow reset --session <id>`; "
+    "3) run again."
 )
 
 
@@ -485,6 +496,8 @@ class TDDTaskState(_Model):
     worktree_path: str
     branch: str
     dependency_commits: list[str] = Field(default_factory=list)
+    # Accepted commit replayed instead of building (see TaskDispatch).
+    carry_commit: str = ""
     # Worktree HEAD once dependencies are merged: the interface to preserve.
     start_commit: str = ""
     # The approved test plan the task's tests are checked against.
@@ -526,6 +539,10 @@ class TaskDispatch(_Model):
     base_commit: str
     # Accepted dependency revisions to merge into the fresh worktree.
     dependency_commits: list[str] = Field(default_factory=list)
+    # Accepted commit of an unchanged task carried over by a re-plan.
+    carry_commit: str = ""
+    # Archived head of this task's attempt under a superseded plan.
+    prior_attempt: str = ""
 
 
 class MasterPhase(StrEnum):
@@ -593,6 +610,19 @@ class MasterState(_Model):
     verified_commit: str = ""
     approved_commit: str = ""
     docs_summary: str = ""
+    # Re-planning after execution started. A request is set by a human at the
+    # blocked-tasks gate; the plan it supersedes is kept so finished tasks
+    # whose specification did not change can be replayed instead of rebuilt.
+    replan_request: ReplanRequest | None = None
+    replans: int = 0
+    superseded_plan: ArchitecturePlan | None = None
+    superseded_test_plans: list[TestPlan] = Field(default_factory=list)
+    # Accepted commits of the superseded plan's finished tasks.
+    carry_commits: dict[str, str] = Field(default_factory=dict)
+    # Archived head (including uncommitted work) of every superseded task.
+    prior_attempts: dict[str, str] = Field(default_factory=dict)
+    # task_id -> accepted commit replayed for the plan awaiting approval.
+    replan_kept: dict[str, str] = Field(default_factory=dict)
     # Checkpointed counter that makes agent operation ids replay-stable.
     agent_runs: int = 0
     error: str = ""
@@ -614,6 +644,7 @@ STATE_TYPES: tuple[type[BaseModel], ...] = (
     Roadblock,
     HumanDecision,
     TaskRecord,
+    ReplanRequest,
     MergeConflict,
     SuiteBaseline,
     TaskRecovery,

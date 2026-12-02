@@ -789,6 +789,45 @@ def test_run_command_end_to_end(
     assert result.exit_code == 1 and "does not exist" in result.output
 
 
+def test_run_resume_replan_revises_the_plan_and_keeps_finished_work(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
+    monkeypatch.setattr(
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
+    fake_suite.roadblocks["t-mul"] = ("plan", "the port hides a state")
+    asked = _scripted_questionary(
+        monkeypatch,
+        {
+            "Approve the task plan?": "approve",
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-mul": "replan",
+            "Approve integration?": "approve",
+        },
+        text="expose the state",
+    )
+    result = runner.invoke(app, ["run", "-s", "cli-replan", "-o", "Add"])
+    assert result.exit_code == 0, result.output
+
+    result = runner.invoke(app, ["run", "--resume"])
+    assert result.exit_code == 0, result.output
+    assert "Revising the plan from t-mul" in result.output
+    # The revised plan is approved again before anything is rebuilt.
+    assert asked == [
+        "Approve the task plan?",
+        "Select a blocked task:",
+        "Action for t-mul (build=0 review=0):",
+        "Approve the task plan?",
+        "Approve integration?",
+    ]
+    assert "Re-plan" in result.output and "keep (replay" in result.output
+    assert "Session cli-replan finished" in result.output
+    architect = [f for c, f in fake_suite.calls if c == "software_architect"]
+    assert "expose the state" in architect[-1]
+
+
 def test_cancelling_retry_guidance_does_not_resume_task(
     project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1032,18 +1071,24 @@ def test_planning_failure_gate_offers_retry(
     ("interrupt", "recovery", "actions"),
     [
         (False, None, ["retry", "abort"]),
-        (True, None, ["resume", "retry", "abort"]),
+        # Checks that used up their retries may stem from the plan.
+        (True, None, ["resume", "retry", "replan", "abort"]),
         (True, RecoveryKind.INFRA, ["resume", "abort"]),
         (True, RecoveryKind.TEST_MUTATION, ["resume", "retry", "abort"]),
         (True, RecoveryKind.UNCERTAIN_OPERATION, ["retry", "abort"]),
         (True, RecoveryKind.PROVIDER_REJECTED, ["retry", "abort"]),
-        # A roadblock or an inconclusive review is a human's call either way.
+        # A roadblock or an inconclusive review is a human's call either way;
+        # a roadblock may also need the plan revised.
         (
             True,
             RecoveryKind.ENVIRONMENT_ROADBLOCK,
-            ["resume", "retry", "abort"],
+            ["resume", "retry", "replan", "abort"],
         ),
-        (True, RecoveryKind.PLAN_ROADBLOCK, ["resume", "retry", "abort"]),
+        (
+            True,
+            RecoveryKind.PLAN_ROADBLOCK,
+            ["resume", "retry", "replan", "abort"],
+        ),
         (True, RecoveryKind.REVIEW_EXHAUSTED, ["resume", "retry", "abort"]),
     ],
 )

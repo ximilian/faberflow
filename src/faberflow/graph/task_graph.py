@@ -232,13 +232,16 @@ def build_task_graph(
             state.task.task_id,
         )
 
+    def after_dependencies(state: TDDTaskState) -> str:
+        return "carry_over" if state.carry_commit else "tdd_build"
+
     def prepare_dependencies(state: TDDTaskState) -> dict[str, Any]:
         """Merge completed dependency branches before any task agent runs."""
         worktree = Path(state.worktree_path)
         if not state.dependency_commits:
             return {
                 "start_commit": git.head_commit(worktree),
-                "route": "tdd_build",
+                "route": after_dependencies(state),
             }
         if git.merge_in_progress(worktree):
             return dependency_pause(
@@ -271,7 +274,34 @@ def build_task_graph(
                 f"`git merge {merging}`, resolve the conflict and commit "
                 f"it, then resume.\n{exc}",
             )
-        return {"start_commit": git.head_commit(worktree), "route": "tdd_build"}
+        return {
+            "start_commit": git.head_commit(worktree),
+            "route": after_dependencies(state),
+        }
+
+    def carry_over(state: TDDTaskState) -> dict[str, Any]:
+        """Replay a kept task's accepted files onto the revised setup.
+
+        A re-plan keeps a finished task whose specification did not change.
+        Its owned modules and tests are restored from the accepted commit,
+        and the deterministic checks decide whether they still hold on the
+        revised tree; a failure goes to the builder like any other.
+        """
+        worktree = Path(state.worktree_path)
+        paths = [
+            rel
+            for rel in [*state.task.mutates_modules, *state.task.test_files]
+            if git.file_at(worktree, state.carry_commit, rel) is not None
+        ]
+        if paths:
+            git.run_git(worktree, "checkout", state.carry_commit, "--", *paths)
+        rt.audit(state.session_id).task(
+            state.task.task_id,
+            "carry_over",
+            commit=state.carry_commit,
+            files=paths,
+        )
+        return {"route": "verify_task"}
 
     def broken_interface(state: TDDTaskState, node: str) -> list[str]:
         if not state.start_commit:
@@ -690,6 +720,17 @@ def build_task_graph(
         node: TaskAgentNode = "review_task"
         if not candidate_is_current(state):
             return {"route": "verify_task"}
+        if state.carry_commit and state.agent_runs == 0:
+            # No agent ran: the files are the accepted commit's, already
+            # reviewed against the same specification and test plan, and
+            # verify_task has just re-checked them on the revised tree.
+            rt.audit(state.session_id).task(
+                state.task.task_id,
+                "review_carried",
+                commit=state.carry_commit,
+                build_commit=state.build_commit,
+            )
+            return {"route": "finalize"}
         allowance = rt.config.recovery.max_reviews
         brief = review_brief(rt, state)
         if state.reviews_used >= allowance:
@@ -909,6 +950,10 @@ def build_task_graph(
             prepare_dependencies,
             Activity("🔗", "Merging dependency branches"),
         ),
+        "carry_over": (
+            carry_over,
+            Activity("♻️", "Replaying a task kept by the re-plan"),
+        ),
         "tdd_build": (
             tdd_build,
             Activity("🛠️", "Building task (tests, code, refactor)"),
@@ -942,8 +987,11 @@ def build_task_graph(
 
     graph.add_edge(START, "prepare_dependencies")
     graph.add_conditional_edges(
-        "prepare_dependencies", by_route, ["tdd_build", HUMAN_BLOCKER_GATE]
+        "prepare_dependencies",
+        by_route,
+        ["tdd_build", "carry_over", HUMAN_BLOCKER_GATE],
     )
+    graph.add_conditional_edges("carry_over", by_route, ["verify_task"])
     graph.add_conditional_edges(
         "tdd_build", by_route, ["verify_task", HUMAN_BLOCKER_GATE]
     )
