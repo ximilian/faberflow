@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 
 from langchain_core.language_models import BaseChatModel
@@ -34,6 +35,10 @@ class LangChainEngine:
         self.structured_method = structured_method
         self.deadline_seconds = deadline_seconds
         self.cache_control = cache_control
+        # Runs holding each HTTP client, so a client that a library cache
+        # hands to several models is closed only when the last run is done.
+        self._lock = threading.Lock()
+        self._holders: dict[int, int] = {}
 
     @property
     def llm(self) -> BaseChatModel:
@@ -51,11 +56,28 @@ class LangChainEngine:
         output_schema: type[T] | None = None,
     ) -> AgentRun[T]:
         llm = self.llm_factory() if self.llm_factory else self.llm
+        key = self._acquire(llm) if self.llm_factory else None
         try:
             return self._run(llm, spec, instruction, config, output_schema)
         finally:
-            if self.llm_factory:
+            if key is not None and self._release(key):
                 close_model_http(llm)
+
+    def _acquire(self, llm: BaseChatModel) -> int:
+        client = getattr(getattr(llm, "root_client", None), "_client", None)
+        key = id(client) if client is not None else id(llm)
+        with self._lock:
+            self._holders[key] = self._holders.get(key, 0) + 1
+        return key
+
+    def _release(self, key: int) -> bool:
+        with self._lock:
+            left = self._holders[key] - 1
+            if left:
+                self._holders[key] = left
+            else:
+                del self._holders[key]
+            return not left
 
     def _run[T: BaseModel](
         self,

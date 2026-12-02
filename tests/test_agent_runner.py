@@ -1474,6 +1474,46 @@ def test_engine_with_factory_gives_each_run_its_own_client() -> None:
     assert all(c.is_closed for c in clients)
 
 
+def test_provider_models_never_share_an_http_client() -> None:
+    from faberflow.config import LLMConfig
+    from faberflow.providers.langchain_engine import LangChainEngine
+    from faberflow.providers.openrouter import OpenRouterProvider
+
+    provider = OpenRouterProvider(LLMConfig())
+    engine = provider.engine(provider.llm.default)
+    assert isinstance(engine, LangChainEngine) and engine.llm_factory
+    with patch.dict("os.environ", {"OPENROUTER_API_KEY": "k"}):
+        first, second = engine.llm_factory(), engine.llm_factory()
+    a, b = first.root_client._client, second.root_client._client  # type: ignore[attr-defined]
+    assert a is not b
+    a.close()
+    assert not b.is_closed
+
+
+def test_engine_keeps_a_shared_client_open_until_last_run_ends() -> None:
+    from faberflow.providers.langchain_engine import LangChainEngine
+
+    http = httpx.Client()
+
+    def make() -> Any:
+        return SimpleNamespace(root_client=SimpleNamespace(_client=http))
+
+    engine = LangChainEngine(llm_factory=make)
+    states: list[bool] = []
+
+    def outer(self: Any, llm: Any, *a: Any) -> None:
+        with patch.object(LangChainEngine, "_run", inner):
+            engine.run(None, "inner", {})  # type: ignore[arg-type]
+
+    def inner(self: Any, llm: Any, *a: Any) -> None:
+        states.append(http.is_closed)
+
+    with patch.object(LangChainEngine, "_run", outer):
+        engine.run(None, "outer", {})  # type: ignore[arg-type]
+    assert states == [False]
+    assert http.is_closed
+
+
 def test_deadline_passes_results_and_errors_through() -> None:
     ok = RunnableLambda(lambda _m: "fine")
     assert invoke_with_deadline(ok, [], {}, 5) == "fine"
