@@ -584,6 +584,7 @@ class MasterState(_Model):
     current_merge: str = ""
     merge_conflict: MergeConflict | None = None
     conflict_decision: HumanDecision | None = None
+    verification_decision: HumanDecision | None = None
     recovery: MasterRecovery | None = None
     reconcile_retries: int = 0
     latest_test_result: TestResult | None = None

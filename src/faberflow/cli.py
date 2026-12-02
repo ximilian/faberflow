@@ -569,6 +569,29 @@ def _ask_integration(
     return HumanDecision(action=action) if action else None
 
 
+def _ask_verification(state: MasterState) -> HumanDecision | None:
+    import questionary
+
+    from faberflow.state import HumanDecision
+
+    result = state.latest_test_result
+    console.print(
+        Panel(
+            f"Final verification failed in integration worktree "
+            f"[bold]{escape(state.integration_path)}[/] "
+            f"({escape(str(result.outcome)) if result else 'unknown'}), "
+            "also on a rerun.\n"
+            "Fix the failing tests in the worktree, then retry, or abort.",
+            title="Final verification failed",
+            border_style="red",
+        )
+    )
+    if result and result.output:
+        console.print(Panel(result.output, title="Latest unit test output"))
+    action = questionary.select("Action:", choices=["retry", "abort"]).ask()
+    return HumanDecision(action=action) if action else None
+
+
 def _ask_gate(
     node: str, state: MasterState, usage: str = ""
 ) -> HumanDecision | None:
@@ -576,6 +599,7 @@ def _ask_gate(
         GATE_INTEGRATION,
         GATE_MERGE_CONFLICT,
         GATE_TASK_APPROVAL,
+        GATE_VERIFICATION,
     )
 
     if node == GATE_TASK_APPROVAL:
@@ -584,6 +608,8 @@ def _ask_gate(
         return _ask_merge_conflict(state)
     if node == GATE_INTEGRATION:
         return _ask_integration(state, usage=usage)
+    if node == GATE_VERIFICATION:
+        return _ask_verification(state)
     return None
 
 

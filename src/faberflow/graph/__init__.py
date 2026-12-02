@@ -11,6 +11,7 @@ from faberflow.graph.master_graph import (
     GATE_INTEGRATION,
     GATE_MERGE_CONFLICT,
     GATE_TASK_APPROVAL,
+    GATE_VERIFICATION,
     MASTER_GATES,
     build_master_graph,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "GATE_INTEGRATION",
     "GATE_MERGE_CONFLICT",
     "GATE_TASK_APPROVAL",
+    "GATE_VERIFICATION",
     "HUMAN_BLOCKER_GATE",
     "MASTER_GATES",
     "Graphs",

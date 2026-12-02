@@ -75,16 +75,19 @@ GATE_TASK_APPROVAL = "gate_human_task_approval"
 GATE_BLOCKED_TASKS = "gate_blocked_tasks"
 GATE_MERGE_CONFLICT = "gate_human_merge_conflict"
 GATE_INTEGRATION = "gate_human_integration"
+GATE_VERIFICATION = "gate_human_verification"
 MASTER_GATES = (
     GATE_TASK_APPROVAL,
     GATE_BLOCKED_TASKS,
     GATE_MERGE_CONFLICT,
     GATE_INTEGRATION,
+    GATE_VERIFICATION,
 )
 GATE_DECISION_FIELD = {
     GATE_TASK_APPROVAL: "task_approval",
     GATE_MERGE_CONFLICT: "conflict_decision",
     GATE_INTEGRATION: "integration_decision",
+    GATE_VERIFICATION: "verification_decision",
 }
 _ACTIVE = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.BLOCKED)
 # A plan extracted after the exploration budget ran out is often a placeholder;
@@ -1405,27 +1408,33 @@ def build_master_graph(
             )
             return {"merge_conflict": conflict, "route": GATE_MERGE_CONFLICT}
         head = git.head_commit(wt)
-        guarded = run_guarded(
+        test_args = (
             rt.test_runner(),
             wt,
             list(rt.driver.default_test_target),
             hook(state, "final_verification"),
         )
+        guarded = run_guarded(*test_args)
         paused = integration_pause(
             guarded, "final_verification", state.current_merge
         )
         if paused is not None:
             return paused
+        if guarded.result.outcome is not TestOutcome.PASSED:
+            # One rerun separates a flaky test from a real failure; both runs
+            # stay in the audit log.
+            guarded = run_guarded(*test_args)
+            paused = integration_pause(
+                guarded, "final_verification", state.current_merge
+            )
+            if paused is not None:
+                return paused
         result = guarded.result
         if result.outcome is not TestOutcome.PASSED:
-            conflict = MergeConflict(
-                task_id=state.current_merge,
-                details=f"Final verification failed ({result.outcome}).",
-            )
             return {
                 "latest_test_result": result,
-                "merge_conflict": conflict,
-                "route": GATE_MERGE_CONFLICT,
+                "verification_decision": None,
+                "route": GATE_VERIFICATION,
             }
         return {
             "latest_test_result": result,
@@ -1434,6 +1443,24 @@ def build_master_graph(
             "phase": MasterPhase.AWAITING_INTEGRATION,
             "route": GATE_INTEGRATION,
         }
+
+    def gate_human_verification(state: MasterState) -> dict[str, Any]:
+        decision = state.verification_decision
+        if decision is None:
+            return {"route": GATE_VERIFICATION}
+        log_decision(
+            state,
+            GATE_VERIFICATION,
+            decision,
+            verified_commit=state.verified_commit,
+        )
+        if decision.action == "abort":
+            return {
+                "verification_decision": None,
+                "phase": MasterPhase.ABORTED,
+                "route": END,
+            }
+        return {"verification_decision": None, "route": "final_verification"}
 
     def gate_human_integration(state: MasterState) -> dict[str, Any]:
         decision = state.integration_decision
@@ -1519,6 +1546,10 @@ def build_master_graph(
         GATE_INTEGRATION: (
             gate_human_integration,
             Activity("🚦", "Applying integration approval"),
+        ),
+        GATE_VERIFICATION: (
+            gate_human_verification,
+            Activity("🚦", "Applying verification decision"),
         ),
         "technical_writer": (
             technical_writer,
@@ -1625,7 +1656,12 @@ def build_master_graph(
     graph.add_conditional_edges(
         "final_verification",
         by_route,
-        [GATE_INTEGRATION, GATE_MERGE_CONFLICT],
+        [GATE_INTEGRATION, GATE_VERIFICATION, GATE_MERGE_CONFLICT],
+    )
+    graph.add_conditional_edges(
+        GATE_VERIFICATION,
+        by_route,
+        ["final_verification", GATE_VERIFICATION, END],
     )
     graph.add_conditional_edges(
         GATE_INTEGRATION,

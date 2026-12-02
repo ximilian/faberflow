@@ -17,11 +17,13 @@ from faberflow.graph import (
     GATE_INTEGRATION,
     GATE_MERGE_CONFLICT,
     GATE_TASK_APPROVAL,
+    GATE_VERIFICATION,
     Runtime,
     build_graphs,
     master_graph,
 )
 from faberflow.graph.runtime import MAX_PLAN_ATTEMPTS
+from faberflow.harness import TestRunner
 from faberflow.paths import ProjectPaths
 from faberflow.persistence import list_thread_ids, open_checkpointer
 from faberflow.scratchpad import DECISIONS, Scratchpad
@@ -49,6 +51,7 @@ from faberflow.state import (
     SymbolStub,
     TaskStatus,
     TestOutcome,
+    TestResult,
 )
 from faberflow.tools import WriteRestrictedError
 from tests.conftest import (
@@ -311,11 +314,101 @@ def test_writer_cannot_change_tests_and_approval_binds_commit(
         graphs, SESSION, "integration_decision", HumanDecision(action="approve")
     )
     snapshot = continue_master(graphs, SESSION)
-    assert tuple(snapshot.next) == (GATE_MERGE_CONFLICT,)
+    assert tuple(snapshot.next) == (GATE_VERIFICATION,)
     final = _state(graphs)
     assert final.phase is not MasterPhase.COMPLETED
     assert final.approved_commit == ""
-    assert "Final verification failed" in (final.merge_conflict.details or "")
+    assert final.merge_conflict is None
+    assert final.latest_test_result is not None
+    assert final.latest_test_result.outcome is TestOutcome.ASSERTION_FAILURE
+
+
+def _fail_integration_runs(
+    monkeypatch: pytest.MonkeyPatch, failing: set[int]
+) -> list[int]:
+    """Make the nth test run in the integration worktree fail; return the runs seen."""
+    seen: list[int] = []
+    original = TestRunner.run
+
+    def run(self, cwd: Path, targets: list[str]) -> TestResult:
+        result = original(self, cwd, targets)
+        if Path(cwd).name != "_integration":
+            return result
+        seen.append(len(seen) + 1)
+        if seen[-1] in failing:
+            return TestResult(
+                command=["pytest"],
+                exit_code=1,
+                outcome=TestOutcome.ASSERTION_FAILURE,
+                output="1 failed",
+            )
+        return result
+
+    monkeypatch.setattr(TestRunner, "run", run)
+    return seen
+
+
+def test_flaky_final_test_is_rerun_and_passes(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    # Run 1 is run_unit_tests; run 2 fails once in final_verification.
+    seen = _fail_integration_runs(monkeypatch, {2})
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_INTEGRATION,)
+    assert len(seen) == 3
+    assert _state(graphs).latest_test_result.passed
+
+
+def test_persistent_final_failure_goes_to_verification_gate(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    # Runs 2 and 3 are the two final_verification attempts; both fail.
+    _fail_integration_runs(monkeypatch, {2, 3})
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_VERIFICATION,)
+    state = _state(graphs)
+    assert state.merge_conflict is None
+    assert state.approved_commit == ""
+
+    apply_gate_decision(
+        graphs, SESSION, "verification_decision", HumanDecision(action="retry")
+    )
+    assert tuple(continue_master(graphs, SESSION).next) == (GATE_INTEGRATION,)
+    assert _state(graphs).latest_test_result.passed
+
+
+def test_abort_at_verification_gate_ends_the_session(
+    runtime: Runtime,
+    saver: SqliteSaver,
+    fake_suite: FakeSuite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs = build_graphs(runtime, saver)
+    fake_suite.ops = ("add",)
+    _fail_integration_runs(monkeypatch, {2, 3})
+    start_master(graphs, SESSION, "objective")
+    _approve_plan(graphs)
+    assert tuple(master_snapshot(graphs, SESSION).next) == (GATE_VERIFICATION,)
+
+    apply_gate_decision(
+        graphs, SESSION, "verification_decision", HumanDecision(action="abort")
+    )
+    continue_master(graphs, SESSION)
+    final = _state(graphs)
+    assert final.phase is MasterPhase.ABORTED
+    assert final.approved_commit == ""
 
 
 def test_failed_task_prevents_completion(
