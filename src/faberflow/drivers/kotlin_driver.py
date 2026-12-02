@@ -308,6 +308,23 @@ class KotlinDriver(LanguageDriver):
             )
         return _splice(kf.data, anchor_decl.end, anchor_decl.end, f"\n\n{code}")
 
+    def _check_member_bodies(
+        self, new_code: str, owner: KtDecl, owner_name: str
+    ) -> None:
+        """Bodiless members need an interface owner or the abstract modifier."""
+        if owner.kind == "interface":
+            return
+        snippet = self._snippet(new_code, "new_code")
+        for decl in snippet.decls:
+            if decl.parent or decl.kind != "fun" or decl.body != "none":
+                continue
+            if decl.abstract:
+                continue
+            raise ValueError(
+                f"{owner_name}.{decl.name}: `{decl.name}` needs a body that "
+                "only calls TODO()"
+            )
+
     def _insert_member(
         self,
         kf: KtFile,
@@ -326,6 +343,7 @@ class KotlinDriver(LanguageDriver):
         )
         if cls is None:
             raise SymbolNotFoundError(f"type {target_class!r} not found")
+        self._check_member_bodies(new_code, cls, target_class)
         outer = _line_indent(kf.data, cls.start)
         inner = outer + "    "
         code = inner + _indented(new_code, inner)
@@ -474,6 +492,9 @@ class KotlinDriver(LanguageDriver):
             head = header[: match.start()]
             if re.search(r"\b(?:const|lateinit)\b", head):
                 continue
+            # An explicit getter already exists; a second one breaks the stub.
+            if re.search(r"\bget\s*\(", head):
+                continue
             accessors = " get() = TODO()"
             if re.search(r"\bvar\b", head):
                 accessors += "\n    set(value) = TODO()"
@@ -501,6 +522,10 @@ class KotlinDriver(LanguageDriver):
             if decl.kind != "fun":
                 continue
             if decl.body == "none":
+                if not decl.parent and "." in symbol:
+                    # The owner is in the target file, not this snippet, so
+                    # only insertion can tell an interface apart.
+                    continue
                 owner = kinds.get(decl.parent, "")
                 if owner != "interface" and not decl.abstract:
                     return [

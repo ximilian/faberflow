@@ -179,11 +179,53 @@ def test_stub_rules(kt: KotlinDriver) -> None:
     assert kt.stub_errors("top", 'fun top(): Int { TODO("later") }') == []
     assert kt.stub_errors("Repo", "interface Repo { fun get(): String }") == []
     assert kt.stub_errors("Counter.inc", "fun inc(by: Int): Int { return by }")
-    assert kt.stub_errors("Counter.inc", "fun inc(by: Int): Int")
+    assert kt.stub_errors("Counter.inc", "fun inc(by: Int): Int") == []
+    with pytest.raises(ValueError, match="needs a body"):
+        kt.insert_node("class Counter\n", "Counter", "fun inc(by: Int): Int")
     assert kt.stub_errors("Counter.inc", "fun other(): Int = TODO()")
     assert kt.stub_errors("a", "import x.Y\nfun a(): Int = TODO()")
     assert kt.stub_errors("a", "fun a(): Int = TODO()\nfun b(): Int = TODO()")
     assert kt.stub_errors("a", "fun a(")
+
+
+def test_bodiless_members_need_an_interface_or_abstract(
+    kt: KotlinDriver,
+) -> None:
+    dao = (
+        '@Query("SELECT * FROM plant")\n'
+        "suspend fun queryPage(limit: Int): List<String>"
+    )
+    updated = kt.insert_node("interface PlantDao\n", "PlantDao", dao)
+    kt.check_syntax(updated, "PlantDao.kt")
+    assert "suspend fun queryPage(limit: Int): List<String>" in updated
+
+    abstract_updated = kt.insert_node(
+        "abstract class Base\n", "Base", "abstract fun key(): String"
+    )
+    kt.check_syntax(abstract_updated, "Base.kt")
+
+    with pytest.raises(ValueError, match=r"Box.grow.*needs a body"):
+        kt.insert_node("class Box\n", "Box", "fun grow(): Int")
+
+
+def test_member_contracts_defer_body_check_to_insertion(
+    kt: KotlinDriver,
+) -> None:
+    dao = '@Query("SELECT * FROM plant") suspend fun queryPage(limit: Int): Int'
+    assert kt.stub_errors("PlantDao.queryPage", dao) == []
+    assert kt.stub_errors("a", "fun a(): Int")
+
+
+def test_single_line_getter_is_not_rewritten_into_a_double_getter(
+    kt: KotlinDriver,
+) -> None:
+    getter = "val listState: StateFlow<Int> get() = TODO()"
+    assert kt._lazy_stub(getter) == getter
+    assert kt._lazy_stub("val a: Int = TODO()") == "val a: Int get() = TODO()"
+
+    updated = kt.insert_stub("class VM\n", "VM.listState", getter)
+    kt.check_syntax(updated, "VM.kt")
+    assert f"    {getter}" in updated
 
 
 def test_new_module_derives_the_package(kt: KotlinDriver) -> None:
