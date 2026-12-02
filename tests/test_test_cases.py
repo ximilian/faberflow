@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,10 @@ from faberflow.test_cases import (
     untagged_tests,
 )
 from tests.conftest import add_task, plan_for
+
+GO_REQUIRED = pytest.mark.skipif(
+    shutil.which("go") is None, reason="Go toolchain missing"
+)
 
 PY_TESTS = """\
 import pytest
@@ -180,6 +185,7 @@ def test_coverage_is_relative_to_the_task_baseline(py: PythonDriver) -> None:
 
 
 @pytest.mark.go
+@GO_REQUIRED
 def test_go_case_tags_are_subtest_and_table_names() -> None:
     source = (
         "package calc\n\n"
@@ -200,6 +206,7 @@ def test_go_case_tags_are_subtest_and_table_names() -> None:
 
 
 @pytest.mark.go
+@GO_REQUIRED
 def test_go_table_tags_count_and_comments_do_not():
     driver = GoDriver()
     src = """package calc

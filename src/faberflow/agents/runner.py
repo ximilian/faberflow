@@ -146,6 +146,14 @@ def abort_model_http(llm: Any) -> None:
             client.close()
 
 
+def close_model_http(llm: Any) -> None:
+    """Close the sync HTTP client of a chat model that one run owned alone."""
+    client = getattr(getattr(llm, "root_client", None), "_client", None)
+    if client is not None:
+        with contextlib.suppress(Exception):
+            client.close()
+
+
 def invoke_with_deadline(
     runnable: Runnable[Any, Any],
     messages: list[AnyMessage],

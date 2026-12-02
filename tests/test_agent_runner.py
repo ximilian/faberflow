@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -1450,6 +1451,27 @@ def test_deadline_aborts_blocked_http_call() -> None:
         conn.close()
     listener.close()
     http.close()
+
+
+def test_engine_with_factory_gives_each_run_its_own_client() -> None:
+    from faberflow.providers.langchain_engine import LangChainEngine
+
+    clients: list[httpx.Client] = []
+
+    def make() -> Any:
+        http = httpx.Client()
+        clients.append(http)
+        return SimpleNamespace(root_client=SimpleNamespace(_client=http))
+
+    engine = LangChainEngine(llm_factory=make)
+    seen: list[Any] = []
+    with patch.object(
+        LangChainEngine, "_run", lambda self, llm, *a: seen.append(llm)
+    ):
+        engine.run(None, "x", {})  # type: ignore[arg-type]
+        engine.run(None, "y", {})  # type: ignore[arg-type]
+    assert len(clients) == 2 and seen[0] is not seen[1]
+    assert all(c.is_closed for c in clients)
 
 
 def test_deadline_passes_results_and_errors_through() -> None:

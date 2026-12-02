@@ -39,21 +39,23 @@ class OpenAICompatibleProvider(Provider):
 
         from faberflow.providers.langchain_engine import LangChainEngine
 
-        llm = ChatOpenAI(
-            model=choice.model,
-            base_url=self.base_url(),
-            api_key=self.credential(),
-            default_headers=self.headers(),
-            extra_body=self.extra_body(choice),
-            temperature=choice.temperature,
-            seed=choice.seed,
-            max_completion_tokens=choice.max_tokens,
-            timeout=self.llm.request_timeout_seconds,
-            max_retries=3,
-        )
+        def make_llm() -> ChatOpenAI:
+            return ChatOpenAI(
+                model=choice.model,
+                base_url=self.base_url(),
+                api_key=self.credential(),
+                default_headers=self.headers(),
+                extra_body=self.extra_body(choice),
+                temperature=choice.temperature,
+                seed=choice.seed,
+                max_completion_tokens=choice.max_tokens,
+                timeout=self.llm.request_timeout_seconds,
+                max_retries=3,
+            )
+
         return LangChainEngine(
-            llm,
-            self.structured_method(),
+            llm_factory=make_llm,
+            structured_method=self.structured_method(),
             deadline_seconds=self.llm.call_deadline_seconds,
             cache_control=self.cache_control(),
         )

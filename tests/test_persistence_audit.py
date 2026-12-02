@@ -34,7 +34,7 @@ from faberflow.state import (
 
 MOUNTINFO = """\
 22 1 0:20 / / rw,relatime - ext4 /dev/sda1 rw
-40 22 0:50 /home/user/proj /project rw,relatime - ext4 /dev/sda1 rw
+40 22 0:50 /home/user/proj /bindmnt rw,relatime - ext4 /dev/sda1 rw
 41 22 0:51 / /mnt/share rw - virtiofs share rw
 42 22 0:52 / /home rw - btrfs /dev/sda2 rw
 """
@@ -72,8 +72,8 @@ def test_dangling_symlink_means_wrong_side_of_boundary(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("path", "containerized", "rejected"),
     [
-        ("/project/.faberflow/state.db", True, True),
-        ("/project/.faberflow/state.db", False, False),
+        ("/bindmnt/.faberflow/state.db", True, True),
+        ("/bindmnt/.faberflow/state.db", False, False),
         ("/mnt/share/x/state.db", False, True),
         ("/home/user/.faberflow/state.db", True, False),
         ("/var/lib/state.db", True, False),
