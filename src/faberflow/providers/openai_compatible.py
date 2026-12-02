@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-import httpx
-
 from faberflow.providers.base import AgentEngine, Provider
 
 if TYPE_CHECKING:
@@ -38,6 +36,7 @@ class OpenAICompatibleProvider(Provider):
 
     def engine(self, choice: ModelChoice) -> AgentEngine:
         from langchain_openai import ChatOpenAI
+        from openai import Timeout
 
         from faberflow.providers.langchain_engine import LangChainEngine
 
@@ -55,8 +54,10 @@ class OpenAICompatibleProvider(Provider):
                 # every model the same lru_cached HTTP client and closing one
                 # run's model would break all the others. An httpx.Timeout is
                 # not hashable, which gets each model its own client (with
-                # langchain's keepalive socket options intact).
-                timeout=httpx.Timeout(self.llm.request_timeout_seconds),
+                # langchain's keepalive socket options intact). openai's own
+                # Timeout is used because it tracks whichever httpx flavour
+                # the installed SDK is built on (httpx or httpx2).
+                timeout=Timeout(self.llm.request_timeout_seconds),
                 max_retries=3,
             )
 
