@@ -145,7 +145,7 @@ class AgentOverride(_Strict):
 
 def _default_choice() -> ModelChoice:
     return ModelChoice(
-        provider="openai", model="gpt-4.1", temperature=0.0, seed=7
+        provider="openrouter", model="openrouter/auto", temperature=0.0, seed=7
     )
 
 
