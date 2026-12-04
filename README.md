@@ -62,7 +62,7 @@ flowchart TB
     TB -- blocked --> GB{{gate_blocked_tasks}} -- synced --> RT
     TB -- all done --> PR[prepare_reconciliation] --> FI[task_fan_in] --> SM[structural_merge]
     PR -- a task failed --> X[aborted]
-    SM -- conflict, git merge --abort --> GM{{gate_human_merge_conflict}} --> UT
+    SM -->|conflict, git merge --abort| GM{{gate_human_merge_conflict}} --> UT
     SM --> UT[run_unit_tests]
     UT -- fail, retries < 3 --> RA[reconciliation_agent] --> UT
     UT -- fail, retries ≥ 3 --> GM
