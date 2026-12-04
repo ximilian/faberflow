@@ -4,7 +4,7 @@ Written by `faberflow init`; regenerate with `faberflow init --force`.
 
 ```yaml
 language:
-  name: python                       # or go (go test -count=1 {targets}), kotlin (./gradlew, see `faberflow help android`)
+  name: python                       # or go (go test -count=1 {targets}), kotlin (./gradlew, see `faberflow help kotlin`)
   test_command: uv run python -m pytest -q -p no:cacheprovider {targets}   # the sandbox has no bare `python`
   formatter: null                    # optional argv override (stdin -> stdout)
   test_timeout_seconds: 600
