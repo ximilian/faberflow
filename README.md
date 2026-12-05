@@ -71,13 +71,12 @@ faberflow help roadmap run     # one command (same as `faberflow roadmap run --h
 
 ## Architecture
 
-Faberflow at a glance. Purple hexagons are human gates; rounded nodes are LLM agents (in this
+Faberflow at a glance. Orange hexagons are human gates; rounded nodes are LLM agents (in this
 overview, stages driven by agents); square nodes are deterministic code.
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#FCE5DE', 'primaryTextColor': '#111111', 'primaryBorderColor': '#E95420', 'lineColor': '#333333', 'secondaryColor': '#F6F6F5', 'tertiaryColor': '#EEEEEE', 'fontFamily': 'Ubuntu, sans-serif'}}}%%
 flowchart TB
-    classDef gate fill:#5E2750,color:#F6F6F5
+    classDef gate fill:#E95420,color:#FFFFFF,stroke:#C34113
     classDef agent fill:#EEE9ED,color:#5E2750
 
     R[Request] --> P(Plan<br/>tasks + test plan):::agent --> A{{Approve plan}}:::gate
@@ -93,9 +92,8 @@ flag-shaped nodes link to the neighbouring stage.
 #### Planning
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#FCE5DE', 'primaryTextColor': '#111111', 'primaryBorderColor': '#E95420', 'lineColor': '#333333', 'secondaryColor': '#F6F6F5', 'tertiaryColor': '#EEEEEE', 'fontFamily': 'Ubuntu, sans-serif'}}}%%
 flowchart TB
-    classDef gate fill:#5E2750,color:#F6F6F5
+    classDef gate fill:#E95420,color:#FFFFFF,stroke:#C34113
     classDef agent fill:#EEE9ED,color:#5E2750
 
     CR[context_resolver] --> BA(business_analyst):::agent --> SA(software_architect):::agent --> TP(test_planner):::agent
@@ -109,9 +107,8 @@ flowchart TB
 #### Execution
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#FCE5DE', 'primaryTextColor': '#111111', 'primaryBorderColor': '#E95420', 'lineColor': '#333333', 'secondaryColor': '#F6F6F5', 'tertiaryColor': '#EEEEEE', 'fontFamily': 'Ubuntu, sans-serif'}}}%%
 flowchart TB
-    classDef gate fill:#5E2750,color:#F6F6F5
+    classDef gate fill:#E95420,color:#FFFFFF,stroke:#C34113
     classDef agent fill:#EEE9ED,color:#5E2750
 
     IN>Planning approved] --> PS[phase_setup<br/>stubs on setup branch]
@@ -125,9 +122,8 @@ flowchart TB
 #### Integration
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#FCE5DE', 'primaryTextColor': '#111111', 'primaryBorderColor': '#E95420', 'lineColor': '#333333', 'secondaryColor': '#F6F6F5', 'tertiaryColor': '#EEEEEE', 'fontFamily': 'Ubuntu, sans-serif'}}}%%
 flowchart TB
-    classDef gate fill:#5E2750,color:#F6F6F5
+    classDef gate fill:#E95420,color:#FFFFFF,stroke:#C34113
     classDef agent fill:#EEE9ED,color:#5E2750
 
     IN>Execution done] --> FI[task_fan_in] --> SM[structural_merge] --> UT[run_unit_tests]
@@ -142,9 +138,8 @@ flowchart TB
 #### Delivery
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#FCE5DE', 'primaryTextColor': '#111111', 'primaryBorderColor': '#E95420', 'lineColor': '#333333', 'secondaryColor': '#F6F6F5', 'tertiaryColor': '#EEEEEE', 'fontFamily': 'Ubuntu, sans-serif'}}}%%
 flowchart TB
-    classDef gate fill:#5E2750,color:#F6F6F5
+    classDef gate fill:#E95420,color:#FFFFFF,stroke:#C34113
     classDef agent fill:#EEE9ED,color:#5E2750
 
     IN>Integration done] --> TW(technical_writer):::agent --> FV[final_verification]
@@ -160,9 +155,8 @@ Each `run_task` runs the TDD subgraph on its **own thread** `"{session_id}:task:
 interrupt pauses only that task:
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#FCE5DE', 'primaryTextColor': '#111111', 'primaryBorderColor': '#E95420', 'lineColor': '#333333', 'secondaryColor': '#F6F6F5', 'tertiaryColor': '#EEEEEE', 'fontFamily': 'Ubuntu, sans-serif'}}}%%
 flowchart TB
-    classDef gate fill:#5E2750,color:#F6F6F5
+    classDef gate fill:#E95420,color:#FFFFFF,stroke:#C34113
     classDef agent fill:#EEE9ED,color:#5E2750
 
     D[prepare_dependencies] --> T(tdd_build):::agent --> V[verify_task] --> RV(review_task):::agent --> FN[finalize]
