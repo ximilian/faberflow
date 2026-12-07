@@ -7,8 +7,19 @@ all orchestrated by LangGraph with SQLite checkpoints inside a Canonical Worksho
 writes to your base branch; the result is an integration branch you merge yourself.
 
 ```bash
+# From the latest GitHub release (replace the version as needed)
+uv tool install "faberflow @ https://github.com/ximilian/faberflow/releases/download/v0.2.0/faberflow-0.2.0-py3-none-any.whl"
+
+# Or straight from git
+uv tool install git+https://github.com/ximilian/faberflow@v0.2.0
+
+# From a checkout
 uv tool install .            # or: uv run faberflow ...
 ```
+
+The GitHub Copilot provider is an optional extra: use `faberflow[copilot]` in the
+commands above to install its SDK. Upgrade with `uv tool upgrade faberflow`.
+Faberflow is licensed under GPL-3.0-or-later.
 
 ## How it works
 

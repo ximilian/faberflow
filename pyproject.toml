@@ -4,7 +4,19 @@ version = "0.1.0"
 description = "Deterministic, config-driven SDLC AI pipeline."
 readme = "README.md"
 authors = [
-    { name = "ximilian", email = "github@sukoshimainichi.com" }
+    { name = "Luca Marchetti", email = "github@sukoshimainichi.com" }
+]
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+keywords = ["sdlc", "ai", "langgraph", "tdd", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+    "Typing :: Typed",
 ]
 requires-python = ">=3.14"
 dependencies = [
@@ -19,6 +31,11 @@ dependencies = [
     "rich>=15.0.0",
     "typer>=0.27.2",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ximilian/faberflow"
+Issues = "https://github.com/ximilian/faberflow/issues"
+Changelog = "https://github.com/ximilian/faberflow/blob/main/CHANGELOG.md"
 
 [project.scripts]
 faberflow = "faberflow.cli:app"

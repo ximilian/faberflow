@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: make check
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: uv sync
+      - run: uv run python -m pytest -m go
+
+  kotlin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: uv sync
+      - run: uv run python -m pytest -m kotlin
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - run: uv build
+      - name: Wheel contains bundled helpers and templates
+        run: |
+          unzip -l dist/*.whl > contents.txt
+          for p in faberflow/templates/ faberflow/drivers/goast/ faberflow/drivers/ktast/ faberflow/py.typed; do
+            grep -q "$p" contents.txt || { echo "missing $p"; exit 1; }
+          done
+      - name: Smoke test installed wheel
+        run: |
+          uv venv /tmp/smoke
+          uv pip install --python /tmp/smoke/bin/python dist/*.whl
+          /tmp/smoke/bin/faberflow version
+          /tmp/smoke/bin/faberflow --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
