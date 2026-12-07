@@ -2,94 +2,95 @@
 
 Faberflow: deterministic, config-driven SDLC pipeline (LangGraph + SQLite checkpoints) that runs a
 TDD loop per task in isolated git worktrees and reconciles them via AST-aware structural merge.
-See [README.md](README.md) for workflow, architecture and design decisions.
+Workflow, architecture and design decisions: [README.md](README.md) ("Key modules" is the module map).
 
-## Stack
+## Working Agreement
 
-- Python ≥ 3.14, managed with `uv` (`uv_build` backend). CLI entry point: `faberflow.cli:app` (Typer).
-- LangGraph + `langgraph-checkpoint-sqlite`, langchain-core/openai, Pydantic v2, LibCST, Rich, questionary.
-- LLM providers (OpenAI, OpenRouter, Copilot) live one class each in `src/faberflow/providers/`; the
-  Copilot SDK is an optional extra (`copilot`) and is imported lazily.
-- Go driver uses a bundled `go/ast` helper in `src/faberflow/drivers/goast/`.
-- Kotlin driver uses a bundled Java helper (`src/faberflow/drivers/ktast/KtAst.java`) on the Kotlin
-  compiler's PSI parser; `kotlin_helper.py` fetches the pinned jars and builds it on first use.
+- Edit and test freely. **Never commit, amend or push**; leave that to the user.
+- Ask before touching any item under "Invariants", adding a dependency, or adding a new module.
+- Keep diffs focused. Small cleanups in files you are already editing are fine; no speculative
+  abstractions or unrelated refactors. Mention unrelated problems instead of fixing them.
+- Done means: behavior change has a regression test, docs are updated (see checklists), and
+  `make check` passes. Report what you ran.
 
-## Commands
+## Stack & Commands
+
+Python ≥ 3.14, `uv` (`uv_build`), Typer CLI (`faberflow.cli:app`), LangGraph, Pydantic v2, LibCST.
+Providers (OpenAI, OpenRouter, Copilot) are one class each in `providers/`; the Copilot SDK is an
+optional extra imported lazily. Go and Kotlin drivers use bundled helpers (`drivers/goast/`,
+`drivers/ktast/`; `kotlin_helper.py` fetches pinned jars on first use).
 
 ```bash
-make install       # uv sync
-make test          # full suite
-make test-fast     # skip tests marked `go`/`kotlin` (no Go toolchain or JDK needed)
-make cov           # tests with branch coverage
-make lint          # ruff check src tests
-make typecheck     # pyright (standard) on src
-make format        # ruff format src tests
-make check         # lint + typecheck + format-check + test (run before committing)
+make install     # uv sync
+make test-fast   # skips `go`/`kotlin` tests (no Go/JDK needed)
+make test        # full suite
+make check       # lint + typecheck + format-check + test; run before reporting done
+make format      # ruff format src tests
 ```
 
-## Layout
+Use `uv run`, never bare `pip`/`python`.
 
-Module map is in the README ("Key modules"). Agent prompts live in `src/faberflow/templates/prompts/`;
-the user guide behind `faberflow help` lives in `src/faberflow/templates/help/` (update it with any CLI
-change; `commands.md` must list every command and option).
-Shared test fixtures (`git_repo`, `project`, fake agent suite) are in `tests/conftest.py`.
+## Boundaries
 
-## Architecture & Boundaries
-
-- Durable state-machine orchestration lives in `graph/`; validated state contracts live in `state.py`.
-- Keep language-specific parsing, formatting and test profiles behind `drivers/` interfaces;
-  provider-specific SDK behavior belongs behind `providers/` engine contracts.
-- `agents/` owns role prompts and execution; `policy.py` and `tools.py` enforce permissions,
-  not prompts. One builder per task writes its declared test files and owned modules and nothing
-  else; it cannot finish a task: `verify_task` (scope, interface, case coverage, tests, no model)
-  and an independent `task_review` do. Preserve the writer/documentation write scope.
-- Use `execution.py` for bounded subprocesses: allow-listed environments, timeouts, output caps
-  and process-group cleanup. Keep SQLite state sandbox-local and preserve its shared-mount guard.
+- `graph/` = durable orchestration; `state.py` = validated state contracts.
+- Language-specific parsing/formatting/test profiles stay behind `drivers/`; provider SDK behavior
+  stays behind `providers/` engine contracts.
+- `agents/` owns role prompts and execution; `policy.py` and `tools.py` enforce permissions, not prompts.
+- Subprocesses go through `execution.py` (allow-listed env, timeouts, output caps, process-group
+  cleanup). Argv lists only, never `shell=True`.
+- SQLite state stays sandbox-local; preserve the shared-mount guard.
 
 ## Conventions
 
-- Ruff: line length 80, rules `E,F,I,B,UP,SIM,RUF`. Keep imports sorted.
-- Use `from __future__ import annotations` and full type hints; package ships `py.typed`.
-- Use snake_case modules/functions, PascalCase classes and UPPER_SNAKE_CASE constants.
-- Comment architectural decisions and non-trivial logic inline—explain *why*, not *what*.
-- Tests use `tests/test_<area>.py`; reuse deterministic fake agents and temporary git repositories,
-  not live providers or credentials. Add regression coverage for changed behavior, especially
-  replay, interruption, permission checks and failure recovery.
-- Tests needing Go must be marked `@pytest.mark.go`, tests needing the Kotlin helper `@pytest.mark.kotlin`
-  (`--strict-markers` is on).
-- `tests/conftest.py` autouse-sets `FABERFLOW_ALLOW_SHARED_STATE=1`; clear it explicitly when testing the mount guard.
-- Subprocess calls use argv lists, never `shell=True`.
-- Conventional Commits with optional scope: `feat(cli): ...`, `test(graph): ...`, `docs: ...`.
+- Ruff: line length 80, rules `E,F,I,B,UP,SIM,RUF`. `from __future__ import annotations`, full type hints.
+- snake_case modules/functions, PascalCase classes, UPPER_SNAKE_CASE constants.
+- Comments: only *why* for non-obvious logic or architectural decisions; never narrate the code.
+- Conventional Commits with optional scope (for messages you draft): `feat(cli): ...`.
+- Tests: `tests/test_<area>.py`; use the fixtures in `tests/conftest.py` (`git_repo`, `project`, fake
+  agents). Never live providers or credentials. Mark Go tests `@pytest.mark.go`, Kotlin
+  `@pytest.mark.kotlin` (`--strict-markers`). `FABERFLOW_ALLOW_SHARED_STATE=1` is autoset; clear it
+  explicitly when testing the mount guard.
+- Cover changed behavior, especially replay, interruption, permission checks, failure recovery.
 
-## Invariants (don't break)
+## Checklists
 
-- Every graph routing decision is read from a `route` state field, so `graph.update_state` at human gates never re-routes.
-- Each task's TDD subgraph runs on its own thread `"{session_id}:task:{task_id}"`, isolated from the parent checkpoint namespace.
-- Max fan-out is hard-capped at 3; scheduling must respect `mutates_modules` lock overlap.
-- Agent tools must reject path traversal, symlink escapes, unauthorized hard-link aliases and
-  access to `.git`, `.faberflow` and credential files.
-- Agent writes require a trusted `AccessPolicy` built from the approved plan; never let model
-  output choose permissions.
-- Never write to the base branch: stubs go on the session setup branch after approval.
-- Agent runs and phase commits go through `operations.py` / operation trailers so a replayed node
-  reuses completed operations. Interrupted mutating agents require explicit retry authorization;
-  provider-side effects are not exactly-once. A provider rejection before any tool ran is journaled
-  `failed` and offers retry only, with no authorization needed.
+**CLI command/option:** implement in `cli.py` → test → update `templates/help/` (`commands.md` must
+list every command and option) → README if user-visible.
+
+**Graph node/route:** route via a `route` state field → keep state contract in `state.py` → mutating
+agent runs/commits through `operations.py` → test replay and interruption → respect fan-out and
+lock rules.
+
+**Prompt change (`templates/prompts/`):** prompts guide, they don't grant; confirm `policy.py`/
+`tools.py` still enforce the behavior → update fake-agent tests if the contract changed.
+
+## Invariants (ask before touching)
+
+Security
+- Agent tools reject path traversal, symlink escapes, unauthorized hard-link aliases, and access to
+  `.git`, `.faberflow` and credential files.
+- Agent writes need a trusted `AccessPolicy` built from the approved plan; model output never
+  chooses permissions. Faberflow tools are the only tools on any provider; no engine or SDK may widen them.
+- Credentials come only from each provider's fixed env vars, never config; none reach tests or
+  formatters (`CREDENTIAL_ENV` guards `pass_env`).
+- Never write to the base branch; stubs go on the session setup branch after approval.
+
+Graph & durability
+- Every routing decision reads a `route` state field, so `graph.update_state` at human gates never re-routes.
+- Each task's TDD subgraph runs on thread `"{session_id}:task:{task_id}"`.
+- Max fan-out is hard-capped at 3; scheduling respects `mutates_modules` lock overlap.
+- Agent runs and phase commits go through `operations.py` / operation trailers so replay reuses
+  completed operations. Interrupted mutating agents need explicit retry authorization; a provider
+  rejection before any tool ran is journaled `failed` and offers retry only.
 - Infrastructure failures pause the exact verification step without consuming coding retries.
-  `NO_TESTS` never counts as success.
-- Escalate ambiguous structural merges to a human gate rather than guessing.
-- A task is complete only after `verify_task` passed and `review_task` approved, or a human accepted
-  the work at the review-exhausted gate. A builder `report_roadblock` pauses the task without
-  spending a retry; the stub control (final tests against the original stubs) is evidence for the
-  reviewer, never a gate.
-- The builder's scratchpad and roadblock report live outside the worktree at paths the graph
-  chooses and hands to the tools; the model supplies content only, and scratchpad sections stay
-  size-bounded.
-- Setup aborts before dispatch only on positive evidence that the existing suite could not start
-  testing. A quiet failure without test IDs is not by itself a startup failure.
-- Write documentation before final verification; integration approval is bound to that verified
-  commit, and subsequent changes require re-verification.
-- LLM credentials come only from each provider's fixed environment variables, never from the config,
-  and no provider credential may reach tests or formatters (`CREDENTIAL_ENV` guards `pass_env`).
-- Faberflow tools are the only tools an agent can use on any provider; a provider engine must never
-  let the model or the SDK widen permissions.
+  `NO_TESTS` never counts as success. Setup aborts only on positive evidence the suite could not start.
+- Escalate ambiguous structural merges to a human gate; never guess.
+
+Task completion
+- A task completes only after `verify_task` passed and `review_task` approved, or a human accepted at
+  the review-exhausted gate. The builder cannot finish a task; it writes only its declared tests and owned modules.
+- Builder `report_roadblock` pauses the task without spending a retry. Stub control is reviewer
+  evidence, never a gate.
+- Scratchpad and roadblock paths live outside the worktree, chosen by the graph; the model supplies
+  content only; scratchpad sections stay size-bounded.
+- Write docs before final verification; integration approval is bound to that verified commit.
