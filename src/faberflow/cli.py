@@ -1761,7 +1761,7 @@ def completion_install(shell: ShellArg = None) -> None:
     from typer._completion_shared import install
 
     name = _resolve_shell(shell)
-    installed, path = install(shell=name)
+    installed, path = install(shell=name)  # nosec B604
     console.print(f"[green]{installed} completion installed in {path}[/]")
     console.print("Completion will take effect once you restart the terminal.")
 
@@ -1775,7 +1775,7 @@ def completion_show(ctx: typer.Context, shell: ShellArg = None) -> None:
     script = get_completion_script(
         prog_name=prog_name,
         complete_var=f"_{prog_name.replace('-', '_').upper()}_COMPLETE",
-        shell=_resolve_shell(shell),
+        shell=_resolve_shell(shell),  # nosec B604
     )
     typer.echo(script)
 

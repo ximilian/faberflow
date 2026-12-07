@@ -309,7 +309,7 @@ def inspected_files(
             continue
         try:
             content = str(read_file.invoke({"filepath": path}, config=config))
-        except Exception:  # unreadable now: the plan can do without it
+        except Exception:  # nosec B112  unreadable now: the plan can do without it
             continue
         content = content[:budget]
         if used + len(content) > budget:

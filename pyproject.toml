@@ -56,6 +56,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.16.10",
+    "bandit>=1.8.0",
 ]
 
 [tool.pytest.ini_options]
@@ -85,3 +86,7 @@ ignore = ["RUF001", "RUF002"]
 include = ["src"]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]
+skips = ["B101", "B404", "B603", "B607"]

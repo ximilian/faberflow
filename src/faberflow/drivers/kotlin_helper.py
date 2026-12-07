@@ -137,7 +137,7 @@ def _fetch_lib(maven_path: str, digest: str, target: Path) -> None:
         data = (Path(override) / name).read_bytes()
     else:
         try:
-            with urllib.request.urlopen(
+            with urllib.request.urlopen(  # nosec B310
                 f"{_MAVEN}/{maven_path}", timeout=120
             ) as response:
                 data = response.read()

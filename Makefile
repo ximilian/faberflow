@@ -2,7 +2,7 @@
 UV ?= uv
 RUN := $(UV) run
 
-.PHONY: help install test test-fast cov lint typecheck format format-check format-fix check clean
+.PHONY: help install test test-fast cov lint typecheck bandit zizmor format format-check format-fix check clean
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "} {printf "  %-14s %s\n", $$1, $$2}'
@@ -24,6 +24,12 @@ lint: ## Run ruff lint checks
 
 typecheck: ## Run pyright (standard mode) on src
 	$(RUN) pyright
+
+bandit: ## Run bandit security scan on src
+	$(RUN) bandit -c pyproject.toml -r src
+
+zizmor: ## Audit GitHub workflows with zizmor
+	uvx zizmor --config .github/zizmor.yml .github/workflows
 
 format: ## Format code with ruff
 	$(RUN) ruff format src tests

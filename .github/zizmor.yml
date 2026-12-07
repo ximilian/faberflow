@@ -1,0 +1,4 @@
+rules:
+  self-repository:
+    ignore:
+      - release-please.yml:29

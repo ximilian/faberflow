@@ -923,7 +923,9 @@ class PythonDriver(LanguageDriver):
             else:
                 key = (
                     "stmt:"
-                    + hashlib.sha1(code.strip().encode()).hexdigest()[:12]
+                    + hashlib.sha1(
+                        code.strip().encode(), usedforsecurity=False
+                    ).hexdigest()[:12]
                 )
                 stable = False
             seen.append(Unit(key, code, stable))
