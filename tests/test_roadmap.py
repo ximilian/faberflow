@@ -623,6 +623,23 @@ def test_cli_init_writes_a_valid_template(
     assert cli.invoke(app, ["roadmap", "init", "--force"]).exit_code == 0
 
 
+def test_cli_init_hints_when_the_file_is_not_discovered(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    named = project.dir / "plan.yaml"
+    result = cli.invoke(app, ["roadmap", "init", str(named)])
+    assert result.exit_code == 0, result.output
+    assert named.read_text() == ROADMAP_TEMPLATE
+    assert "roadmap*.yaml" in result.output
+
+    quiet = cli.invoke(
+        app, ["roadmap", "init", str(project.dir / "roadmap-x.yaml")]
+    )
+    assert quiet.exit_code == 0, quiet.output
+    assert "roadmap*.yaml" not in quiet.output
+
+
 def test_cli_check_validates_the_default_file(
     project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:

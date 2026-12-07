@@ -2005,7 +2005,8 @@ def roadmap_init(
     from faberflow.roadmap import ROADMAP_TEMPLATE, RoadmapError
 
     with _cli_errors():
-        target = file or ProjectPaths.discover().roadmap_file
+        paths = ProjectPaths.discover()
+        target = file or paths.roadmap_file
         if target.exists() and not force:
             raise RoadmapError(f"{target} exists (use --force to overwrite)")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2014,6 +2015,17 @@ def roadmap_init(
             f"[green]created[/] {target}. Edit it, then run "
             "[bold]faberflow roadmap check[/]."
         )
+        discovered = {p.resolve() for p in paths.roadmap_files}
+        if target.resolve() not in discovered:
+            console.print(
+                "[yellow]note:[/] only "
+                f"{_relative(paths.dir / 'roadmap*.yaml', paths)} files are "
+                "discovered by [bold]roadmap status[/] and the default "
+                "[bold]roadmap run[/]; name it roadmap*.yaml in "
+                f"{_relative(paths.dir, paths)} or pass its path to each "
+                "command.",
+                soft_wrap=True,
+            )
 
 
 @roadmap_app.command("schema")

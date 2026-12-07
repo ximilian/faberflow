@@ -45,7 +45,7 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `-y, --yes` | off | Erase all sessions (or `--session`): worktrees, `faberflow/*` branches, `state.db` (with WAL/SHM), the operation journal, logs and the session pointer, so the next `run` starts fresh. Keeps config, roadmap, prompts, the base branch and the `state.db` link. Asks for confirmation unless `--yes` |
 | `version` (any) | none | | Print the version (with the git commit hash on development builds) |
 | `help` (any) | `[topic or command...]` | overview | Show this guide; a topic name shows that topic, a command name shows its `--help`. Topics win over command names (`help roadmap` is the topic; use `roadmap --help` for the group) |
-| `roadmap init` (any) | `[file]` | `.faberflow/roadmap.yaml` | Where to write the template |
+| `roadmap init` (any) | `[file]` | `.faberflow/roadmap.yaml` | Where to write the template; only `.faberflow/roadmap*.yaml` is discovered by `roadmap status` and the default `roadmap run`, other names print a hint |
 | | `--force` | off | Overwrite an existing file |
 | `roadmap schema` (any) | `-o, --output <file>` | stdout | Write the JSON Schema to a file |
 | `roadmap check` (any) | `[file]` | `.faberflow/roadmap.yaml` | Roadmap to validate |
