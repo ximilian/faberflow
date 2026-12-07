@@ -1833,7 +1833,9 @@ def _load_roadmaps(
             roadmap = load_roadmap(path)
         except RoadmapError as exc:
             error = RoadmapError(f"{path}: {exc}")
-            console.print(f"[yellow]warning:[/] skipped {error}")
+            console.print(
+                f"[yellow]warning:[/] skipped {error}", soft_wrap=True
+            )
             continue
         owner = owner_of.get(roadmap.milestone_id)
         if owner is not None:
@@ -1841,7 +1843,8 @@ def _load_roadmaps(
             # the same id would silently share state; keep the first.
             console.print(
                 f"[yellow]warning:[/] skipped {path}: milestone_id "
-                f"{roadmap.milestone_id!r} is already defined in {owner}"
+                f"{roadmap.milestone_id!r} is already defined in {owner}",
+                soft_wrap=True,
             )
             continue
         owner_of[roadmap.milestone_id] = path
