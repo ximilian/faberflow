@@ -45,6 +45,7 @@ from faberflow.workshop import (
     build_wheel,
     find_source_checkout,
     install_into_sandbox,
+    open_shell,
     preflight_orphan_check,
     project_state_slug,
     sandbox_uri,
@@ -496,6 +497,73 @@ def test_install_only_touches_the_installed_faberflow(
     assert any("refreshed prompt templates: builder.md" in m for m in messages)
     assert "write_whole_file" in stale_prompt.read_text()
     assert (project.prompts_dir / "task_review.md").is_file()
+
+
+def test_open_shell_and_cli_command(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(project)
+    opened: list[str] = []
+
+    class Shell(FakeWorkshop):
+        def shell(self, name: str) -> int:
+            opened.append(name)
+            return 3
+
+    assert open_shell(project, config, Shell(project.root, "Ready")) == 3
+    assert opened == ["faberflow"]
+
+    class Missing(Shell):
+        def available(self) -> bool:
+            return False
+
+    with pytest.raises(WorkshopError, match="not installed"):
+        open_shell(project, config, Missing(project.root, "Ready"))
+    with pytest.raises(WorkshopError, match=r"not running.*bootstrap"):
+        open_shell(project, config, Shell(project.root, "Stopped"))
+    with pytest.raises(WorkshopError, match=r"missing.*bootstrap"):
+        open_shell(project, config, Shell(project.root))
+    assert opened == ["faberflow"]
+
+    nested = project.root / "src" / "pkg"
+    nested.mkdir(parents=True)
+    monkeypatch.chdir(nested)
+    monkeypatch.setattr(
+        "faberflow.workshop.WorkshopClient",
+        lambda root: Shell(root, "Ready"),
+    )
+    res = runner.invoke(app, ["shell"])
+    assert res.exit_code == 3, res.output
+    assert opened == ["faberflow", "faberflow"]
+
+    monkeypatch.setattr(
+        "faberflow.workshop.WorkshopClient",
+        lambda root: Shell(root, "Stopped"),
+    )
+    res = runner.invoke(app, ["shell"])
+    assert res.exit_code == 1
+    assert "not running" in res.output
+
+
+def test_workshop_client_shell_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(
+        argv: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 7)
+
+    monkeypatch.setattr("faberflow.workshop.subprocess.run", fake_run)
+    assert WorkshopClient(tmp_path).shell("dev") == 7
+    assert calls == [
+        (
+            ["workshop", "--project", str(tmp_path), "shell", "dev"],
+            {"check": False},
+        )
+    ]
 
 
 def test_sandbox_uri_and_cli_command(

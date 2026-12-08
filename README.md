@@ -38,7 +38,7 @@ Faberflow is licensed under GPL-3.0-or-later.
 ```bash
 faberflow init                # host: scaffold .faberflow/ (config, style guide, prompts, docs)
 faberflow bootstrap           # host: create the Workshop, link sandbox-local state
-workshop shell faberflow      # enter the sandbox
+faberflow shell               # enter the sandbox (from any project subfolder)
 export OPENAI_API_KEY=...     # or OPENROUTER_API_KEY / COPILOT_GITHUB_TOKEN
 faberflow run -s invoice-export -o "Export an invoice as CSV, one row per line item"
 ```
@@ -47,7 +47,7 @@ Main commands (the full list with every option is `faberflow help commands`):
 
 | Command | Purpose |
 | --- | --- |
-| `init`, `bootstrap`, `install`, `uri` | Set up a project and its sandbox (host) |
+| `init`, `bootstrap`, `install`, `shell`, `uri` | Set up a project and its sandbox (host) |
 | `run`, `run --resume`, `sessions`, `status` | Run, unblock, list and inspect sessions |
 | `doctor` | Diagnose a session's state and logs; redacted Markdown export |
 | `cost` | Billed LLM cost per task, phase, agent, model or run, or per roadmap feature |

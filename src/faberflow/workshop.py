@@ -53,6 +53,11 @@ class WorkshopClient:
             raise WorkshopError(f"workshop {' '.join(args)} failed: {output}")
         return proc
 
+    def shell(self, name: str) -> int:
+        """Interactive shell: stdio must stay attached, so no capture."""
+        argv = [self.binary, "--project", str(self.project), "shell", name]
+        return subprocess.run(argv, check=False).returncode
+
     def info(self, name: str) -> dict[str, str] | None:
         proc = self.run("info", name, check=False)
         if proc.returncode != 0:
@@ -374,6 +379,27 @@ def install_into_sandbox(
             "run `faberflow bootstrap` first"
         )
     install_faberflow(paths, config, client, report, builder)
+
+
+def open_shell(
+    paths: ProjectPaths,
+    config: FaberflowConfig,
+    client: WorkshopClient | None = None,
+) -> int:
+    """Open the sandbox shell for this project; return its exit code."""
+    client = client or WorkshopClient(paths.root)
+    name = config.sandbox.name
+    if not client.available():
+        raise WorkshopError(
+            "the `workshop` CLI is not installed (snap install workshop)"
+        )
+    status = client.status(name)
+    if status is None or status.lower() not in ("ready", "waiting"):
+        raise WorkshopError(
+            f"workshop {name!r} is not running ({status or 'missing'}); "
+            "run `faberflow bootstrap` first"
+        )
+    return client.shell(name)
 
 
 def sandbox_uri(

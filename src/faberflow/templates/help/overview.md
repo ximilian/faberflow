@@ -24,7 +24,7 @@ integration branch that you merge yourself.
 | host    | `git merge --no-ff <prefix>/<id>/integration` | Land the result yourself                        |
 | sandbox | `faberflow gc -y`                   | Drop worktrees of finished sessions                       |
 
-*host* commands run on your machine; *sandbox* commands run inside `workshop shell <name>`.
+*host* commands run on your machine; *sandbox* commands run inside `faberflow shell`.
 
 ## Help topics
 

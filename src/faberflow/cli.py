@@ -242,7 +242,7 @@ def init(
 
 @app.command(
     epilog=(
-        "Next: workshop shell <sandbox.name>, then faberflow run. "
+        "Next: faberflow shell, then faberflow run. "
         "See: faberflow help environment."
     )
 )
@@ -257,7 +257,7 @@ def bootstrap() -> None:
         run_bootstrap(paths, config, lambda msg: console.print(f"• {msg}"))
         console.print(
             "\nEnter the sandbox with "
-            f"[bold]workshop shell {config.sandbox.name}[/] (or open in "
+            "[bold]faberflow shell[/] (or open in "
             "VS Code with [bold]code --folder-uri $(faberflow uri)[/]), "
             'then run [bold]faberflow run -s <session> -o "<objective>"[/].'
         )
@@ -269,7 +269,7 @@ def bootstrap() -> None:
         )
 
 
-@app.command(epilog="Next: workshop shell <sandbox.name>, then faberflow run.")
+@app.command(epilog="Next: faberflow shell, then faberflow run.")
 def install() -> None:
     """\\[host] Install this Faberflow build into the running sandbox only."""
     from faberflow.config import load_config
@@ -306,6 +306,19 @@ def uri(
         paths = ProjectPaths.discover()
         config = load_config(paths)
         console.print(sandbox_uri(paths, config, ssh=ssh))
+
+
+@app.command(epilog="Next: faberflow run.")
+def shell() -> None:
+    """\\[host] Open the sandbox shell for this project from any subfolder."""
+    from faberflow.config import load_config
+    from faberflow.workshop import open_shell
+
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        config = load_config(paths)
+        code = open_shell(paths, config)
+    raise typer.Exit(code)
 
 
 # ------------------------------------------------------- sandbox commands
