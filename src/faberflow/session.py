@@ -69,6 +69,12 @@ class BlockedTask:
 
     @property
     def actions(self) -> list[str]:
+        base = self._base_actions()
+        if self.is_interrupt and self.recovery not in _NO_BASE_SYNC:
+            base.insert(base.index("abort"), "sync-base")
+        return base
+
+    def _base_actions(self) -> list[str]:
         if not self.is_interrupt:
             return ["retry", "abort"]
         if self.recovery in (
@@ -86,6 +92,17 @@ class BlockedTask:
             return ["resume", "retry", "replan", "abort"]
         return ["resume", "retry", "abort"]
 
+
+# No base fix can help before the task has a start commit (dependency setup),
+# an infrastructure pause only re-verifies, and an interrupted or rejected
+# agent run leaves the worktree uncertain.
+_NO_BASE_SYNC = (
+    RecoveryKind.INFRA,
+    RecoveryKind.HALTED,
+    RecoveryKind.DEPENDENCY_MERGE,
+    RecoveryKind.UNCERTAIN_OPERATION,
+    RecoveryKind.PROVIDER_REJECTED,
+)
 
 # Blockers the plan may have caused, so revising it can remove them: the
 # builder's own roadblock reports, and checks that exhausted the retries

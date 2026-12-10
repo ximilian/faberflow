@@ -939,6 +939,38 @@ def test_run_resume_syncs_the_base_branch_into_selected_tasks(
     assert "not paused at the blocker gate: t-add" in result.output
 
 
+def test_run_resume_syncs_from_the_task_prompt_then_resumes(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
+    monkeypatch.setattr(
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
+    fake_suite.roadblocks["t-mul"] = ("environment", "needs calc/helper.py")
+    _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
+    runner.invoke(app, ["run", "-s", "cli-sync-one", "-o", "Add"])
+    (project.root / "calc/helper.py").write_text("HELP = 1\n")
+    git(project.root, "add", "calc/helper.py")
+    git(project.root, "commit", "-q", "-m", "fix: helper")
+
+    answers = iter(["sync-base", "resume"])
+    asked = _scripted_questionary(
+        monkeypatch,
+        {
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-mul": lambda _choices: next(answers),
+            "Approve integration?": "approve",
+        },
+    )
+    result = runner.invoke(app, ["run", "--resume"])
+    assert "t-mul: synced" in result.output
+    # The prompt comes back after the sync, so the task can be resumed.
+    assert [a.startswith("Action for t-mul") for a in asked].count(True) == 2
+    worktree = project.task_worktree("cli-sync-one", "t-mul")
+    assert (worktree / "calc/helper.py").is_file()
+
+
 def test_cancelling_retry_guidance_does_not_resume_task(
     project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1183,24 +1215,33 @@ def test_planning_failure_gate_offers_retry(
     [
         (False, None, ["retry", "abort"]),
         # Checks that used up their retries may stem from the plan.
-        (True, None, ["resume", "retry", "replan", "abort"]),
+        (True, None, ["resume", "retry", "replan", "sync-base", "abort"]),
         (True, RecoveryKind.INFRA, ["resume", "abort"]),
-        (True, RecoveryKind.TEST_MUTATION, ["resume", "retry", "abort"]),
+        (
+            True,
+            RecoveryKind.TEST_MUTATION,
+            ["resume", "retry", "sync-base", "abort"],
+        ),
         (True, RecoveryKind.UNCERTAIN_OPERATION, ["retry", "abort"]),
+        (True, RecoveryKind.DEPENDENCY_MERGE, ["resume", "abort"]),
         (True, RecoveryKind.PROVIDER_REJECTED, ["retry", "abort"]),
         # A roadblock or an inconclusive review is a human's call either way;
         # a roadblock may also need the plan revised.
         (
             True,
             RecoveryKind.ENVIRONMENT_ROADBLOCK,
-            ["resume", "retry", "replan", "abort"],
+            ["resume", "retry", "replan", "sync-base", "abort"],
         ),
         (
             True,
             RecoveryKind.PLAN_ROADBLOCK,
-            ["resume", "retry", "replan", "abort"],
+            ["resume", "retry", "replan", "sync-base", "abort"],
         ),
-        (True, RecoveryKind.REVIEW_EXHAUSTED, ["resume", "retry", "abort"]),
+        (
+            True,
+            RecoveryKind.REVIEW_EXHAUSTED,
+            ["resume", "retry", "sync-base", "abort"],
+        ),
     ],
 )
 def test_blocked_task_actions(

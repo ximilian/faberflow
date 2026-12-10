@@ -1013,7 +1013,13 @@ def test_an_environment_roadblock_stops_dispatch_of_dependants(
 
     (blocked,) = list_blocked_tasks(graphs, saver, SESSION)
     assert blocked.recovery is RecoveryKind.ENVIRONMENT_ROADBLOCK
-    assert blocked.actions == ["resume", "retry", "replan", "abort"]
+    assert blocked.actions == [
+        "resume",
+        "retry",
+        "replan",
+        "sync-base",
+        "abort",
+    ]
     resume_task(graphs, blocked, HumanDecision(action="resume"))
     continue_master(graphs, SESSION)
 

@@ -1124,7 +1124,9 @@ def _blocked_choices(
     return choices
 
 
-def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
+def _prompt_and_resume_one(
+    graphs: Graphs, saver: SqliteSaver, choice: BlockedTask
+) -> None:
     import questionary
 
     from faberflow.session import scratchpad_text
@@ -1138,12 +1140,19 @@ def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
         console.print(
             Panel(Text(notes), title=f"Builder's scratchpad: {choice.task_id}")
         )
-    action = questionary.select(
-        f"Action for {choice.task_id} ({choice.retries}):",
-        choices=choice.actions,
-    ).ask()
-    if action is None:
-        return
+    while True:
+        action = questionary.select(
+            f"Action for {choice.task_id} ({choice.retries}):",
+            choices=choice.actions,
+        ).ask()
+        if action is None:
+            return
+        if action != "sync-base":
+            break
+        # Syncing decides nothing: ask again so the task can be resumed.
+        _sync_and_report(
+            graphs, saver, choice.thread_id.split(":task:")[0], [choice.task_id]
+        )
     feedback = ""
     if action == "replan":
         from faberflow.session import request_replan
@@ -1233,7 +1242,7 @@ def _resume_blocked(
         ):
             _resume_one(graphs, task, HumanDecision(action="resume"))
         return
-    _prompt_and_resume_one(graphs, choice)
+    _prompt_and_resume_one(graphs, saver, choice)
 
 
 ResumeOpt = Annotated[

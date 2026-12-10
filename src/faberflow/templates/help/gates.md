@@ -100,8 +100,9 @@ Task worktrees start from the base branch as it was when the session was planned
 commit there later does not reach them by itself. While execution is blocked, bring it into the
 blocked tasks you choose without re-planning:
 
-- `faberflow run --resume` and pick *Sync fixes from `<base>` into blocked tasks*; every blocked
-  task is preselected, untick the ones to leave alone; or
+- `faberflow run --resume`, pick the task and choose `sync-base` (the prompt returns so you can
+  then `resume` it); or pick *Sync fixes from `<base>` into blocked tasks* to sync several at once
+  (every blocked task is preselected, untick the ones to leave alone); or
 - `faberflow sync-base [<task_id>...] [-s <session>]` (no task id: every blocked task).
 
 For each task, the base branch's current commit is merged into the task's start (so the scope and
@@ -110,7 +111,9 @@ into the task branch. The builder's committed and uncommitted work and its notes
 branch is never written, and syncing twice is a no-op. Nothing is approved: choose `resume` or
 `retry` for each synced task afterwards, and it is verified and reviewed as usual.
 
-Only tasks paused at the blocker gate can be synced. Finished tasks keep their approved commit;
+Only commits count: uncommitted edits on the base branch are not synced. `sync-base` is not
+offered for infrastructure pauses, dependency-merge pauses or interrupted agent runs. Only tasks
+paused at the blocker gate can be synced. Finished tasks keep their approved commit;
 tasks that depend on a synced task receive the fix when they merge it. A merge conflict in a file
 the task owns, or with its uncommitted edits, leaves the task unchanged and is reported; resolve it
 (or `replan`) instead.
