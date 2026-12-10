@@ -1051,7 +1051,6 @@ def _drive(
 
 
 _RESUME_ALL = "__resume_all__"
-_SYNC_BASE = "__sync_base__"
 _ENVIRONMENT_RECOVERIES = ("infra", "halted")
 
 
@@ -1087,9 +1086,7 @@ def _resume_one(
 
 
 def _blocked_choices(
-    blocked: list[BlockedTask],
-    environment: list[BlockedTask],
-    base_branch: str = "",
+    blocked: list[BlockedTask], environment: list[BlockedTask]
 ) -> list[questionary.Choice]:
     import questionary
 
@@ -1103,13 +1100,6 @@ def _blocked_choices(
         )
         for b in blocked
     ]
-    if base_branch and any(b.is_interrupt for b in blocked):
-        choices.append(
-            questionary.Choice(
-                title=f"Sync fixes from {base_branch} into blocked tasks",
-                value=_SYNC_BASE,
-            )
-        )
     if len(environment) > 1:
         choices.insert(
             0,
@@ -1217,23 +1207,10 @@ def _resume_blocked(
         console.print("No blocked tasks.")
         return
     environment = [b for b in blocked if b.recovery in _ENVIRONMENT_RECOVERIES]
-    base_branch = graphs.runtime.config.git.base_branch
     choice: BlockedTask | str | None = questionary.select(
-        "Select a blocked task:",
-        choices=_blocked_choices(blocked, environment, base_branch),
+        "Select a blocked task:", choices=_blocked_choices(blocked, environment)
     ).ask()
     if choice is None:
-        return
-    if choice == _SYNC_BASE:
-        candidates = [b.task_id for b in blocked if b.is_interrupt]
-        selected = questionary.checkbox(
-            f"Merge the current {base_branch} into which tasks?",
-            choices=[
-                questionary.Choice(t, value=t, checked=True) for t in candidates
-            ],
-        ).ask()
-        if selected:
-            _sync_and_report(graphs, saver, session_id, selected)
         return
     if isinstance(choice, str):
         # The tasks that hit the error re-verify first; the rest follow.

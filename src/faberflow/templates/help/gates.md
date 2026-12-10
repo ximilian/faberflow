@@ -101,8 +101,7 @@ commit there later does not reach them by itself. While execution is blocked, br
 blocked tasks you choose without re-planning:
 
 - `faberflow run --resume`, pick the task and choose `sync-base` (the prompt returns so you can
-  then `resume` it); or pick *Sync fixes from `<base>` into blocked tasks* to sync several at once
-  (every blocked task is preselected, untick the ones to leave alone); or
+  then `resume` it); or
 - `faberflow sync-base [<task_id>...] [-s <session>]` (no task id: every blocked task).
 
 For each task, the base branch's current commit is merged into the task's start (so the scope and
