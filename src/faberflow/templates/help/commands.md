@@ -2,7 +2,7 @@
 
 `faberflow --help` and `faberflow <command> --help` print the same options. Commands marked *host*
 run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mutating commands
-(`run`, `gc`, `reset`, `reset-worktree`, `roadmap run`) take the project lock; a second one fails with a
+(`run`, `gc`, `reset`, `reset-worktree`, `sync-base`, `roadmap run`) take the project lock; a second one fails with a
 "project busy" error.
 
 `--session/-s <id>` is shared by several commands: a session id (letters, digits, `-`, `_`; at most
@@ -19,8 +19,14 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `shell` (host) | none | | Open `workshop shell` for the configured sandbox of the project containing the current directory (any subfolder works). Fails if the sandbox is not running (run `bootstrap` first); exits with the shell's exit code |
 | `run` (sandbox) | `-s, --session <id>` | last session, else asked | Session to start or continue |
 | | `-o, --objective <text>` | asked for a new session | Feature goal for a new session |
+| | `--objective-file <file>` | | Read the objective of a new session from a UTF-8 file (at most 64 KiB, not empty). Cannot be combined with `-o`; fails if the session already exists |
+| | `--non-interactive` | off | Never prompt (not even for a missing session id or objective). Runs to the next stop, prints the `status --json` document on stdout (human output goes to stderr) and exits with the code of the stop (table below). Gates are never answered |
+| | `--decision <action>` | | Answer the pending `task_approval` or `integration` gate without a prompt, then drive as `--non-interactive`. Needs an existing session; implies `--non-interactive`. The action must be in the gate's `allowed_actions`, else exit 2 and nothing changes |
+| | `--gate <name>` | | With `--decision`: exit 2, nothing changed, unless this is the pending gate (guards against answering a stale gate) |
+| | `--feedback-file <file>` | | With `--decision`: UTF-8 feedback (at most 64 KiB); required for `reject` and `retry` |
 | | `--resume` | off | List blocked task threads and resume / retry / replan / abort one (`replan` revises the plan and keeps unchanged finished tasks; see `faberflow help gates`); with several environment-blocked tasks, also *Resume all*. `run` exits 1 when tests cannot run |
 | `status` (sandbox) | `-s, --session <id>` | last session | Active node, pending approvals, per-task table. The Usage line shows the session total, then tasks and planning/docs (logs-based; see `cost` for the ledger) |
+| | `--json` | off | Print one versioned JSON document instead (`schema`, `session_id`, `objective`, `phase`, `active_node`, `stop`, `gate`, `integration`, `tasks`, `usage`); read-only |
 | `sessions` (sandbox) | none | | List all sessions in `state.db` (`*` marks the current session), their phase, active node, task counts and objective |
 | `cost` (any) | `-s, --session <id>` | last session | Billed LLM cost of one session from the ledger: one row per task (build, review, other phases), plus calls, tokens, cached reads and failed operations; rows add up to the total. Without a task it lists "(not in a task)" for planning and docs |
 | | `--all` | off | Every session in the ledger, instead of one (cannot be combined with `-s`) |
@@ -42,6 +48,8 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch, thread, scratchpad and pending roadblock are discarded |
 | | `-s, --session <id>` | last session | Session the task belongs to |
 | | `-y, --yes` | off | Skip the confirmation prompt |
+| `sync-base` (sandbox) | `[task_id...]` | every blocked task | Blocked tasks that receive the base branch's current commit (merged into their start and branch; work and notes kept). Exit code 1 if any task could not be synced |
+| | `-s, --session <id>` | last session | Session the tasks belong to |
 | `reset` (sandbox) | `-s, --session <id>` | all sessions | Erase only `<id>` (its worktrees, branches, checkpoints, operation journal entries, logs and matching session pointer) instead of all sessions |
 | | `-y, --yes` | off | Erase all sessions (or `--session`): worktrees, `faberflow/*` branches, `state.db` (with WAL/SHM), the operation journal, logs and the session pointer, so the next `run` starts fresh. Keeps config, roadmap, prompts, the base branch and the `state.db` link. Asks for confirmation unless `--yes` |
 | `version` (any) | none | | Print the version (with the git commit hash on development builds) |
@@ -57,10 +65,32 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | `completion install` (any) | `[shell]` | detected shell | Install tab completion (`bash`, `zsh`, `fish`, `powershell`, `pwsh`); restart the shell afterwards |
 | `completion show` (any) | `[shell]` | detected shell | Print the completion script instead of installing it |
 
+## Headless exit codes and status JSON
+
+`run --non-interactive` and `run --decision` print exactly the `status --json` document and exit with:
+
+| `stop` | Exit | Meaning |
+| --- | --- | --- |
+| `finished` | 0 | Session completed; the integration branch is at the verified commit |
+| `gate` | 10 | Waiting at a gate; `gate.name` is `task_approval`, `integration`, `merge_conflict` or `verification` |
+| `blocked` | 11 | Tasks are blocked; a person runs `faberflow run --resume` |
+| `environment` | 12 | Tests cannot run; fix the environment, then `run --resume` |
+| `aborted` | 13 | The session was aborted |
+| (none) | 1 / 2 | Error / usage error (no JSON); a rejected `--decision` is a usage error |
+
+`gate.headless` is true for `task_approval` and `integration`, the only gates `--decision` answers;
+`merge_conflict` and `verification` are informational and need an interactive `run`. `gate.payload`
+holds the plan and test plans (with `plan_diagnostics`) for `task_approval`, and the branch,
+worktree, verified commit and merged tasks for `integration`. `phase` is the session phase
+(`planning`, `awaiting_approval`, `executing`, `reconciling`, `documenting`, `awaiting_integration`,
+`completed`, `aborted`). Free text taken from tool output is redacted; credentials are never included.
+If a run dies after recording a decision, rerunning `run --non-interactive` continues it without
+applying it again.
+
 ## Shell completion
 
 Run `faberflow completion install` once. Tab completes commands, options and help topics anywhere. In a project, it also completes session ids
-(`--session/-s`, `reset --session`), task ids (`reset-worktree <task_id>`, `doctor --task`) and the
+(`--session/-s`, `reset --session`), task ids (`reset-worktree <task_id>`, `sync-base`, `doctor --task`) and the
 words after `help`. Sessions and tasks come from `.faberflow/logs/` and `.faberflow/worktrees/`, so they
 work outside the sandbox too. Tasks belong to the `--session` typed before them, else to the last session.
 

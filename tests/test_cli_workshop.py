@@ -896,6 +896,49 @@ def test_run_resume_replan_revises_the_plan_and_keeps_finished_work(
     assert "expose the state" in architect[-1]
 
 
+def test_run_resume_syncs_the_base_branch_into_selected_tasks(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
+    monkeypatch.setattr(
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
+    fake_suite.roadblocks["t-mul"] = ("environment", "needs calc/helper.py")
+    _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
+    result = runner.invoke(app, ["run", "-s", "cli-sync", "-o", "Add"])
+    assert result.exit_code == 1 and "Tests cannot run" in result.output
+    (project.root / "calc/helper.py").write_text("HELP = 1\n")
+    git(project.root, "add", "calc/helper.py")
+    git(project.root, "commit", "-q", "-m", "fix: helper")
+
+    offered: list[list[str]] = []
+
+    def checkbox(message: str, choices: list, **_: object) -> _Answer:
+        offered.append([c.value for c in choices])
+        return _Answer(["t-mul"])
+
+    monkeypatch.setattr("questionary.checkbox", checkbox)
+    _scripted_questionary(
+        monkeypatch,
+        {"Select a blocked task:": lambda choices: choices[-1].value},
+    )
+    result = runner.invoke(app, ["run", "--resume"])
+    # Still blocked until the task is resumed, so the run reports it again.
+    assert result.exit_code == 1, result.output
+    assert offered == [["t-mul"]]
+    assert "t-mul: synced" in result.output
+    worktree = project.task_worktree("cli-sync", "t-mul")
+    assert (worktree / "calc/helper.py").is_file()
+
+    result = runner.invoke(app, ["sync-base"])
+    assert result.exit_code == 0, result.output
+    assert "t-mul: current" in result.output
+    result = runner.invoke(app, ["sync-base", "t-add"])
+    assert result.exit_code == 1
+    assert "not paused at the blocker gate: t-add" in result.output
+
+
 def test_cancelling_retry_guidance_does_not_resume_task(
     project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1177,6 +1220,15 @@ def test_blocked_choice_title_is_single_line() -> None:
     assert choice.title.startswith(
         "t · gate · Automatic test repair was rejected. Independent review:"
     )
+
+
+def test_sync_choice_is_offered_only_for_paused_tasks() -> None:
+    paused = BlockedTask("t", "s:task:t", "gate", True, "", "")
+    failed = BlockedTask("u", "s:task:u", "node", False, "", "")
+    titles = [c.title for c in cli._blocked_choices([paused], [], "main")]
+    assert titles[-1] == "Sync fixes from main into blocked tasks"
+    assert len(cli._blocked_choices([failed], [], "main")) == 1
+    assert len(cli._blocked_choices([paused], [])) == 1
 
 
 def test_invalid_state_reports_the_validation_error(

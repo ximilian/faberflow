@@ -437,6 +437,7 @@ def _ask_task_approval(
 ) -> HumanDecision | None:
     import questionary
 
+    from faberflow.graph import GATE_TASK_APPROVAL
     from faberflow.state import HumanDecision
 
     if state.plan is None:
@@ -450,7 +451,8 @@ def _ask_task_approval(
             )
         )
         action = questionary.select(
-            "Retry planning?", choices=["retry", "abort"]
+            "Retry planning?",
+            choices=_gate_actions(GATE_TASK_APPROVAL, state),
         ).ask()
         if action is None:
             return None
@@ -461,7 +463,7 @@ def _ask_task_approval(
                 return None
         return HumanDecision(action=action, feedback=feedback)
     _render_plan(state, usage=usage)
-    choices = ["approve", "reject", "abort"]
+    choices = _gate_actions(GATE_TASK_APPROVAL, state)
     if not state.test_plans:
         # Approval needs a valid test plan for every task.
         console.print(
@@ -472,7 +474,6 @@ def _ask_task_approval(
                 border_style="red",
             )
         )
-        choices = ["reject", "abort"]
     action = questionary.select("Approve the task plan?", choices=choices).ask()
     if action is None:
         return None
@@ -573,6 +574,7 @@ def _ask_integration(
 ) -> HumanDecision | None:
     import questionary
 
+    from faberflow.graph import GATE_INTEGRATION
     from faberflow.state import HumanDecision
 
     usage_line = f"Usage: {escape(usage)}\n" if usage else ""
@@ -591,7 +593,8 @@ def _ask_integration(
         )
     )
     action = questionary.select(
-        "Approve integration?", choices=["approve", "abort"]
+        "Approve integration?",
+        choices=_gate_actions(GATE_INTEGRATION, state),
     ).ask()
     return HumanDecision(action=action) if action else None
 
@@ -599,6 +602,7 @@ def _ask_integration(
 def _ask_verification(state: MasterState) -> HumanDecision | None:
     import questionary
 
+    from faberflow.graph import GATE_VERIFICATION
     from faberflow.state import HumanDecision
 
     result = state.latest_test_result
@@ -615,7 +619,9 @@ def _ask_verification(state: MasterState) -> HumanDecision | None:
     )
     if result and result.output:
         console.print(Panel(result.output, title="Latest unit test output"))
-    action = questionary.select("Action:", choices=["retry", "abort"]).ask()
+    action = questionary.select(
+        "Action:", choices=_gate_actions(GATE_VERIFICATION, state)
+    ).ask()
     return HumanDecision(action=action) if action else None
 
 
@@ -638,6 +644,259 @@ def _ask_gate(
     if node == GATE_VERIFICATION:
         return _ask_verification(state)
     return None
+
+
+_GATE_STOP_EXIT = {
+    "finished": 0,
+    "gate": 10,
+    "blocked": 11,
+    "environment": 12,
+    "aborted": 13,
+}
+_STATUS_SCHEMA = 1
+_MAX_TEXT_FILE_BYTES = 64 * 1024
+_MAX_DETAIL_CHARS = 4000
+
+
+def _gate_name(node: str) -> str:
+    from faberflow.graph import (
+        GATE_INTEGRATION,
+        GATE_MERGE_CONFLICT,
+        GATE_TASK_APPROVAL,
+        GATE_VERIFICATION,
+    )
+
+    return {
+        GATE_TASK_APPROVAL: "task_approval",
+        GATE_INTEGRATION: "integration",
+        GATE_MERGE_CONFLICT: "merge_conflict",
+        GATE_VERIFICATION: "verification",
+    }.get(node, "")
+
+
+def _headless_gates() -> tuple[str, ...]:
+    from faberflow.graph import GATE_INTEGRATION, GATE_TASK_APPROVAL
+
+    return (GATE_TASK_APPROVAL, GATE_INTEGRATION)
+
+
+def _gate_actions(node: str, state: MasterState) -> list[str]:
+    """Actions a gate accepts; shared by the prompts and the headless path."""
+    from faberflow.graph import (
+        GATE_INTEGRATION,
+        GATE_MERGE_CONFLICT,
+        GATE_TASK_APPROVAL,
+        GATE_VERIFICATION,
+    )
+
+    if node == GATE_TASK_APPROVAL:
+        if state.plan is None:
+            return ["retry", "abort"]
+        if not state.test_plans:
+            # Approval needs a valid test plan for every task.
+            return ["reject", "abort"]
+        return ["approve", "reject", "abort"]
+    if node == GATE_INTEGRATION:
+        return ["approve", "abort"]
+    if node == GATE_VERIFICATION:
+        return ["retry", "abort"]
+    if node == GATE_MERGE_CONFLICT:
+        return _conflict_panel(state)[1]
+    return []
+
+
+def _stop_kind(state: MasterState, pending: tuple[str, ...]) -> str:
+    from faberflow.graph import GATE_BLOCKED_TASKS, GATE_DECISION_FIELD
+    from faberflow.graph.master_graph import environment_blocked
+    from faberflow.state import MasterPhase
+
+    if not pending:
+        return "aborted" if state.phase is MasterPhase.ABORTED else "finished"
+    node = pending[0]
+    if node in GATE_DECISION_FIELD:
+        return "gate"
+    if node == GATE_BLOCKED_TASKS:
+        return "environment" if environment_blocked(state.tasks) else "blocked"
+    return "running"
+
+
+def _gate_payload(rt: Runtime, state: MasterState, node: str) -> dict[str, Any]:
+    from faberflow.doctor import redact
+    from faberflow.graph import (
+        GATE_INTEGRATION,
+        GATE_MERGE_CONFLICT,
+        GATE_TASK_APPROVAL,
+    )
+
+    def text(value: str) -> str:
+        return redact(value, rt.config, rt.paths.root)[-_MAX_DETAIL_CHARS:]
+
+    if node == GATE_TASK_APPROVAL:
+        return {
+            "plan": state.plan.model_dump(mode="json") if state.plan else None,
+            "test_plans": [p.model_dump(mode="json") for p in state.test_plans],
+            "plan_diagnostics": text(state.plan_diagnostics),
+        }
+    if node == GATE_INTEGRATION:
+        return {
+            "branch": state.integration_branch,
+            "worktree": state.integration_path,
+            "verified_commit": state.verified_commit,
+            "merged": list(state.merged),
+        }
+    conflict = state.merge_conflict
+    payload: dict[str, Any] = {
+        "worktree": state.integration_path,
+        "task_id": conflict.task_id if conflict else "",
+        "files": list(conflict.files) if conflict else [],
+        "details": text(conflict.details if conflict else ""),
+    }
+    if node != GATE_MERGE_CONFLICT:
+        result = state.latest_test_result
+        payload["outcome"] = str(result.outcome) if result else ""
+        payload["details"] = text(result.output if result else "")
+    return payload
+
+
+def _task_node(graphs: Graphs, state: MasterState, task_id: str) -> str:
+    from faberflow.graph import thread_config
+
+    snapshot = graphs.task.get_state(
+        thread_config(task_thread_id(state.session_id, task_id))
+    )
+    if not snapshot.values:
+        return "-"
+    return snapshot.next[0] if snapshot.next else "done"
+
+
+def _status_document(
+    rt: Runtime,
+    graphs: Graphs,
+    session_id: str,
+    state: MasterState,
+    pending: tuple[str, ...],
+) -> dict[str, Any]:
+    from faberflow.audit import session_usage
+    from faberflow.doctor import redact
+
+    node = pending[0] if pending else ""
+    stop = _stop_kind(state, pending)
+    cost = session_usage(rt.paths.session_logs(session_id)).cost_usd
+    document: dict[str, Any] = {
+        "schema": _STATUS_SCHEMA,
+        "session_id": session_id,
+        "objective": state.objective,
+        "phase": str(state.phase),
+        "active_node": node,
+        "stop": stop,
+        "gate": None,
+        "integration": None,
+        "tasks": [
+            {
+                "id": task_id,
+                "status": str(record.status),
+                "node": _task_node(graphs, state, task_id),
+                "error": redact(record.error or "", rt.config, rt.paths.root)[
+                    :_MAX_DETAIL_CHARS
+                ],
+            }
+            for task_id, record in state.tasks.items()
+        ],
+        "usage": {"cost_usd": cost},
+    }
+    if stop == "gate":
+        document["gate"] = {
+            "name": _gate_name(node),
+            "allowed_actions": _gate_actions(node, state),
+            "headless": node in _headless_gates(),
+            "payload": _gate_payload(rt, state, node),
+        }
+    if state.integration_branch:
+        document["integration"] = {
+            "branch": state.integration_branch,
+            "verified_commit": state.verified_commit,
+            "merged": list(state.merged),
+        }
+    return document
+
+
+def _read_text_file(path: Path, what: str, *, required: bool = True) -> str:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(_MAX_TEXT_FILE_BYTES + 1)
+        text = data.decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise typer.BadParameter(f"cannot read {what} {path}: {exc}") from None
+    if len(data) > _MAX_TEXT_FILE_BYTES:
+        raise typer.BadParameter(
+            f"{what} {path} is larger than {_MAX_TEXT_FILE_BYTES // 1024} KiB"
+        )
+    if required and not text:
+        raise typer.BadParameter(f"{what} {path} is empty")
+    return text
+
+
+@contextmanager
+def _human_output_on_stderr() -> Iterator[None]:
+    """Keep stdout free for the one JSON document of a headless run."""
+    console.stderr = True
+    try:
+        yield
+    finally:
+        console.stderr = False
+
+
+def _emit_stop(graphs: Graphs, session_id: str) -> None:
+    rt = graphs.runtime
+    assert rt is not None
+    state, pending = _master_state(graphs, session_id)
+    assert state is not None
+    document = _status_document(rt, graphs, session_id, state, pending)
+    typer.echo(json.dumps(document, indent=2))
+    raise typer.Exit(_GATE_STOP_EXIT.get(document["stop"], 1))
+
+
+def _apply_headless_decision(
+    graphs: Graphs,
+    session_id: str,
+    state: MasterState,
+    pending: tuple[str, ...],
+    action: str,
+    gate: str | None,
+    feedback: str,
+) -> None:
+    from faberflow.graph import GATE_DECISION_FIELD
+    from faberflow.progress import LiveActivity, format_node
+    from faberflow.session import apply_gate_decision, continue_master
+    from faberflow.state import HumanDecision
+
+    node = pending[0] if pending else ""
+    if gate and gate != _gate_name(node):
+        raise typer.BadParameter(
+            f"--gate {gate!r} does not match the pending gate "
+            f"{_gate_name(node) or node or 'none (finished)'!r}"
+        )
+    if node not in _headless_gates():
+        raise typer.BadParameter(
+            f"no headless gate is pending (at {node or 'finished'}); "
+            "only task_approval and integration accept --decision"
+        )
+    allowed = _gate_actions(node, state)
+    if action not in allowed:
+        raise typer.BadParameter(
+            f"{action!r} is not allowed at {_gate_name(node)}; "
+            f"allowed: {', '.join(allowed)}"
+        )
+    if action in ("reject", "retry") and not feedback:
+        raise typer.BadParameter(f"--decision {action} needs --feedback-file")
+    decision = HumanDecision.model_validate(
+        {"action": action, "feedback": feedback}
+    )
+    apply_gate_decision(graphs, session_id, GATE_DECISION_FIELD[node], decision)
+    with LiveActivity(
+        console, graphs.runtime, f"Running after {format_node(node)}..."
+    ):
+        continue_master(graphs, session_id)
 
 
 def _doctor_hint(session_id: str) -> str:
@@ -729,7 +988,10 @@ def _drive_gate(
 
 
 def _drive(
-    graphs: Graphs, session_id: str, run_cmd: str = "faberflow run"
+    graphs: Graphs,
+    session_id: str,
+    run_cmd: str = "faberflow run",
+    headless: bool = False,
 ) -> None:
     from faberflow.graph import GATE_BLOCKED_TASKS, GATE_DECISION_FIELD
     from faberflow.graph.master_graph import environment_blocked
@@ -737,6 +999,7 @@ def _drive(
     from faberflow.session import continue_master
 
     synced = False
+    replayed = False
     while True:
         state, pending = _master_state(graphs, session_id)
         if state is None:
@@ -746,7 +1009,17 @@ def _drive(
             _report_finished(session_id, state, usage=usage)
             return
         node = pending[0]
-        if node in GATE_DECISION_FIELD:
+        if node in GATE_DECISION_FIELD and headless:
+            # A decision already recorded (a run died before continuing) is
+            # continued, never asked for or applied again.
+            if replayed or getattr(state, GATE_DECISION_FIELD[node]) is None:
+                return
+            replayed = True
+            with LiveActivity(
+                console, graphs.runtime, f"Resuming at {format_node(node)}..."
+            ):
+                continue_master(graphs, session_id)
+        elif node in GATE_DECISION_FIELD:
             if not _drive_gate(graphs, session_id, node, state, run_cmd):
                 return
         elif node == GATE_BLOCKED_TASKS:
@@ -754,6 +1027,8 @@ def _drive(
                 _print_tasks(graphs, state)
                 if environment_blocked(state.tasks):
                     _report_environment_block(state, session_id, run_cmd)
+                    if headless:
+                        return
                     raise typer.Exit(1)
                 console.print(
                     "Some tasks are blocked. "
@@ -776,6 +1051,7 @@ def _drive(
 
 
 _RESUME_ALL = "__resume_all__"
+_SYNC_BASE = "__sync_base__"
 _ENVIRONMENT_RECOVERIES = ("infra", "halted")
 
 
@@ -811,7 +1087,9 @@ def _resume_one(
 
 
 def _blocked_choices(
-    blocked: list[BlockedTask], environment: list[BlockedTask]
+    blocked: list[BlockedTask],
+    environment: list[BlockedTask],
+    base_branch: str = "",
 ) -> list[questionary.Choice]:
     import questionary
 
@@ -825,6 +1103,13 @@ def _blocked_choices(
         )
         for b in blocked
     ]
+    if base_branch and any(b.is_interrupt for b in blocked):
+        choices.append(
+            questionary.Choice(
+                title=f"Sync fixes from {base_branch} into blocked tasks",
+                value=_SYNC_BASE,
+            )
+        )
     if len(environment) > 1:
         choices.insert(
             0,
@@ -882,6 +1167,34 @@ def _prompt_and_resume_one(graphs: Graphs, choice: BlockedTask) -> None:
     _resume_one(graphs, choice, HumanDecision(action=action, feedback=feedback))
 
 
+def _sync_and_report(
+    graphs: Graphs,
+    saver: SqliteSaver,
+    session_id: str,
+    task_ids: list[str] | None,
+) -> bool:
+    """Sync the base branch into tasks; False if any task failed."""
+    from faberflow.session import run_command_for, sync_base
+
+    rt = graphs.runtime
+    results = sync_base(rt, graphs, saver, session_id, task_ids)
+    if not results:
+        console.print("No blocked task can be synced.")
+        return True
+    styles = {"synced": "green", "current": "dim", "failed": "red"}
+    for r in results:
+        style = styles.get(r.outcome, "")
+        console.print(f"[{style}]{r.task_id}: {r.outcome}[/] {r.detail}")
+    if any(r.outcome == "synced" for r in results):
+        console.print(
+            "Synced tasks keep their work and notes. Choose resume or retry "
+            "for each in "
+            f"[bold]{run_command_for(rt.paths, session_id)} --resume[/]; "
+            "they are verified and reviewed as usual."
+        )
+    return all(r.outcome != "failed" for r in results)
+
+
 def _resume_blocked(
     graphs: Graphs, saver: SqliteSaver, session_id: str
 ) -> None:
@@ -895,10 +1208,23 @@ def _resume_blocked(
         console.print("No blocked tasks.")
         return
     environment = [b for b in blocked if b.recovery in _ENVIRONMENT_RECOVERIES]
+    base_branch = graphs.runtime.config.git.base_branch
     choice: BlockedTask | str | None = questionary.select(
-        "Select a blocked task:", choices=_blocked_choices(blocked, environment)
+        "Select a blocked task:",
+        choices=_blocked_choices(blocked, environment, base_branch),
     ).ask()
     if choice is None:
+        return
+    if choice == _SYNC_BASE:
+        candidates = [b.task_id for b in blocked if b.is_interrupt]
+        selected = questionary.checkbox(
+            f"Merge the current {base_branch} into which tasks?",
+            choices=[
+                questionary.Choice(t, value=t, checked=True) for t in candidates
+            ],
+        ).ask()
+        if selected:
+            _sync_and_report(graphs, saver, session_id, selected)
         return
     if isinstance(choice, str):
         # The tasks that hit the error re-verify first; the rest follow.
@@ -918,11 +1244,17 @@ ResumeOpt = Annotated[
 ]
 
 
-def _ensure_session(paths: ProjectPaths, session: str | None) -> str:
+def _ensure_session(
+    paths: ProjectPaths, session: str | None, interactive: bool = True
+) -> str:
     import questionary
+
+    from faberflow.session import SessionError
 
     session_id = session or paths.read_current_session()
     if not session_id:
+        if not interactive:
+            raise SessionError("no session given; pass --session/-s")
         session_id = questionary.text("Session id:").ask()
     session_id = validate_identifier(session_id or "", "session id")
     paths.write_current_session(session_id)
@@ -930,14 +1262,18 @@ def _ensure_session(paths: ProjectPaths, session: str | None) -> str:
 
 
 def _start_new_session(
-    graphs: Graphs, session_id: str, objective: str | None
+    graphs: Graphs,
+    session_id: str,
+    objective: str | None,
+    interactive: bool = True,
 ) -> None:
     import questionary
 
     from faberflow.progress import LiveActivity
     from faberflow.session import SessionError, start_master
 
-    objective = objective or questionary.text("Objective:").ask()
+    if not objective and interactive:
+        objective = questionary.text("Objective:").ask()
     if not objective:
         raise SessionError("an objective is required to start a session")
     with LiveActivity(
@@ -951,7 +1287,8 @@ def _start_new_session(
 @app.command(
     epilog=(
         'Example: faberflow run -s invoice-export -o "Export an invoice as '
-        'CSV". Pauses at human gates; see: faberflow help gates.'
+        'CSV". Pauses at human gates; see: faberflow help gates. Headless: '
+        "--non-interactive prints the status JSON and exits 0/10/11/12/13."
     )
 )
 def run(
@@ -962,14 +1299,80 @@ def run(
             "--objective", "-o", help="Feature objective for a new session."
         ),
     ] = None,
+    objective_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--objective-file",
+            help="Read the objective of a new session from a UTF-8 file.",
+        ),
+    ] = None,
     resume: ResumeOpt = False,
+    non_interactive: Annotated[
+        bool,
+        typer.Option(
+            "--non-interactive",
+            help="Never prompt; stop at the next gate and print status JSON.",
+        ),
+    ] = False,
+    decision: Annotated[
+        str | None,
+        typer.Option(
+            "--decision",
+            help="Answer the pending task_approval or integration gate "
+            "(implies --non-interactive).",
+        ),
+    ] = None,
+    gate: Annotated[
+        str | None,
+        typer.Option(
+            "--gate",
+            help="With --decision: fail unless this gate is the pending one.",
+        ),
+    ] = None,
+    feedback_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--feedback-file",
+            help="With --decision reject|retry: file with the feedback.",
+        ),
+    ] = None,
 ) -> None:
     """\\[sandbox] Start or continue a session; --resume unblocks tasks."""
     from faberflow.session import SessionError, run_command_for
 
-    with _cli_errors():
+    headless = non_interactive or decision is not None
+    if objective and objective_file:
+        raise typer.BadParameter(
+            "--objective and --objective-file are mutually exclusive"
+        )
+    if resume and headless:
+        raise typer.BadParameter(
+            "--resume is interactive; it cannot be combined with "
+            "--non-interactive or --decision"
+        )
+    if (gate or feedback_file) and decision is None:
+        raise typer.BadParameter("--gate and --feedback-file need --decision")
+    if decision is not None and (objective or objective_file):
+        raise typer.BadParameter("--decision needs an existing session")
+    if objective_file:
+        objective = _read_text_file(objective_file, "objective file")
+    feedback = (
+        _read_text_file(feedback_file, "feedback file", required=False)
+        if feedback_file
+        else ""
+    )
+
+    with (
+        _human_output_on_stderr() if headless else ExitStack(),
+        _cli_errors(),
+    ):
         paths = ProjectPaths.discover()
-        session_id = _ensure_session(paths, session)
+        if decision is not None:
+            session_id = _resolve_session(paths, session)
+        else:
+            session_id = _ensure_session(
+                paths, session, interactive=not headless
+            )
         with _open(paths, with_llm=True, mutating=True) as (
             _rt,
             graphs,
@@ -977,16 +1380,40 @@ def run(
         ):
             if resume:
                 _resume_blocked(graphs, saver, session_id)
-            state, _ = _master_state(graphs, session_id)
+            state, pending = _master_state(graphs, session_id)
             if state is None:
                 if resume:
                     raise SessionError(f"session {session_id!r} does not exist")
-                _start_new_session(graphs, session_id, objective)
+                if decision is not None:
+                    raise typer.BadParameter(
+                        f"session {session_id!r} does not exist"
+                    )
+                _start_new_session(
+                    graphs, session_id, objective, interactive=not headless
+                )
+            elif objective_file:
+                raise SessionError(
+                    f"session {session_id!r} already exists; "
+                    "--objective-file starts a new session only"
+                )
+            elif decision is not None:
+                _apply_headless_decision(
+                    graphs,
+                    session_id,
+                    state,
+                    pending,
+                    decision,
+                    gate,
+                    feedback,
+                )
             _drive(
                 graphs,
                 session_id,
                 run_cmd=run_command_for(paths, session_id),
+                headless=headless,
             )
+            if headless:
+                _emit_stop(graphs, session_id)
 
 
 def _print_tasks(graphs: Graphs, state: MasterState) -> None:
@@ -1061,7 +1488,15 @@ def _print_status_summary(
 
 
 @app.command(epilog="Blocked tasks: faberflow run --resume.")
-def status(session: SessionOpt = None) -> None:
+def status(
+    session: SessionOpt = None,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json", help="Print one versioned JSON document instead."
+        ),
+    ] = False,
+) -> None:
     """\\[sandbox] Show active nodes, pending approvals and blocked tasks."""
     from faberflow.session import SessionError
 
@@ -1072,6 +1507,12 @@ def status(session: SessionOpt = None) -> None:
             state, pending = _master_state(graphs, session_id)
             if state is None:
                 raise SessionError(f"session {session_id!r} not found")
+            if as_json:
+                document = _status_document(
+                    rt, graphs, session_id, state, pending
+                )
+                typer.echo(json.dumps(document, indent=2))
+                return
             usage = _session_usage_text(rt, session_id)
             _print_status_summary(session_id, state, pending, usage=usage)
             if state.tasks:
@@ -1542,6 +1983,33 @@ def reset_worktree(
         console.print(
             f"Task {task_id} reset. Run [bold]{run_cmd}[/] to re-dispatch it."
         )
+
+
+@app.command("sync-base")
+def sync_base_cmd(
+    task_ids: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Blocked tasks to sync (default: every blocked task).",
+            autocompletion=complete_task,
+        ),
+    ] = None,
+    session: SessionOpt = None,
+) -> None:
+    """\\[sandbox] Merge the base branch's fixes into blocked task branches."""
+    with _cli_errors():
+        paths = ProjectPaths.discover()
+        session_id = _resolve_session(paths, session)
+        for task_id in task_ids or []:
+            validate_identifier(task_id, "task id")
+        with _open(paths, with_llm=False, mutating=True) as (
+            _rt,
+            graphs,
+            saver,
+        ):
+            ok = _sync_and_report(graphs, saver, session_id, task_ids or None)
+    if not ok:
+        raise typer.Exit(1)
 
 
 def _print_reset_table(title: str, rows: list[tuple[str, str]]) -> None:

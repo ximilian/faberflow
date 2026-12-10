@@ -74,6 +74,9 @@ Security
 - Credentials come only from each provider's fixed env vars, never config; none reach tests or
   formatters (`CREDENTIAL_ENV` guards `pass_env`).
 - Never write to the base branch; stubs go on the session setup branch after approval.
+- Base-branch fixes reach task branches only through `session.sync_base`: blocked-gate tasks only,
+  merged into both the task's `start_commit` (deterministic detached merge) and its branch, never
+  auto-approved. No other path may move `start_commit` after dependency setup.
 
 Graph & durability
 - Every routing decision reads a `route` state field, so `graph.update_state` at human gates never re-routes.

@@ -48,6 +48,7 @@ from faberflow.state import (
     ReplanRequest,
     TaskRecovery,
     TaskStatus,
+    TDDTaskState,
 )
 from faberflow.worktree import WorktreeDir, WorktreeManager
 
@@ -266,6 +267,123 @@ def request_replan(
             )
         },
     )
+
+
+@dataclass(frozen=True)
+class BaseSync:
+    """What syncing the base branch did to one blocked task."""
+
+    task_id: str
+    outcome: str  # "synced" | "current" | "failed"
+    detail: str = ""
+
+
+def syncable_tasks(
+    graphs: Graphs, saver: SqliteSaver, session_id: str
+) -> list[BlockedTask]:
+    """Blocked tasks that can take base-branch fixes: paused at the gate."""
+    return [
+        b
+        for b in list_blocked_tasks(graphs, saver, session_id)
+        if b.is_interrupt
+    ]
+
+
+def sync_base(
+    rt: Runtime,
+    graphs: Graphs,
+    saver: SqliteSaver,
+    session_id: str,
+    task_ids: list[str] | None = None,
+) -> list[BaseSync]:
+    """Merge the base branch's current commit into blocked task branches.
+
+    `task_ids=None` syncs every eligible task. Nothing is verified or
+    approved here: the user still resumes or retries each task, and it goes
+    through `verify_task` and review as usual.
+    """
+    snapshot = master_snapshot(graphs, session_id)
+    if not snapshot.values:
+        raise SessionError(f"session {session_id!r} not found")
+    if tuple(snapshot.next) != (GATE_BLOCKED_TASKS,):
+        where = snapshot.next[0] if snapshot.next else "finished"
+        raise SessionError(
+            f"session {session_id!r} is at {where!r}; the base branch can "
+            "only be synced while TDD execution is blocked"
+        )
+    eligible = {b.task_id: b for b in syncable_tasks(graphs, saver, session_id)}
+    if task_ids is None:
+        targets = sorted(eligible)
+    else:
+        unknown = [t for t in task_ids if t not in eligible]
+        if unknown:
+            raise SessionError(
+                f"not paused at the blocker gate: {', '.join(unknown)}"
+            )
+        targets = list(dict.fromkeys(task_ids))
+    base_ref = rt.config.git.base_branch
+    base = git.resolve_commit(rt.paths.root, base_ref)
+    return [
+        _sync_task(rt, graphs, eligible[t], base_ref, base) for t in targets
+    ]
+
+
+def _sync_task(
+    rt: Runtime,
+    graphs: Graphs,
+    blocked: BlockedTask,
+    base_ref: str,
+    base: str,
+) -> BaseSync:
+    config = thread_config(blocked.thread_id)
+    state = TDDTaskState.model_validate(graphs.task.get_state(config).values)
+    task_id = state.task.task_id
+    worktree = Path(state.worktree_path)
+    log = rt.audit(state.session_id)
+    if not state.start_commit:
+        return BaseSync(task_id, "failed", "the task has no start commit yet")
+    if git.is_ancestor(worktree, base, state.start_commit):
+        return BaseSync(task_id, "current", f"already contains {base[:12]}")
+    if git.merge_in_progress(worktree):
+        return BaseSync(
+            task_id, "failed", "a merge is in progress in the task worktree"
+        )
+    # The scope and interface checks diff against `start_commit`, so the
+    # fix must become part of the start, not of the builder's candidate:
+    # merge base into the old start, then that merge into the task branch.
+    operation = f"{state.session_id}:{task_id}:sync_base:{base}"
+    try:
+        start = git.detached_merge(
+            worktree,
+            state.start_commit,
+            base,
+            git.with_operation(
+                f"merge({base_ref}): start of {task_id} at {base[:12]}",
+                operation,
+            ),
+        )
+        git.merge_branch(
+            worktree,
+            start,
+            f"merge({base_ref}): sync {task_id} with {base[:12]}",
+            owned_paths=state.task.locked_paths,
+        )
+    except git.GitError as exc:
+        log.task(
+            task_id, "base_sync", base=base, outcome="failed", error=str(exc)
+        )
+        return BaseSync(task_id, "failed", str(exc))
+    graphs.task.update_state(config, {"start_commit": start})
+    log.task(
+        task_id,
+        "base_sync",
+        base=base,
+        outcome="synced",
+        previous_start=state.start_commit,
+        start=start,
+        head=git.head_commit(worktree),
+    )
+    return BaseSync(task_id, "synced", f"merged {base_ref} at {base[:12]}")
 
 
 def continue_master(graphs: Graphs, session_id: str) -> StateSnapshot:

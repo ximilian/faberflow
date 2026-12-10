@@ -48,10 +48,11 @@ Main commands (the full list with every option is `faberflow help commands`):
 | Command | Purpose |
 | --- | --- |
 | `init`, `bootstrap`, `install`, `shell`, `uri` | Set up a project and its sandbox (host) |
-| `run`, `run --resume`, `sessions`, `status` | Run, unblock, list and inspect sessions |
+| `run`, `run --resume`, `sessions`, `status` | Run, unblock, list and inspect sessions; `run --non-interactive\|--decision` and `status --json` drive the plan and integration gates headlessly |
 | `doctor` | Diagnose a session's state and logs; redacted Markdown export |
 | `cost` | Billed LLM cost per task, phase, agent, model or run, or per roadmap feature |
 | `docs`, `gc`, `reset-worktree`, `reset` | Render docs, clean up, restart a task or erase sessions |
+| `sync-base` | Merge base-branch fixes into selected blocked tasks without re-planning |
 | `roadmap init\|schema\|check\|status\|run` | Plan and run a milestone of features |
 | `completion install` | Tab completion for commands, session ids and task ids |
 | `help`, `version` | The user guide and the version |

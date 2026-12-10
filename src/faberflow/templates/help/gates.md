@@ -3,6 +3,15 @@
 `faberflow run` stops at four gates. Decisions are recorded in the checkpoint, so you can quit and
 continue later with `faberflow run`.
 
+## Headless gates
+
+An external tool can drive a session without a terminal: `run --non-interactive` stops at every gate
+and prints the pending gate as JSON; `run --decision <action> [--gate <name>] [--feedback-file <file>]`
+answers it. Only the plan (`task_approval`) and integration gates can be answered this way; the
+actions are the ones listed below for each gate, and `reject` needs feedback. The merge-conflict,
+verification and blocked-task gates stay interactive (`faberflow run`, `run --resume`). See
+`faberflow help commands` for the exit codes and JSON.
+
 ## 1. Plan approval
 
 Nothing is written to the repository before this gate. Check that:
@@ -53,7 +62,7 @@ lists them and shows the builder's scratchpad (progress, decisions, roadblocks) 
 | Blocker | What to do |
 | --- | --- |
 | Sent back to the builder N times and still failing | The reason names the last failed check (syntax, interface, case coverage, failing tests, or a review rejection) with its output. Inspect the worktree and the scratchpad. `retry` with guidance, or fix the code yourself and `resume` (it is re-verified, with fresh budgets), or `abort` |
-| The builder reported an `environment` roadblock | For a missing dependency or broken toolchain, repair the environment and `resume`, or `retry` with guidance. If a tracked file outside the task needs a fix (for example a shared `conftest`, or an old test that pins a value the task changes), `resume` and `reset-worktree` cannot work, because the task cannot write it. Either `replan` so a task owns that file, or commit the fix on the base branch and then `replan`: a re-plan plans on the base branch's current commit (see *Re-planning* below). |
+| The builder reported an `environment` roadblock | For a missing dependency or broken toolchain, repair the environment and `resume`, or `retry` with guidance. If a tracked file outside the task needs a fix (for example a shared `conftest`, a missing resource, or an old test that pins a value the task changes), `resume` and `reset-worktree` cannot work, because the task cannot write it. If no task should own that file, commit the fix on the base branch, sync it into the task (see *Syncing base-branch fixes* below) and `resume`. If a task should own it, `replan` (see *Re-planning* below). |
 | The builder reported a `plan` roadblock | The approved plan or a contract cannot be built as written (for example an expected value that contradicts its criterion, or an interface that cannot tell apart two outcomes a criterion needs). `retry` with guidance if the builder can settle it inside its own files; otherwise choose `replan` so the architect fixes the plan (see *Re-planning* below). Other independent tasks keep running |
 | Tests do not match the approved test plan | A planned case has no test tagged with it (Python `@pytest.mark.case("T1-…")`, Go `t.Run("T1-…", …)`, Kotlin `@Tag("T1-…")`), or a tag names a case the plan does not have. The builder is told each time; if it keeps failing, `retry` with guidance, or tag the tests yourself and `resume` |
 | Files outside the task changed | Something wrote a file the task does not own (the reason names it). If it was a stray write, revert it and `resume`. If the task genuinely needs that file changed, reverting just blocks it again: choose `replan` so the revised plan gives the file to a task |
@@ -84,6 +93,27 @@ losing the session's approved plan or other tasks, run `faberflow reset-worktree
 and then `faberflow run`. This clears the task's scratchpad and pending roadblock but keeps its audit
 log. Use `retry` instead to keep the builder's notes. (By contrast, `faberflow reset -s <session>` erases the whole session and
 restarts from `business_analyst`.) An aborted task aborts the session.
+
+### Syncing base-branch fixes
+
+Task worktrees start from the base branch as it was when the session was planned, so a fix you
+commit there later does not reach them by itself. While execution is blocked, bring it into the
+blocked tasks you choose without re-planning:
+
+- `faberflow run --resume` and pick *Sync fixes from `<base>` into blocked tasks*; every blocked
+  task is preselected, untick the ones to leave alone; or
+- `faberflow sync-base [<task_id>...] [-s <session>]` (no task id: every blocked task).
+
+For each task, the base branch's current commit is merged into the task's start (so the scope and
+interface checks treat the fix as part of the starting point, not as the task's change) and then
+into the task branch. The builder's committed and uncommitted work and its notes are kept. The base
+branch is never written, and syncing twice is a no-op. Nothing is approved: choose `resume` or
+`retry` for each synced task afterwards, and it is verified and reviewed as usual.
+
+Only tasks paused at the blocker gate can be synced. Finished tasks keep their approved commit;
+tasks that depend on a synced task receive the fix when they merge it. A merge conflict in a file
+the task owns, or with its uncommitted edits, leaves the task unchanged and is reported; resolve it
+(or `replan`) instead.
 
 ### Re-planning
 

@@ -399,7 +399,7 @@ class TaskStatus(StrEnum):
 # Shown wherever a task is blocked on a file it does not own. A task cannot
 # take ownership of more files after approval, and its worktree descends from
 # the session's setup branch (cut from the base branch when the session
-# started), so only a fix on the base branch plus a fresh session reaches it.
+# started), so a base-branch fix reaches it only through `sync-base`.
 UNOWNED_FILE_TIP = (
     "A task cannot change a file it does not own, so `resume` and "
     "`reset-worktree` will block again. If the plan itself must change (an "
@@ -408,8 +408,8 @@ UNOWNED_FILE_TIP = (
     "reason, unchanged finished tasks are replayed without an LLM, and the "
     "rest is rebuilt from their previous attempts. If the base branch must "
     "change instead (a broken shared file the plan cannot own): 1) commit "
-    "the change on the base branch; 2) `faberflow reset --session <id>`; "
-    "3) run again."
+    "the change on the base branch; 2) `faberflow sync-base <task_id>` (or "
+    "the sync choice in `faberflow run --resume`); 3) `resume` the task."
 )
 
 

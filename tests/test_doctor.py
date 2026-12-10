@@ -383,7 +383,7 @@ def test_a_roadblock_is_reported_with_what_the_builder_found(
     assert "conftest.py imports a removed module" in finding.title
     assert finding.command == "faberflow run --resume"
     assert "scratchpad" in finding.remedy
-    assert "faberflow reset --session" in finding.remedy
+    assert "faberflow sync-base" in finding.remedy
 
 
 def test_no_roadblock_finding_for_other_recoveries(tmp_path: Path) -> None:

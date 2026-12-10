@@ -253,6 +253,39 @@ def conflicted_paths(cwd: Path) -> set[str]:
     return {line for line in out.splitlines() if line}
 
 
+def detached_merge(cwd: Path, first: str, second: str, message: str) -> str:
+    """Commit merging `second` into `first` without touching any worktree.
+
+    The identity, dates and signing are pinned, so the same inputs always
+    produce the same commit: a replay after a crash finds the commit it
+    already merged instead of creating a twin. Raises `GitError` on a
+    conflict.
+    """
+    tree = run_git(
+        cwd, "merge-tree", "--write-tree", "--no-messages", first, second
+    ).splitlines()[0]
+    date = run_git(cwd, "log", "-1", "--format=%cI", second).strip()
+    env = {
+        **_FALLBACK_IDENTITY,
+        "GIT_AUTHOR_DATE": date,
+        "GIT_COMMITTER_DATE": date,
+    }
+    return run_git(
+        cwd,
+        "-c",
+        "commit.gpgSign=false",
+        "commit-tree",
+        tree,
+        "-p",
+        first,
+        "-p",
+        second,
+        "-m",
+        message,
+        env=env,
+    ).strip()
+
+
 def merge_branch(
     cwd: Path,
     branch: str,
