@@ -432,10 +432,24 @@ def _ask_feedback(prompt: str) -> str | None:
     return questionary.text(prompt).ask()
 
 
+_SUSPEND = "suspend"
+
+
+def _select_action(message: str, choices: list[str]) -> Any:
+    """Pick an action; None means suspend or cancel, deciding nothing.
+
+    `suspend` is a menu entry only: it is never a `HumanDecision`, so the
+    graph state stays exactly where it was and a later run asks again.
+    """
+    import questionary
+
+    action = questionary.select(message, choices=[*choices, _SUSPEND]).ask()
+    return None if action in (None, _SUSPEND) else action
+
+
 def _ask_task_approval(
     state: MasterState, usage: str = ""
 ) -> HumanDecision | None:
-    import questionary
 
     from faberflow.graph import GATE_TASK_APPROVAL
     from faberflow.state import HumanDecision
@@ -450,10 +464,9 @@ def _ask_task_approval(
                 border_style="red",
             )
         )
-        action = questionary.select(
-            "Retry planning?",
-            choices=_gate_actions(GATE_TASK_APPROVAL, state),
-        ).ask()
+        action = _select_action(
+            "Retry planning?", _gate_actions(GATE_TASK_APPROVAL, state)
+        )
         if action is None:
             return None
         feedback = ""
@@ -474,7 +487,7 @@ def _ask_task_approval(
                 border_style="red",
             )
         )
-    action = questionary.select("Approve the task plan?", choices=choices).ask()
+    action = _select_action("Approve the task plan?", choices)
     if action is None:
         return None
     feedback = ""
@@ -539,8 +552,10 @@ def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
         f"Task: {task_id}\n"
         f"Files: {files}\n"
         f"{conflict.details if conflict else ''}\n\n"
-        f"Resolve manually, then resume:\n"
-        f"{howto}"
+        "Choose suspend to fix this in the worktree and come back later "
+        "(abort cannot be resumed). To resolve it now:\n"
+        f"{howto}\n"
+        "then choose resume."
     )
     return Panel(
         body, title="Merge / integration conflict", border_style="red"
@@ -548,7 +563,6 @@ def _conflict_panel(state: MasterState) -> tuple[Panel, list[str]]:
 
 
 def _ask_merge_conflict(state: MasterState) -> HumanDecision | None:
-    import questionary
 
     from faberflow.state import HumanDecision
 
@@ -565,14 +579,13 @@ def _ask_merge_conflict(state: MasterState) -> HumanDecision | None:
                 title="Latest unit test output",
             )
         )
-    action = questionary.select("Action:", choices=choices).ask()
+    action = _select_action("Action:", choices)
     return HumanDecision(action=action) if action else None
 
 
 def _ask_integration(
     state: MasterState, usage: str = ""
 ) -> HumanDecision | None:
-    import questionary
 
     from faberflow.graph import GATE_INTEGRATION
     from faberflow.state import HumanDecision
@@ -592,15 +605,13 @@ def _ask_integration(
             border_style="green",
         )
     )
-    action = questionary.select(
-        "Approve integration?",
-        choices=_gate_actions(GATE_INTEGRATION, state),
-    ).ask()
+    action = _select_action(
+        "Approve integration?", _gate_actions(GATE_INTEGRATION, state)
+    )
     return HumanDecision(action=action) if action else None
 
 
 def _ask_verification(state: MasterState) -> HumanDecision | None:
-    import questionary
 
     from faberflow.graph import GATE_VERIFICATION
     from faberflow.state import HumanDecision
@@ -619,9 +630,7 @@ def _ask_verification(state: MasterState) -> HumanDecision | None:
     )
     if result and result.output:
         console.print(Panel(result.output, title="Latest unit test output"))
-    action = questionary.select(
-        "Action:", choices=_gate_actions(GATE_VERIFICATION, state)
-    ).ask()
+    action = _select_action("Action:", _gate_actions(GATE_VERIFICATION, state))
     return HumanDecision(action=action) if action else None
 
 
@@ -1117,7 +1126,6 @@ def _blocked_choices(
 def _prompt_and_resume_one(
     graphs: Graphs, saver: SqliteSaver, choice: BlockedTask
 ) -> None:
-    import questionary
 
     from faberflow.session import scratchpad_text
     from faberflow.state import HumanDecision
@@ -1131,11 +1139,11 @@ def _prompt_and_resume_one(
             Panel(Text(notes), title=f"Builder's scratchpad: {choice.task_id}")
         )
     while True:
-        action = questionary.select(
-            f"Action for {choice.task_id} ({choice.retries}):",
-            choices=choice.actions,
-        ).ask()
+        action = _select_action(
+            f"Action for {choice.task_id} ({choice.retries}):", choice.actions
+        )
         if action is None:
+            _report_suspended(graphs, choice)
             return
         if action != "sync-base":
             break
@@ -1164,6 +1172,18 @@ def _prompt_and_resume_one(
         if feedback is None:
             return
     _resume_one(graphs, choice, HumanDecision(action=action, feedback=feedback))
+
+
+def _report_suspended(graphs: Graphs, choice: BlockedTask) -> None:
+    from faberflow.session import parse_task_thread_id
+
+    parsed = parse_task_thread_id(choice.thread_id)
+    paths = graphs.runtime.paths
+    worktree = paths.task_worktree(*parsed) if parsed else "its worktree"
+    console.print(
+        f"Suspended {choice.task_id}: nothing changed. Inspect or commit in "
+        f"{escape(str(worktree))}, then run [bold]--resume[/] again."
+    )
 
 
 def _sync_and_report(

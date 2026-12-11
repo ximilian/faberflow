@@ -992,6 +992,84 @@ def test_cancelling_retry_guidance_does_not_resume_task(
     assert resumed == []
 
 
+def test_suspending_a_blocked_task_keeps_it_resumable(
+    project: ProjectPaths, fake_suite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(project.root)
+    monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
+    monkeypatch.setattr(
+        "faberflow.agents.LLMAgentSuite", lambda *a, **k: fake_suite
+    )
+    fake_suite.build_failures["t-mul"] = 10
+    _scripted_questionary(monkeypatch, {"Approve the task plan?": "approve"})
+    result = runner.invoke(
+        app, ["run", "-s", "cli-suspend", "-o", "Add operations"]
+    )
+    assert result.exit_code == 0, result.output
+
+    resumed: list[object] = []
+    monkeypatch.setattr(
+        "faberflow.session.resume_task", lambda *a: resumed.append(a)
+    )
+    offered: list[str] = []
+    _scripted_questionary(
+        monkeypatch,
+        {
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-mul": lambda choices: (
+                offered.extend(choices),
+                "suspend",
+            )[1],
+        },
+    )
+    result = runner.invoke(app, ["run", "--resume"])
+    assert result.exit_code == 0, result.output
+    assert offered[-1] == "suspend"
+    assert "abort" in offered
+    assert "Suspended t-mul" in result.output
+    assert resumed == []
+
+    asked = _scripted_questionary(
+        monkeypatch,
+        {
+            "Select a blocked task:": lambda choices: choices[0].value,
+            "Action for t-mul": "suspend",
+        },
+    )
+    result = runner.invoke(app, ["run", "--resume"])
+    assert result.exit_code == 0, result.output
+    assert asked[-1].startswith("Action for t-mul")
+
+
+def test_suspend_is_a_menu_entry_not_a_gate_action() -> None:
+    from faberflow.cli import _SUSPEND, _gate_actions
+    from faberflow.graph import GATE_INTEGRATION, GATE_VERIFICATION
+
+    state = MasterState(session_id="s", objective="o")
+    for gate in (GATE_INTEGRATION, GATE_VERIFICATION):
+        assert _SUSPEND not in _gate_actions(gate, state)
+
+
+def test_suspending_at_a_gate_decides_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faberflow.cli import _ask_integration
+
+    state = MasterState(session_id="s", objective="o")
+    picked: list[list[str]] = []
+    _scripted_questionary(
+        monkeypatch,
+        {
+            "Approve integration?": lambda choices: (
+                picked.append(list(choices)),
+                "suspend",
+            )[1]
+        },
+    )
+    assert _ask_integration(state) is None
+    assert picked == [["approve", "abort", "suspend"]]
+
+
 def _cli_suite(monkeypatch: pytest.MonkeyPatch, project, fake_suite) -> None:
     monkeypatch.chdir(project.root)
     monkeypatch.setattr("faberflow.providers.EngineRegistry", _NoEngines)
@@ -1031,7 +1109,7 @@ def test_task_infra_pause_offers_only_reverification(
     result = runner.invoke(app, ["run", "--resume"])
     assert result.exit_code == 0, result.output
     assert "Session cli-infra finished" in result.output
-    assert offered == ["resume", "abort"]
+    assert offered == ["resume", "abort", "suspend"]
     assert asked[2] == "Action for t-add (build=0 review=0):"
 
 
@@ -1193,7 +1271,7 @@ def test_planning_failure_gate_offers_retry(
     assert result.exit_code == 0, result.output
     assert "Planning failed" in result.output
     assert "Session cli-plan finished" in result.output
-    assert offered == ["retry", "abort"]
+    assert offered == ["retry", "abort", "suspend"]
     assert asked[:2] == ["Retry planning?", "Approve the task plan?"]
 
 

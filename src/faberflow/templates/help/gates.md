@@ -94,6 +94,14 @@ and then `faberflow run`. This clears the task's scratchpad and pending roadbloc
 log. Use `retry` instead to keep the builder's notes. (By contrast, `faberflow reset -s <session>` erases the whole session and
 restarts from `business_analyst`.) An aborted task aborts the session.
 
+### Suspending instead of aborting
+
+Every interactive prompt (plan, integration, verification, merge conflict and blocked task) ends with
+`suspend`. It exits without a decision: the worktree, checkpoint and scratchpad stay as they are, so you
+can inspect or commit in the worktree and come back with `faberflow run` (gates) or `faberflow run
+--resume` (blocked tasks). `abort` cannot be resumed; use `suspend` to stop and continue later.
+Ctrl-C does the same. `suspend` is only a menu entry: `--decision` does not accept it.
+
 ### Syncing base-branch fixes
 
 Task worktrees start from the base branch as it was when the session was planned, so a fix you
