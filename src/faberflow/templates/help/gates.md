@@ -91,7 +91,8 @@ assertion goes back to the builder as feedback; it does not spend a build retry 
 To discard a blocked task's worktree, branch and thread and re-run that task from scratch without
 losing the session's approved plan or other tasks, run `faberflow reset-worktree <task_id> [-s <session>]`
 and then `faberflow run`. This clears the task's scratchpad and pending roadblock but keeps its audit
-log. Use `retry` instead to keep the builder's notes. (By contrast, `faberflow reset -s <session>` erases the whole session and
+log. The task's branch and uncommitted work are kept first on `<branch_prefix>-archive/<session>/<task_id>/<n>`
+(the command prints it); cherry-pick from there to reuse any of it. Use `retry` instead to keep the builder's notes. (By contrast, `faberflow reset -s <session>` erases the whole session and
 restarts from `business_analyst`.) An aborted task aborts the session.
 
 ### Suspending instead of aborting

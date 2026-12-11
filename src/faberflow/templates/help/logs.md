@@ -25,7 +25,7 @@ Every record has `ts`, `invocation` (one id per CLI process: a crash and its res
 | `roadblock` | `tdd_build` | `kind` (`environment` or `plan`), `details`, `attempts`: the builder stopped on something outside its files |
 | `review_rejected` | `review_task` | `summary`, `reasons`: the independent review sent the task back to the builder |
 | `contract_violation` | `verify_task` | `node`, `violations`: contracted signatures the build changed |
-| `task_reset` / `worktree_purged` | `reset-worktree`, `gc` | `branch`, `status`, `dirty` |
+| `task_reset` / `worktree_purged` | `reset-worktree`, `gc` | `branch`, `status`, `dirty`, `archived` (reset only) |
 | `roadmap_feature_start` | `roadmap run` (in `master.jsonl`) | `milestone`, `feature`, `depends_on` |
 
 Agent and test events carry `source` (the agent or node) and `operation`, the id used by the replay

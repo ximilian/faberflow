@@ -587,13 +587,19 @@ def test_reset_worktree_redispatches_task(
         reset_task_worktree(runtime, graphs, saver, SESSION, "nope")
     with pytest.raises(SessionError, match="already completed"):
         reset_task_worktree(runtime, graphs, saver, SESSION, "t-add")
-    reset_task_worktree(runtime, graphs, saver, SESSION, "t-mul")
+    archived = reset_task_worktree(runtime, graphs, saver, SESSION, "t-mul")
+    assert archived == [f"faberflow-archive/{SESSION}/t-mul/1"]
+    assert (
+        git(runtime.paths.root, "show", f"{archived[0]}:junk.txt")
+        == "half-mutated"
+    )
     assert not worktree.exists()
     assert not notes.path.exists() and not notes.roadblock_file.exists()
     assert sibling.read_bytes() == sibling_notes
     assert _events(runtime, "task_t-mul.jsonl") == prior_events
     (reset,) = _of(_events(runtime), "task_reset")
     assert reset["task_id"] == "t-mul" and reset["dirty"] is True
+    assert reset["archived"] == archived
     assert "sent back to the builder 2 times" in reset["error"]
     assert (
         graphs.task.get_state(

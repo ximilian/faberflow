@@ -296,3 +296,93 @@ def test_sessions_command_lists_sessions_and_marks_current(
     assert "objective s1" in listed.output
     assert "objective s2" in listed.output
     assert "awaiting_approval" in listed.output
+
+
+def _dirty_seeded_session(project: ProjectPaths) -> Path:
+    _seed_session(project)
+    worktree = project.task_worktree("s1", "t1")
+    (worktree / "wip.txt").write_text("half done")
+    return worktree
+
+
+def test_project_reset_keeps_uncommitted_work_on_an_archive_branch(
+    project: ProjectPaths,
+) -> None:
+    _dirty_seeded_session(project)
+    config = load_config(project)
+    plan = reset_plan(project, config.git.branch_prefix, config.git.base_branch)
+
+    archived = reset_project(project, plan)
+
+    assert archived == ["faberflow-archive/s1/t1/1"]
+    assert not project.worktrees_dir.exists()
+    assert "faberflow/s1/tasks/t1" not in _branches(project)
+    assert git(project.root, "show", f"{archived[0]}:wip.txt") == "half done"
+    # A later reset must not erase the archive it created earlier.
+    assert reset_plan(
+        project, config.git.branch_prefix, config.git.base_branch
+    ).empty
+
+
+def test_project_reset_archives_nothing_for_clean_worktrees(
+    project: ProjectPaths,
+) -> None:
+    _seed_session(project)
+    config = load_config(project)
+    plan = reset_plan(project, config.git.branch_prefix, config.git.base_branch)
+
+    assert reset_project(project, plan) == []
+    assert not [b for b in _branches(project) if "archive" in b]
+
+
+def test_session_reset_archives_dirty_work_with_distinct_names(
+    project: ProjectPaths,
+) -> None:
+    config = load_config(project)
+    for expected in (1, 2):
+        worktree = _dirty_seeded_session(project)
+        assert worktree.is_dir()
+        plan = session_reset_plan(
+            project,
+            None,
+            "s1",
+            config.git.branch_prefix,
+            config.git.base_branch,
+        )
+        assert reset_session(project, None, plan) == [
+            f"faberflow-archive/s1/t1/{expected}"
+        ]
+    assert {
+        "faberflow-archive/s1/t1/1",
+        "faberflow-archive/s1/t1/2",
+    } <= set(_branches(project))
+
+
+def test_failed_archive_deletes_nothing(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = _dirty_seeded_session(project)
+    config = load_config(project)
+    plan = reset_plan(project, config.git.branch_prefix, config.git.base_branch)
+
+    def boom(*_a: object, **_k: object) -> str | None:
+        raise RuntimeError("archive failed")
+
+    monkeypatch.setattr("faberflow.session.archive_work", boom)
+    with pytest.raises(RuntimeError, match="archive failed"):
+        reset_project(project, plan)
+    assert (worktree / "wip.txt").read_text() == "half done"
+    assert project.state_db.exists()
+    assert "faberflow/s1/tasks/t1" in _branches(project)
+
+
+def test_reset_cli_reports_the_archive_branch(
+    project: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _dirty_seeded_session(project)
+    monkeypatch.chdir(project.root)
+
+    result = runner.invoke(app, ["reset", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "faberflow-archive/s1/t1/1" in result.output

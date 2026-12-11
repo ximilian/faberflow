@@ -625,14 +625,94 @@ def purge_orphans(
 # ----------------------------------------------------------------- reset
 
 
+def archive_branch_name(
+    repo: Path, prefix: str, session_id: str, name: str
+) -> str:
+    """Next free archive ref for a worktree about to be reset.
+
+    Lives beside, not under, `{prefix}/`: session and project resets delete
+    every branch below it, which would erase the very work being kept.
+    """
+    number = 1
+    while True:
+        candidate = f"{prefix}-archive/{session_id}/{name}/{number}"
+        if not git.run_git(repo, "branch", "--list", candidate).strip():
+            return candidate
+        number += 1
+
+
+def archive_work(
+    manager: WorktreeManager,
+    repo: Path,
+    worktree: Path,
+    branch: str | None,
+    archive: str,
+    message: str,
+    *,
+    always: bool,
+) -> str | None:
+    """Keep a worktree's work on `archive` before it is deleted.
+
+    Uncommitted changes are committed first. A clean worktree is archived only
+    with `always` (a task branch holds commits worth keeping); otherwise there
+    is nothing to save. Returns `archive` when created. Any git error
+    propagates so the caller deletes nothing.
+    """
+    usable = worktree.is_dir() and worktree.resolve() in manager.registered()
+    committed = False
+    if usable:
+        if git.merge_in_progress(worktree):
+            git.run_git(worktree, "merge", "--abort")
+        changed = git.changed_paths(worktree)
+        if changed:
+            git.commit_all(worktree, message, paths=changed)
+            committed = True
+        head = git.run_git(worktree, "rev-parse", "HEAD").strip()
+    elif branch and git.run_git(repo, "branch", "--list", branch).strip():
+        head = git.resolve_commit(repo, branch)
+    else:
+        return None
+    if not (committed or always):
+        return None
+    git.run_git(repo, "branch", archive, head)
+    return archive
+
+
+def _archive_dirty(
+    manager: WorktreeManager,
+    repo: Path,
+    prefix: str,
+    worktrees: list[WorktreeDir],
+) -> list[str]:
+    archived: list[str] = []
+    for wt in worktrees:
+        if not wt.path.is_dir() or not manager.is_dirty(wt.path):
+            continue
+        archive = archive_work(
+            manager,
+            repo,
+            wt.path,
+            None,
+            archive_branch_name(repo, prefix, wt.session_id, wt.name),
+            f"wip({wt.name}): kept before reset",
+            always=False,
+        )
+        if archive:
+            archived.append(archive)
+    return archived
+
+
 def reset_task_worktree(
     rt: Runtime,
     graphs: Graphs,
     saver: SqliteSaver,
     session_id: str,
     task_id: str,
-) -> None:
-    """Discard the task's work and builder notes so it re-dispatches fresh."""
+) -> list[str]:
+    """Discard the task's work and builder notes so it re-dispatches fresh.
+
+    The work is first kept on archive branches, which are returned.
+    """
     snapshot = master_snapshot(graphs, session_id)
     if not snapshot.values:
         raise SessionError(f"session {session_id!r} not found")
@@ -650,23 +730,41 @@ def reset_task_worktree(
         )
     if record.status is TaskStatus.COMPLETED:
         raise SessionError(f"task {task_id!r} already completed")
-    branch = task_branch(session_id, task_id, rt.config.git.branch_prefix)
+    prefix = rt.config.git.branch_prefix
+    branch = task_branch(session_id, task_id, prefix)
     worktree = rt.paths.task_worktree(session_id, task_id)
+    repair_path = rt.paths.repair_worktree(session_id, task_id)
+    repair = repair_branch(session_id, task_id, prefix)
+    dirty = rt.worktrees.is_dirty(worktree) if worktree.exists() else False
+    archived = [
+        archive
+        for path, name, source in (
+            (worktree, task_id, branch),
+            (repair_path, f"{task_id}-repair", repair),
+        )
+        if (
+            archive := archive_work(
+                rt.worktrees,
+                rt.paths.root,
+                path,
+                source,
+                archive_branch_name(rt.paths.root, prefix, session_id, name),
+                f"wip({task_id}): kept before reset",
+                always=True,
+            )
+        )
+    ]
     rt.audit(session_id).master(
         "task_reset",
         task_id=task_id,
         branch=branch,
         status=record.status,
         error=record.error,
-        dirty=rt.worktrees.is_dirty(worktree) if worktree.exists() else False,
+        dirty=dirty,
+        archived=archived,
     )
     rt.worktrees.remove(worktree, delete_branch=branch)
-    rt.worktrees.remove(
-        rt.paths.repair_worktree(session_id, task_id),
-        delete_branch=repair_branch(
-            session_id, task_id, rt.config.git.branch_prefix
-        ),
-    )
+    rt.worktrees.remove(repair_path, delete_branch=repair)
     # A missing child thread makes the task eligible for redispatch. Clear
     # its active notes first so a restart cannot reuse discarded progress.
     notes = Scratchpad(rt.paths.task_scratchpad(session_id, task_id))
@@ -674,6 +772,7 @@ def reset_task_worktree(
     notes.path.unlink(missing_ok=True)
     saver.delete_thread(task_thread_id(session_id, task_id))
     rt.halts.clear(session_id, task_id)
+    return archived
 
 
 # ----------------------------------------------------------------- reset
@@ -686,6 +785,7 @@ class ResetPlan:
     state_files: list[Path]
     logs: bool
     session_pointer: bool
+    branch_prefix: str = "faberflow"
 
     @property
     def empty(self) -> bool:
@@ -735,16 +835,21 @@ def reset_plan(
         ],
         logs=paths.logs_dir.exists(),
         session_pointer=paths.session_file.exists(),
+        branch_prefix=branch_prefix,
     )
 
 
-def reset_project(paths: ProjectPaths, plan: ResetPlan) -> None:
+def reset_project(paths: ProjectPaths, plan: ResetPlan) -> list[str]:
     """Erase all sessions so the next run starts as on a fresh project.
 
     The caller holds the project lock. The config, roadmap, vendored wheel and
-    the `state.db` link itself are kept.
+    the `state.db` link itself are kept. Uncommitted worktree changes are
+    first kept on archive branches, which are returned.
     """
     manager = WorktreeManager(paths)
+    archived = _archive_dirty(
+        manager, paths.root, plan.branch_prefix, plan.worktrees
+    )
     for wt in plan.worktrees:
         manager.remove(wt.path)
     manager.prune()
@@ -758,6 +863,7 @@ def reset_project(paths: ProjectPaths, plan: ResetPlan) -> None:
     for path in plan.state_files:
         path.unlink(missing_ok=True)
     manager.prune()
+    return archived
 
 
 @dataclass(frozen=True)
@@ -769,6 +875,7 @@ class SessionResetPlan:
     operations: list[str]
     logs: bool
     session_pointer: bool
+    branch_prefix: str = "faberflow"
 
     @property
     def empty(self) -> bool:
@@ -821,6 +928,7 @@ def session_reset_plan(
         operations=operations.list_prefix(paths.root, f"{session_id}:"),
         logs=paths.session_logs(session_id).exists(),
         session_pointer=paths.read_current_session() == session_id,
+        branch_prefix=branch_prefix,
     )
 
 
@@ -828,9 +936,16 @@ def reset_session(
     paths: ProjectPaths,
     saver: SqliteSaver | None,
     plan: SessionResetPlan,
-) -> None:
-    """Erase one session's worktrees, branches, checkpoints, ops and logs."""
+) -> list[str]:
+    """Erase one session's worktrees, branches, checkpoints, ops and logs.
+
+    Uncommitted worktree changes are first kept on archive branches, which
+    are returned.
+    """
     manager = WorktreeManager(paths)
+    archived = _archive_dirty(
+        manager, paths.root, plan.branch_prefix, plan.worktrees
+    )
     for wt in plan.worktrees:
         manager.remove(wt.path)
     manager.prune()
@@ -853,3 +968,4 @@ def reset_session(
     if plan.session_pointer:
         paths.session_file.unlink(missing_ok=True)
     manager.prune()
+    return archived

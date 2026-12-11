@@ -1973,7 +1973,8 @@ def reset_worktree(
             not yes
             and not questionary.confirm(
                 f"Discard all work and builder notes of task {task_id!r} "
-                f"in session {session_id!r}?",
+                f"in session {session_id!r}? The work is kept on an "
+                "archive branch.",
                 default=False,
             ).ask()
         ):
@@ -1984,7 +1985,10 @@ def reset_worktree(
             graphs,
             saver,
         ):
-            reset_task_worktree(rt, graphs, saver, session_id, task_id)
+            archived = reset_task_worktree(
+                rt, graphs, saver, session_id, task_id
+            )
+        _report_archived(archived)
         run_cmd = run_command_for(paths, session_id)
         console.print(
             f"Task {task_id} reset. Run [bold]{run_cmd}[/] to re-dispatch it."
@@ -2016,6 +2020,15 @@ def sync_base_cmd(
             ok = _sync_and_report(graphs, saver, session_id, task_ids or None)
     if not ok:
         raise typer.Exit(1)
+
+
+def _report_archived(archived: list[str]) -> None:
+    if archived:
+        console.print(
+            "Previous work kept on "
+            f"{escape(', '.join(archived))}; inspect with `git log <branch>` "
+            "and cherry-pick what you need."
+        )
 
 
 def _print_reset_table(title: str, rows: list[tuple[str, str]]) -> None:
@@ -2070,13 +2083,14 @@ def _reset_single_session(
             not yes
             and not questionary.confirm(
                 f"Erase all state for session {session_id!r}? "
-                "Uncommitted worktree changes will be lost.",
+                "Uncommitted worktree changes are kept on an archive branch.",
                 default=False,
             ).ask()
         ):
             console.print("Aborted.")
             return
-        reset_session(paths, saver, splan)
+        archived = reset_session(paths, saver, splan)
+        _report_archived(archived)
     console.print(f"Session {session_id} erased.")
 
 
@@ -2113,13 +2127,14 @@ def _reset_all_sessions(
             not yes
             and not questionary.confirm(
                 "Erase all Faberflow state in this project? "
-                "Uncommitted worktree changes will be lost.",
+                "Uncommitted worktree changes are kept on archive branches.",
                 default=False,
             ).ask()
         ):
             console.print("Aborted.")
             return
-        reset_project(paths, plan)
+        archived = reset_project(paths, plan)
+        _report_archived(archived)
     run_cmd = run_command_for(paths)
     console.print(f"Faberflow state erased. The next `{run_cmd}` starts fresh.")
 

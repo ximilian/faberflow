@@ -45,12 +45,12 @@ run on your machine, *sandbox* commands inside the Workshop, *any* in either. Mu
 | | `--diagrams-only` | off | Render only the Mermaid diagrams |
 | `gc` (sandbox) | `-y, --yes` | off | Skip the confirmation prompt |
 | | `--discard-dirty` | off | Also remove orphaned worktrees with uncommitted or unknown changes |
-| `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch, thread, scratchpad and pending roadblock are discarded |
+| `reset-worktree` (sandbox) | `<task_id>` | required | Task whose worktree, branch, thread, scratchpad and pending roadblock are discarded; its work is first kept on `<prefix>-archive/<session>/<task>/<n>` branches |
 | | `-s, --session <id>` | last session | Session the task belongs to |
 | | `-y, --yes` | off | Skip the confirmation prompt |
 | `sync-base` (sandbox) | `[task_id...]` | every blocked task | Blocked tasks that receive the base branch's current commit (merged into their start and branch; work and notes kept). Exit code 1 if any task could not be synced |
 | | `-s, --session <id>` | last session | Session the tasks belong to |
-| `reset` (sandbox) | `-s, --session <id>` | all sessions | Erase only `<id>` (its worktrees, branches, checkpoints, operation journal entries, logs and matching session pointer) instead of all sessions |
+| `reset` (sandbox) | `-s, --session <id>` | all sessions | Erase only `<id>` (its worktrees, branches, checkpoints, operation journal entries, logs and matching session pointer) instead of all sessions. Uncommitted worktree changes are first kept on `<prefix>-archive/<session>/<worktree>/<n>` branches, which `reset` never deletes |
 | | `-y, --yes` | off | Erase all sessions (or `--session`): worktrees, `faberflow/*` branches, `state.db` (with WAL/SHM), the operation journal, logs and the session pointer, so the next `run` starts fresh. Keeps config, roadmap, prompts, the base branch and the `state.db` link. Asks for confirmation unless `--yes` |
 | `version` (any) | none | | Print the version (with the git commit hash on development builds) |
 | `help` (any) | `[topic or command...]` | overview | Show this guide; a topic name shows that topic, a command name shows its `--help`. Topics win over command names (`help roadmap` is the topic; use `roadmap --help` for the group) |
