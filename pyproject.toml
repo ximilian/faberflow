@@ -1,6 +1,6 @@
 [project]
 name = "faberflow"
-version = "0.2.0"
+version = "0.2.1"
 description = "Deterministic, config-driven SDLC AI pipeline."
 readme = "README.md"
 authors = [
