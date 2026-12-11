@@ -1,12 +1,5 @@
 # Changelog
 
-## [0.2.0](https://github.com/ximilian/faberflow/compare/faberflow-v0.2.0...faberflow-v0.2.0) (2026-12-08)
-
-
-### Features
-
-* **cli:** update commands to use 'faberflow shell' instead of 'workshop shell' ([387bba0](https://github.com/ximilian/faberflow/commit/387bba0160b1ae5cb471d70a350acc49b29552bc))
-
 ## [0.2.0](https://github.com/ximilian/faberflow/compare/faberflow-v0.1.0...faberflow-v0.2.0) (2026-12-07)
 
 
